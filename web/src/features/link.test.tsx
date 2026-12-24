@@ -1,0 +1,263 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import type { FactView, FactsView, InboxItem, LuWuClient, TaskView, TerminalSessionView } from "../api/client";
+import { App } from "../App";
+import { InboxPage } from "./inbox/InboxPage";
+import { TaskDetailPage } from "./tasks/TaskDetailPage";
+
+// 这一组用例只验证「收件箱 → 任务详情」这条跳转：跳转用的必须是终端绑定里的
+// 真实 task_id，而不是 session_id，也不能从别的任务的绑定借一个任务来过页。
+// xterm 需要 canvas 与布局，jsdom 里没有，因此与 pages.test.tsx 一样用替身。
+
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class {
+    loadAddon(): void {}
+    open(): void {}
+    reset(): void {}
+    write(): void {}
+    dispose(): void {}
+    onData(): { dispose: () => void } {
+      return { dispose: () => undefined };
+    }
+    onResize(): { dispose: () => void } {
+      return { dispose: () => undefined };
+    }
+  },
+}));
+vi.mock("@xterm/addon-fit", () => ({
+  FitAddon: class {
+    fit(): void {}
+  },
+}));
+vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
+
+const fact = (status: string, extra: Partial<FactView> = {}): FactView => ({
+  status,
+  source: "node_observed",
+  stale: false,
+  ...extra,
+});
+
+const facts: FactsView = {
+  connection: fact("online"),
+  process: fact("running"),
+  agent: fact("blocked", { reason: "permission", source: "program_report" }),
+  delivery: fact("none", { source: "human" }),
+};
+
+// inboxItem builds one pending block. A session is only bound when it names a
+// real task id, which is exactly what the inbox offers a jump for.
+function inboxItem(blockID: string, taskID?: string): InboxItem {
+  return {
+    block: {
+      block_id: blockID,
+      session_id: "ses-" + blockID,
+      kind: "agent_permission",
+      occurrence: "occ-" + blockID,
+      detail: "等待权限确认",
+      state: "open",
+      occurrence_no: 1,
+      opened_at: Date.UTC(2026, 2, 1, 12, 0, 0),
+      pending: true,
+    },
+    session: {
+      session_id: "ses-" + blockID,
+      display_name: "终端 " + blockID,
+      node_label: "本机",
+      facts,
+      control: { writable: false, control_epoch: 0 },
+      node_trusted: true,
+      isolated: false,
+      ...(taskID
+        ? { task_id: taskID, run_id: "run-" + blockID, assignment_id: "asg-" + blockID }
+        : {}),
+    },
+  };
+}
+
+const taskView: TaskView = {
+  id: "task-9",
+  project_id: "proj-1",
+  title: "跨模块任务",
+  goal: "派发出来的执行绑定到显示它的终端。",
+  state: "draft",
+  revision: 1,
+  acceptance_items: [
+    {
+      item_id: "item-1",
+      stable_key: "k1",
+      text: "已读不解除阻塞",
+      required: true,
+      verification_method: "automated",
+    },
+  ],
+  assignments: [],
+};
+
+function sessionView(displayName: string, boundTaskID?: string): TerminalSessionView {
+  return {
+    session_id: "ses-a",
+    display_name: displayName,
+    node_trusted: true,
+    isolated: false,
+    interactive: true,
+    cols: 120,
+    rows: 32,
+    facts,
+    control: { writable: false, control_epoch: 0 },
+    pending_blocks: 0,
+    blocks: [],
+    ...(boundTaskID
+      ? {
+          binding: {
+            session_id: "ses-a",
+            run_id: "run-9",
+            assignment_id: "asg-9",
+            task_id: boundTaskID,
+            node_id: "node-1",
+            process_address: "t1",
+            bound_at: 1,
+          },
+        }
+      : {}),
+  };
+}
+
+// detailClient stubs the task detail page's reads.
+function detailClient(session: TerminalSessionView) {
+  const getTask = vi.fn(async () => taskView);
+  const getTerminalSession = vi.fn(async () => session);
+  const client = {
+    getTask,
+    getTerminalSession,
+    getFacts: vi.fn(async () => ({ facts, history: [] })),
+    terminalTicket: vi.fn(async () => ({
+      ticket_id: "t1",
+      kind: "terminal",
+      expires_at: 0,
+      path: "/api/v1/terminals/ws?session_id=ses-a",
+    })),
+    takeControl: vi.fn(),
+    releaseControl: vi.fn(),
+  } as unknown as LuWuClient;
+  return { client, getTask, getTerminalSession };
+}
+
+describe("收件箱到任务详情的跳转", () => {
+  it("「定位终端」用绑定里的真实 task_id 跳转，而不是 session_id", async () => {
+    const item = inboxItem("blk-a", "task-9");
+    const { client, getTask } = detailClient(sessionView("中文任务终端", "task-9"));
+    (client as unknown as { inbox: unknown }).inbox = vi.fn(async () => ({ items: [item], cursor: 1 }));
+    (client as unknown as { eventsAfter: unknown }).eventsAfter = vi.fn(async (after: number) => ({
+      kinds: [],
+      cursor: after,
+    }));
+
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "定位终端" }));
+
+    // 任务详情按绑定的真实任务 id 读取：既不是会话 id，也不是别的任务的 id。
+    await waitFor(() => expect(getTask).toHaveBeenCalledWith("task-9"));
+    expect(getTask).not.toHaveBeenCalledWith("ses-blk-a");
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+  });
+
+  it("未绑定执行的终端没有可跳转的任务，按钮不可点", async () => {
+    const onLocate = vi.fn();
+    const item = inboxItem("blk-b");
+    const client = {
+      inbox: vi.fn(async () => ({ items: [item], cursor: 2 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+    } as unknown as LuWuClient;
+
+    render(<InboxPage client={client} onLocate={onLocate} />);
+    await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+
+    const locate = screen.getByRole("button", { name: "定位终端" }) as HTMLButtonElement;
+    expect(locate.disabled).toBe(true);
+    expect(locate.title).toBe("该终端尚未绑定到执行，没有可跳转的任务");
+
+    fireEvent.click(locate);
+    // 点了也不会拿会话 id 当成任务 id 去打开任务。
+    expect(onLocate).not.toHaveBeenCalled();
+  });
+
+  it("按真实 task_id 过滤：未绑定的会话只在「全部任务」里出现", async () => {
+    const bound = inboxItem("blk-a", "task-9");
+    const unbound = inboxItem("blk-b");
+    const client = {
+      inbox: vi.fn(async () => ({ items: [bound, unbound], cursor: 4 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+    } as unknown as LuWuClient;
+
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-a")).toBeTruthy());
+    expect(screen.getByText("终端 blk-b")).toBeTruthy();
+
+    const select = screen.getByLabelText("只看任务") as HTMLSelectElement;
+    // 可选项只有绑定给出的真实任务，会话 id 不会出现在选项里。
+    const options = Array.from(select.options).map((option) => option.value);
+    expect(options).toEqual(["", "task-9"]);
+
+    fireEvent.change(select, { target: { value: "task-9" } });
+    await waitFor(() => expect(screen.queryByText("终端 blk-b")).toBeNull());
+    expect(screen.getByText("终端 blk-a")).toBeTruthy();
+
+    fireEvent.change(select, { target: { value: "" } });
+    await waitFor(() => expect(screen.getByText("终端 blk-b")).toBeTruthy());
+  });
+});
+
+describe("任务详情按绑定隔离终端", () => {
+  it("绑定到本任务的会话展示在页面上", async () => {
+    const { client } = detailClient(sessionView("中文任务终端", "task-9"));
+    render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+
+    await waitFor(() => expect(screen.getByText("中文任务终端")).toBeTruthy());
+    expect(screen.getByText("四类状态")).toBeTruthy();
+    expect(screen.getByText("阻塞")).toBeTruthy();
+  });
+
+  it("绑定到别的任务的会话不展示，也不被当成本任务的终端", async () => {
+    const { client, getTerminalSession } = detailClient(sessionView("别人的终端", "task-other"));
+    render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+
+    // 任务本身照常显示，但那个会话不属于这个任务：宁可不显示。
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-a"));
+    expect(screen.queryByText("别人的终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    expect(screen.queryByText("状态历史")).toBeNull();
+  });
+
+  it("未绑定执行的会话不展示、不读它的四类状态，也不挂载终端面板", async () => {
+    const { client, getTerminalSession } = detailClient(sessionView("还没绑定的终端"));
+    const getFacts = (client as unknown as { getFacts: ReturnType<typeof vi.fn> }).getFacts;
+    const terminalTicket = (client as unknown as { terminalTicket: ReturnType<typeof vi.fn> })
+      .terminalTicket;
+    render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-a"));
+    expect(screen.queryByText("还没绑定的终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    // 未绑定的会话不属于任何任务：facts 不读，终端面板也不挂载，因此不去要票据。
+    expect(getFacts).not.toHaveBeenCalled();
+    expect(terminalTicket).not.toHaveBeenCalled();
+  });
+
+  it("换任务时清掉上一个任务的终端，不把旧数据留在页面上", async () => {
+    const mine = sessionView("本任务的终端", "task-9");
+    const { client } = detailClient(mine);
+    const { rerender } = render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+    await waitFor(() => expect(screen.getByText("本任务的终端")).toBeTruthy());
+
+    // 换到另一个任务：同一个会话并不是那个任务的终端，页面不得继续显示它。
+    rerender(<TaskDetailPage client={client} taskId="task-other" sessionId="ses-a" />);
+    await waitFor(() => expect(screen.queryByText("本任务的终端")).toBeNull());
+    expect(screen.queryByText("四类状态")).toBeNull();
+  });
+});

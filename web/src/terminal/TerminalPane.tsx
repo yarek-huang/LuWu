@@ -35,6 +35,10 @@ type Notice = { kind: "info" | "refused"; text: string };
 export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const { client, sessionId, displayName, control } = props;
   const now = props.now ?? (() => Date.now());
+  // 时钟通过 ref 读：调用方默认每次渲染都给一个新函数，若把它放进 effect 依赖，
+  // 每次渲染都会重跑 effect、重开连接、再触发状态更新，形成无限循环。
+  const nowRef = useRef(now);
+  nowRef.current = now;
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -93,7 +97,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         },
         wsUrlBuilder: (path) => `${wsOrigin()}${path}`,
         socketFactory: props.socketFactory ?? ((url: string) => new WebSocket(url) as unknown as SocketLike),
-        now,
+        now: () => nowRef.current(),
         automaticInput: () => props.automaticInput === true,
       },
       {
@@ -148,8 +152,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       termRef.current = null;
       connRef.current = null;
     };
-    // sessionId 变了就是另一个终端：重新建立连接。
-  }, [client, sessionId, now, props.socketFactory, props.automaticInput]);
+    // sessionId 变了就是另一个终端：重新建立连接。时钟走 ref，不在这里。
+  }, [client, sessionId, props.socketFactory, props.automaticInput]);
 
   const takeControl = useCallback(
     async (takeover: boolean) => {

@@ -3,7 +3,7 @@
 // 页面上没有任何「自动通过」的暗示：进程退出、Agent 本轮结束、交付打回分属
 // 不同的行；阻塞列表区分未读/已读/已解除，复发会显示是第几次。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
   BlockView,
@@ -30,35 +30,48 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
   const [history, setHistory] = useState<FactHistoryRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [conversationOpen, setConversationOpen] = useState(false);
+  // 每次读取带一个序号：换了任务或会话之后，晚到的旧响应不许再写回来。
+  const loadRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const ticket = ++loadRef.current;
+    // 先清掉上一个任务的终端与历史，避免换任务时把旧终端当成本任务的。
+    setTask(null);
+    setSession(null);
+    setHistory([]);
+    setError(null);
     try {
       const loaded = await client.getTask(taskId);
+      if (ticket !== loadRef.current) return;
       setTask(loaded);
-      if (sessionId) {
-        const [view, facts] = await Promise.all([
-          client.getTerminalSession(sessionId),
-          client.getFacts(sessionId),
-        ]);
-        // 按真实的 task_id 隔离：终端只在本任务的界面上展示。绑定到别的执行的
-        // 会话不属于这个任务，宁可不显示，也不把它当作本任务的终端。
-        const bound = view.binding?.task_id;
-        if (bound && bound !== taskId) {
-          setSession(null);
-          setHistory([]);
-        } else {
-          setSession(view);
-          setHistory(facts.history);
-        }
+      if (!sessionId) return;
+      const view = await client.getTerminalSession(sessionId);
+      if (ticket !== loadRef.current) return;
+      // 只有「绑定的就是本任务」且「取到的就是请求的那个会话」才展示。
+      // 未绑定的会话与绑定到别的任务的会话都不属于这个任务：不展示、不读它的
+      // 四类状态与阻塞，也不挂载终端面板（不会为一个不属于这里的终端开连接）。
+      const bound = view.binding?.task_id;
+      if (bound !== taskId || view.session_id !== sessionId) {
+        setSession(null);
+        setHistory([]);
+        return;
       }
-      setError(null);
+      const facts = await client.getFacts(sessionId);
+      if (ticket !== loadRef.current) return;
+      setSession(view);
+      setHistory(facts.history);
     } catch (err) {
+      if (ticket !== loadRef.current) return;
       setError(describe(err));
     }
   }, [client, sessionId, taskId]);
 
   useEffect(() => {
     void refresh();
+    return () => {
+      // 卸载或换任务时作废在途请求。
+      loadRef.current += 1;
+    };
   }, [refresh]);
 
   if (error) {
@@ -95,7 +108,7 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
           </ul>
         </section>
 
-        {sessionId && session && (
+        {sessionId && session && session.binding?.task_id === taskId && (
           <TerminalPane
             client={client}
             sessionId={sessionId}

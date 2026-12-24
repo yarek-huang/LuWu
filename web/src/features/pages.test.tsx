@@ -143,6 +143,16 @@ describe("任务详情", () => {
       rows: 32,
       facts,
       control: { writable: false, control_epoch: 0 },
+      // 真实绑定：任务详情只展示绑定到本任务的那个会话（0007）。
+      binding: {
+        session_id: "ses-1",
+        run_id: "run-1",
+        assignment_id: "asg-1",
+        task_id: "task-1",
+        node_id: "node-1",
+        process_address: "t1",
+        bound_at: 1,
+      },
       pending_blocks: 1,
       blocks: [
         {
