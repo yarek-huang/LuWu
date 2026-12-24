@@ -112,8 +112,8 @@ npm run pack      # electron-builder --dir，只产出当前平台的未打包�
 | --- | --- |
 | 严格目标 | `src/target.js`：唯一目标是回环服务的根页面；主机与端口校验，非回环直接退出码 2 |
 | 资源白名单 | `src/policy.js` 的 `isAllowedRequest` + `session.webRequest.onBeforeRequest`：只放行目标同源 http(s)、目标同端口的 ws(s)、本机离线页与 `data:`/`blob:`/`about:`；CDN、字体、遥测一律取消 |
-| 禁止危险跳转 | `will-navigate` / `will-redirect` 对非同源一律 `preventDefault`；`file:`、`javascript:`、`data:`、`smb:` 等既不开也不转发 |
-| 子窗口 | `setWindowOpenHandler` 永远返回 `{ action: 'deny' }`；只有 http(s) 链接交给系统默认浏览器，其它 scheme 丢弃 |
+| 禁止危险跳转 | `will-navigate` / `will-redirect` 对非同源一律 `preventDefault`；`file:`、`javascript:`、`data:`、`smb:` 等既不开也不转发（参数按 Electron 45 的 `details` 对象读，并兼容已弃用的位置参数） |
+| 子窗口与外链 | `setWindowOpenHandler` 永远返回 `{ action: 'deny' }`；被拒的跳转与 `window.open` 一律丢弃 —— **全仓没有一处 `shell.openExternal`**，桌面端一次都不打开系统浏览器 |
 | webview | `will-attach-webview` 直接阻止；`webviewTag: false` |
 | 权限 | `setPermissionRequestHandler` / `setPermissionCheckHandler` / `setDevicePermissionHandler` / `setDisplayMediaRequestHandler`：摄像头、麦克风、定位、通知、剪贴板读取、屏幕捕获全部拒绝 |
 | 下载 | `session.on('will-download')` 一律 `preventDefault`，不落盘，只提示名字 |
@@ -122,7 +122,9 @@ npm run pack      # electron-builder --dir，只产出当前平台的未打包�
 | 单实例 | `app.requestSingleInstanceLock()`；第二个进程立刻退出，`second-instance` 把焦点交回第一个窗口 |
 | 标准编辑快捷键 | `src/menu.js` 的编辑菜单挂 `undo/redo/cut/copy/paste/selectAll` 并绑定各平台惯用组合键 |
 | 关闭不停止服务 | 桌面端从不 spawn 子进程、不持有服务句柄；`window-all-closed` 只是 `app.quit()` |
-| 离线提示与重试 | `did-fail-load` → 加载本机 `src/offline.html`（写明目标地址与失败原因），并按 1.5 s→8 s 退避重试；重试只对目标根页面做一次 GET 探测，服务回来立刻重新加载；菜单「重试连接」与离线页链接走同一条路径 |
+| 离线提示与重试 | 首屏与重试走同一条路径：先对目标根页面做一次 `GET` 探测（4 s 超时、`redirect: 'error'` 禁重定向），**只有 200 + `text/html` 的根页面才算在线**；404/503（服务在跑但没带 `-tags webui` 构建）时离线页写明构建方法并保持 1.5 s→8 s 退避重试；`did-fail-load` 与 `loadURL` 的拒绝都接住并进入离线态；只有目标同源的 200 主文档加载完成才退出离线态（本机离线页加载完成不清定时器）；菜单「重试连接」与离线页链接走同一条路径 |
+| Cookie 按目标隔离 | `webPreferences.partition = persist:luwu-<host>-<port>`；同一回环地址的不同端口（Chromium 里同 site，Cookie 不按端口隔离）各自一个 session，权限/下载/资源白名单钉在该 session 上 |
+| Electron 45 导航事件 | `will-navigate` / `will-redirect` 在 45 里发 `(details, url?, isSameDocument?, isMainFrame?, …)`，`details` 自己就是可 `preventDefault()` 的事件并带 `url`；`app.js` 的 `readNavigation` 优先取 `details.url`，旧的 `(event, url)` 形状仍兼容，取不到地址时按拒绝处理 |
 
 `src/offline.html` 自带 `Content-Security-Policy: default-src 'none'`，不加载任何
 远端资源，也没有任何 IPC 通道。

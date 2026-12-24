@@ -5,6 +5,8 @@
 //   1. 目标白名单只有用户配置的那个回环源；
 //   2. 白名单之外的跳转、子窗口、资源请求、权限与下载一律拒绝，不做「先放行再提醒」；
 //   3. 没有任何 Node 或 IPC 能力交给页面——本模块也不提前假设页面可信。
+// 注意这里没有任何「交给系统浏览器」的判断：桌面端一次也不打开系统浏览器，
+// 窗口与外部链接一律直接拒绝。
 
 const { URL, pathToFileURL } = require('node:url');
 
@@ -12,9 +14,10 @@ const { URL, pathToFileURL } = require('node:url');
 const LOCAL_ONLY_SCHEMES = new Set(['data:', 'blob:', 'about:']);
 // 开发期打开开发者工具时才会出现的内部 scheme；生产构建不含 devtools。
 const DEVTOOLS_SCHEMES = new Set(['devtools:', 'chrome-devtools:']);
-// 允许交给系统默认浏览器的最外层 scheme。只有 http(s)，别的（file:、mailto:、
-// smb:、javascript: 等）都不转发，避免把任意原生能力交给页面。
-const EXTERNAL_SCHEMES = new Set(['http:', 'https:']);
+// 根页面必须是 HTML：服务在跑却只回 JSON / 纯文本时，等于没有把 Web UI 交出来。
+const ROOT_HTML_TYPE = 'text/html';
+// 没带 -tags webui 构建的服务通常在根路径上回 404；被网关挡住时回 503。
+const MISSING_WEBUI_STATUS = new Set([404, 503]);
 
 function parseURL(raw) {
   try {
@@ -22,6 +25,29 @@ function parseURL(raw) {
   } catch {
     return null;
   }
+}
+
+// asURL 接受已经解析好的 URL 对象或一个字符串，解析不出来就返回 null。
+function asURL(value) {
+  if (value && typeof value === 'object' && typeof value.href === 'string') return value;
+  return parseURL(value);
+}
+
+// isWebuiRootResponse 是「根页面确实是 LuWu 的 Web UI」的唯一判据：
+// 必须 200，且 Content-Type 的媒体类型是 text/html。
+function isWebuiRootResponse(status, contentType) {
+  if (Number(status) !== 200) return false;
+  const type = String(contentType == null ? '' : contentType)
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  return type === ROOT_HTML_TYPE;
+}
+
+// missesWebui 判断「服务在跑，但没有交出 Web UI」的响应码：这种情况要提示
+// 用户用 -tags webui 重新构建，而不是笼统地说服务没起来。
+function missesWebui(status) {
+  return MISSING_WEBUI_STATUS.has(Number(status));
 }
 
 // createPolicy 围绕唯一目标生成一组判断函数。offlinePageFile 是本机离线提示页，
@@ -39,9 +65,11 @@ function createPolicy(target, { offlinePageFile = '', devTools = false } = {}) {
     return allowedAuthorities.has(String(parsed.host).toLowerCase());
   }
 
-  // isOfflinePage 认本机离线提示页本身（忽略主进程附加的查询串）。
-  function isOfflinePage(parsed) {
-    if (!offlineHref || parsed.protocol !== 'file:') return false;
+  // isOfflinePage 认本机离线提示页本身（忽略主进程附加的查询串与片段）。
+  function isOfflinePage(value) {
+    if (!offlineHref) return false;
+    const parsed = asURL(value);
+    if (!parsed || parsed.protocol !== 'file:') return false;
     return parsed.href.split('?')[0].split('#')[0] === offlineHref;
   }
 
@@ -52,6 +80,13 @@ function createPolicy(target, { offlinePageFile = '', devTools = false } = {}) {
     if (!parsed) return false;
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     return isTargetOrigin(parsed);
+  }
+
+  // isOnlineNavigation 是「服务在线」的判据：主文档导航落在目标同源上，且响应码
+  // 是 200。404 / 503 的页面同样「加载完成」，但它们不是 Web UI。
+  function isOnlineNavigation(raw, httpResponseCode) {
+    if (Number(httpResponseCode) !== 200) return false;
+    return isAllowedNavigation(raw);
   }
 
   // isAllowedRequest 是资源白名单：一个请求要么去同一个回环源（含它自己的
@@ -68,13 +103,6 @@ function createPolicy(target, { offlinePageFile = '', devTools = false } = {}) {
     return false;
   }
 
-  // isSafeExternal 判断一个被拒的跳转是否值得交给系统浏览器。它不把页面
-  // 留在应用窗口里，也不把任何 Electron 能力交出去。
-  function isSafeExternal(raw) {
-    const parsed = parseURL(raw);
-    return Boolean(parsed) && EXTERNAL_SCHEMES.has(parsed.protocol);
-  }
-
   // 权限与下载没有白名单：桌面端不需要摄像头、麦克风、定位、通知、剪贴板读取、
   // 文件系统访问，也不需要保存任何下载物。
   function isAllowedPermission() {
@@ -87,11 +115,13 @@ function createPolicy(target, { offlinePageFile = '', devTools = false } = {}) {
 
   return {
     target,
+    offlineHref,
     allowedOrigins,
     allowedAuthorities,
+    isOfflinePage,
     isAllowedNavigation,
+    isOnlineNavigation,
     isAllowedRequest,
-    isSafeExternal,
     isAllowedPermission,
     isAllowedDownload,
   };
@@ -100,6 +130,9 @@ function createPolicy(target, { offlinePageFile = '', devTools = false } = {}) {
 module.exports = {
   LOCAL_ONLY_SCHEMES,
   DEVTOOLS_SCHEMES,
-  EXTERNAL_SCHEMES,
+  ROOT_HTML_TYPE,
+  MISSING_WEBUI_STATUS,
+  isWebuiRootResponse,
+  missesWebui,
   createPolicy,
 };

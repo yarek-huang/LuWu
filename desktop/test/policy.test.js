@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
-const { createPolicy } = require('../src/policy');
+const { createPolicy, isWebuiRootResponse, missesWebui } = require('../src/policy');
 const { resolveTarget } = require('../src/target');
 
 const TARGET = resolveTarget();
@@ -78,16 +78,61 @@ test('不产生网络请求的内部 scheme 放行，开发者工具只在显式
   assert.equal(dev.isAllowedNavigation('http://example.com/'), false);
 });
 
-test('只有 http(s) 允许交给系统浏览器', () => {
+test('没有任何「交给系统浏览器」的出口：拒绝就是拒绝', () => {
   const policy = policyFor();
-  assert.equal(policy.isSafeExternal('https://example.com/docs'), true);
-  assert.equal(policy.isSafeExternal('http://127.0.0.1:7778/'), true);
-  assert.equal(policy.isSafeExternal('file:///etc/passwd'), false);
-  assert.equal(policy.isSafeExternal('javascript:alert(1)'), false);
-  assert.equal(policy.isSafeExternal('mailto:a@b.c'), false);
-  assert.equal(policy.isSafeExternal('ms-msdt:/id'), false);
-  assert.equal(policy.isSafeExternal('\\\\server\\share'), false);
-  assert.equal(policy.isSafeExternal(''), false);
+  // 策略层不再提供 openExternal 的判据，入口也一次都不调用 shell。
+  assert.equal('isSafeExternal' in policy, false);
+  for (const url of [
+    'https://example.com/docs',
+    'http://127.0.0.1:7778/',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'mailto:a@b.c',
+  ]) {
+    assert.equal(policy.isAllowedNavigation(url), false, `${url} 不应离开窗口或转交系统`);
+  }
+});
+
+test('只有目标同源的 200 才算在线：404/503 与 404 页面都不算', () => {
+  const policy = policyFor();
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7777/', 200), true);
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7777/tasks', 200), true);
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7777/', 404), false);
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7777/', 503), false);
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7777/', -1), false, '非 HTTP 导航不算');
+  assert.equal(policy.isOnlineNavigation('http://127.0.0.1:7778/', 200), false, '不是目标源');
+  assert.equal(policy.isOnlineNavigation('file:///etc/passwd', 200), false);
+
+  // 探测响应的判据同样严格：必须 200 且媒体类型是 text/html。
+  assert.equal(isWebuiRootResponse(200, 'text/html; charset=utf-8'), true);
+  assert.equal(isWebuiRootResponse(200, 'TEXT/HTML'), true);
+  assert.equal(isWebuiRootResponse(200, 'application/json'), false);
+  assert.equal(isWebuiRootResponse(200, 'text/plain; charset=utf-8'), false);
+  assert.equal(isWebuiRootResponse(200, ''), false);
+  assert.equal(isWebuiRootResponse(200, undefined), false);
+  assert.equal(isWebuiRootResponse(404, 'text/html'), false);
+  assert.equal(isWebuiRootResponse(503, 'text/html'), false);
+  assert.equal(isWebuiRootResponse(204, 'text/html'), false);
+  assert.equal(isWebuiRootResponse(302, 'text/html'), false);
+
+  // 没带 webui 构建的服务通常回 404；被网关挡住时回 503。
+  assert.equal(missesWebui(404), true);
+  assert.equal(missesWebui(503), true);
+  assert.equal(missesWebui(500), false);
+  assert.equal(missesWebui(200), false);
+  assert.equal(missesWebui(undefined), false);
+});
+
+test('本机离线页是唯一被认作 file: 的页面', () => {
+  const policy = policyFor();
+  assert.equal(policy.isOfflinePage(OFFLINE_HREF), true);
+  assert.equal(policy.isOfflinePage(`${OFFLINE_HREF}?url=http%3A%2F%2F127.0.0.1%3A7777%2F`), true);
+  assert.equal(policy.isOfflinePage('http://127.0.0.1:7777/'), false);
+  assert.equal(policy.isOfflinePage('file:///etc/passwd'), false);
+  assert.equal(policy.isOfflinePage(''), false);
+  assert.equal(policy.isOfflinePage(undefined), false);
+  assert.equal(createPolicy(TARGET).isOfflinePage(OFFLINE_HREF), false);
+  assert.equal(policy.offlineHref, OFFLINE_HREF);
 });
 
 test('权限与下载没有白名单：任何一条都拒绝', () => {

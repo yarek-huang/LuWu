@@ -173,6 +173,8 @@ test('运行时源码不使用任何被禁止的原生能力', () => {
       'webContents.send',
       'executeJavaScript',
       'shell.openPath',
+      // 一次自动 openExternal 都不许有：窗口与外链直接拒绝。
+      'openExternal',
       'nodeIntegration: true',
       'sandbox: false',
       'contextIsolation: false',
@@ -182,4 +184,38 @@ test('运行时源码不使用任何被禁止的原生能力', () => {
       assert.equal(text.includes(forbidden), false, `${name} 不应出现 ${forbidden}`);
     }
   }
+});
+
+test('在线判定与探测的硬性要求写在实现里', () => {
+  const app = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'app.js'), 'utf8');
+  // 探测禁重定向、有超时上限。
+  assert.match(app, /redirect:\s*'error'/, '探测必须禁止重定向');
+  assert.match(app, /PROBE_TIMEOUT_MS/);
+  assert.match(app, /AbortController/, '超时靠 AbortSignal 掐断探测');
+  // 只有 200 的 HTML 才算在线（判定在 policy 里）。
+  assert.match(app, /isWebuiRootResponse/);
+  assert.match(app, /isOnlineNavigation/);
+  // Cookie 按目标隔离：窗口显式挂到目标专属 partition。
+  assert.match(app, /partition,/, 'webPreferences 必须带 partition');
+  assert.match(app, /fromPartition/);
+  // loadURL 的 Promise 必须被接住，离线页的 loadFile 也一样。
+  assert.match(app, /\.catch\(/, 'loadURL / loadFile 的拒绝必须处理');
+  // 离线页加载完成不能清掉退避定时器。
+  assert.match(app, /isOfflinePage\(current\)/, 'did-finish-load 必须排除离线页');
+});
+
+test('Electron 45 的导航事件参数形状被记录并兼容', () => {
+  const app = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'app.js'), 'utf8');
+  const readmeText = fs.readFileSync(path.join(DESKTOP_DIR, 'README.md'), 'utf8');
+  assert.match(app, /readNavigation/, '导航事件参数要走兼容读取');
+  assert.match(app, /details/, '使用 Electron 45 的 details 参数');
+  assert.match(readmeText, /Electron 45/, 'README 需要写明核对过的 Electron 45 参数形状');
+  assert.match(readmeText, /details/, 'README 说明 details 参数');
+});
+
+test('离线页在服务没带 webui 时给出 -tags webui 构建方法', () => {
+  const html = fs.readFileSync(path.join(DESKTOP_DIR, 'src', 'offline.html'), 'utf8');
+  assert.match(html, /id="build"/);
+  assert.match(html, /go build -tags webui/);
+  assert.match(html, /hint.*webui|webui.*hint/s, '构建说明只由主进程写入的 hint 触发');
 });
