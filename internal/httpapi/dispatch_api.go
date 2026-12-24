@@ -63,6 +63,7 @@ type runView struct {
 	UpdatedAt      int64             `json:"updated_at"`
 	Worktree       *runWorktreeView  `json:"worktree,omitempty"`
 	Launch         *runLaunchView    `json:"launch,omitempty"`
+	Instruction    *runInstruction   `json:"first_instruction,omitempty"`
 	Reconciliation *runReconcileView `json:"latest_reconciliation,omitempty"`
 	Isolation      *runIsolationView `json:"isolation,omitempty"`
 	BotSlotRelease *runSlotView      `json:"bot_slot_release,omitempty"`
@@ -94,6 +95,40 @@ type runLaunchView struct {
 	Pid        *int64 `json:"pid,omitempty"`
 	Detail     string `json:"detail,omitempty"`
 	HasRequest bool   `json:"request_recorded"`
+}
+
+// runInstruction 是首条任务指令的视图。它与启动分开呈现：进程启动、会话就绪、
+// 指令投递、开始工作各自是独立的事实，任何一项都不能单独证明交付已通过。
+type runInstruction struct {
+	// Claimed 表示这次执行已经写下唯一的投递 claim：从此不会再投递第二次。
+	Claimed bool `json:"claimed"`
+	// State 是投递记录的状态（claimed / acknowledged / unknown），空表示还没有记录。
+	State string `json:"state,omitempty"`
+	// Address 是这次投递的目标会话。
+	Address string `json:"target_address,omitempty"`
+	// ContentDigest 是发出的正文摘要；正文本身不进视图也不进日志。
+	ContentDigest string `json:"content_digest,omitempty"`
+	ContentBytes  int64  `json:"content_bytes,omitempty"`
+	// ReadyEvidence 是判断会话就绪时观测到的依据。
+	ReadyEvidence string `json:"ready_evidence,omitempty"`
+	ClaimedAt     int64  `json:"claimed_at,omitempty"`
+	SentAt        *int64 `json:"sent_at,omitempty"`
+	// WorkStarted 是运行时是否上报了“已开始工作”：nil 表示没有上报，
+	// 不能读成“没有开始”，也不能据此自动补发。
+	WorkStarted *bool  `json:"work_started_reported"`
+	Detail      string `json:"detail,omitempty"`
+	// LastCheck 是最近一次就绪核对：为什么没有投递。
+	LastCheck *runInstructionCheck `json:"last_check,omitempty"`
+}
+
+type runInstructionCheck struct {
+	Verdict     string   `json:"verdict"`
+	Stage       string   `json:"stage"`
+	RefusedBy   string   `json:"refused_by,omitempty"`
+	Reasons     []string `json:"reasons"`
+	ObservedAt  int64    `json:"observed_at"`
+	RecordedAt  int64    `json:"recorded_at"`
+	Instruction string   `json:"instruction_note,omitempty"`
 }
 
 type runReconcileView struct {
@@ -684,6 +719,25 @@ func (s *Server) runViewOf(ctx context.Context, q sqlite.Querier, run sqlite.Run
 		view.Launch.Detail = attempt.Detail
 		view.Launch.HasRequest = attempt.RequestJSON != ""
 	}
+	if delivery, err := s.deps.Store.InstructionDeliveryForRun(ctx, q, run.ID); err == nil {
+		view.Instruction = &runInstruction{
+			Claimed: true, State: delivery.State, Address: delivery.TargetAddress,
+			ContentDigest: delivery.ContentDigest, ContentBytes: delivery.ContentBytes,
+			ReadyEvidence: delivery.ReadyEvidence, ClaimedAt: delivery.ClaimedAt,
+			SentAt: delivery.SentAt, Detail: delivery.Detail,
+		}
+		view.Instruction.WorkStarted = workStartedOf(delivery.ReceiptJSON)
+	}
+	if check, err := s.deps.Store.LatestInstructionCheck(ctx, q, run.ID); err == nil {
+		if view.Instruction == nil {
+			view.Instruction = &runInstruction{}
+		}
+		view.Instruction.LastCheck = &runInstructionCheck{
+			Verdict: check.Verdict, Stage: check.Stage, RefusedBy: check.RefusedBy,
+			Reasons:    jsonStrings(check.ReasonsJSON),
+			ObservedAt: check.ObservedAt, RecordedAt: check.RecordedAt,
+		}
+	}
 	if rec, err := s.deps.Store.LatestReconciliation(ctx, q, run.ID); err == nil {
 		view.Reconciliation = &runReconcileView{
 			RecordID: rec.ID, Action: rec.Action, EvidenceSource: rec.EvidenceSource,
@@ -817,6 +871,99 @@ func attestationOf(body *attestationBody) *runtime.Attestation {
 		out.VerifiedAt = timeFromMS(body.VerifiedAt)
 	}
 	return out
+}
+
+// workStartedOf 从投递回执里取出“运行时是否上报已经开始工作”。
+// nil 表示没有上报：它不能被读成“没有开始”，也不构成自动补发的理由。
+func workStartedOf(receiptJSON string) *bool {
+	if receiptJSON == "" {
+		return nil
+	}
+	var receipt struct {
+		Started *bool `json:"started"`
+	}
+	if err := json.Unmarshal([]byte(receiptJSON), &receipt); err != nil {
+		return nil
+	}
+	return receipt.Started
+}
+
+// handleDeliverInstruction 尝试投递一次首条任务指令 (§6.1)。
+//
+// 这是“未就绪时等人工接管、就绪后自动投递一次”的入口，不是重发入口：一次执行
+// 已经写下投递 claim 之后，调用它只会读出记录，绝不发送第二次。因此它不需要
+// 幂等键：幂等性来自存储里唯一的 claim，而不是来自重放缓存。
+func (s *Server) handleDeliverInstruction(w http.ResponseWriter, r *http.Request) {
+	r, _, ok := s.guard(w, r)
+	if !ok {
+		return
+	}
+	svc, apiErr := s.requireDispatch()
+	if apiErr != nil {
+		writeError(w, r, apiErr)
+		return
+	}
+	// 恢复只读模式不投递：它要写投递 claim，因此属于业务写入。
+	inst, ierr := s.deps.Store.Installation(r.Context(), s.deps.Store.Read())
+	if ierr != nil {
+		writeError(w, r, storeError(ierr))
+		return
+	}
+	if inst.Mode != sqlite.ModeActive {
+		writeError(w, r, newError(http.StatusForbidden, CodeRecoveryReadOnly,
+			"服务处于恢复只读模式，需由用户确认激活后才能写入").
+			with("mode", string(inst.Mode)))
+		return
+	}
+	runID := r.PathValue("id")
+	var req struct{}
+	if _, apiErr := s.decodeBody(w, r, &req); apiErr != nil {
+		writeError(w, r, apiErr)
+		return
+	}
+	if _, err := s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID); err != nil {
+		writeError(w, r, storeError(err))
+		return
+	}
+
+	// 观测与投递都在事务之外：DeliverFirstInstruction 自己在写事务里落 claim。
+	out, err := svc.DeliverFirstInstruction(r.Context(), runID)
+	if err != nil {
+		writeError(w, r, dispatchError(err))
+		return
+	}
+	run, err := s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID)
+	if err != nil {
+		writeError(w, r, storeError(err))
+		return
+	}
+	view, apiErr := s.runViewOf(r.Context(), s.deps.Store.Read(), *run)
+	if apiErr != nil {
+		writeError(w, r, apiErr)
+		return
+	}
+	revision := run.Revision
+	// 202：这次调用写下了唯一的投递 claim（已投递或结果不明）。
+	// 200：什么也没发，视图里的 first_instruction 说明原因。
+	status := http.StatusOK
+	if out.Claimed {
+		status = http.StatusAccepted
+	}
+	s.writeResult(w, r, result{
+		status: status,
+		data: map[string]any{
+			"run": view,
+			"instruction_delivery": map[string]any{
+				"run_id": out.RunID, "claimed": out.Claimed,
+				"already_claimed": out.AlreadyClaimed, "state": out.State,
+				"verdict": out.Verdict, "reasons": out.Reasons, "refused_by": out.Refused,
+				"sent": out.Sent, "work_started_reported": out.Started,
+				"target_address": out.Address, "detail": out.Detail,
+				"may_redeliver": false,
+			},
+		},
+		revision: &revision,
+	}, false)
 }
 
 func jsonStrings(raw string) []string {

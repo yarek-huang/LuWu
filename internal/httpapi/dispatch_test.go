@@ -17,6 +17,7 @@ import (
 
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/dispatch"
 	"github.com/yarek-huang/LuWu/internal/gitops"
 	"github.com/yarek-huang/LuWu/internal/httpapi"
@@ -50,6 +51,7 @@ type dispatchFixture struct {
 	core     *sim.Core
 	client   *hc0123.Client
 	svc      *dispatch.Service
+	blobs    *blob.Store
 	root     string
 	repoPath string
 	baseline string
@@ -87,6 +89,13 @@ func newDispatchFixture(t *testing.T) *dispatchFixture {
 			"verification_method": "automated_test", "input_kind": "code"},
 	})
 	f.assignmentID = h.mustCreateAssignment(f.csrf, f.taskID, f.botID, f.bindingID, nil)
+	// 首条任务指令的正文从内容寻址存储里按摘要取出：它与 HTTP 入口用的是同一个
+	// 数据目录下的同一个存储。
+	blobs, err := blob.New(h.dataDir)
+	if err != nil {
+		t.Fatalf("open blob store: %v", err)
+	}
+	f.blobs = blobs
 
 	f.simulateNodeRuntime()
 	return f
@@ -129,6 +138,7 @@ func (f *dispatchFixture) simulateNodeRuntime() {
 		Store: f.h.ctrl.Store(),
 		Now:   f.h.clock.Now,
 		Git:   gitops.Executor{},
+		Blobs: f.blobs,
 		// 丢回执的模拟永远不会有响应，因此发送必须有明确的时限：夹具把它压到
 		// 300ms，好让“已经发出、结果不明”这一格在测试里立刻到达。
 		SendTimeout: 300 * time.Millisecond,
@@ -148,6 +158,7 @@ func (f *dispatchFixture) restartService() *dispatch.Service {
 		Store: f.h.ctrl.Store(),
 		Now:   f.h.clock.Now,
 		Git:   gitops.Executor{},
+		Blobs: f.blobs,
 		// 重启后的服务保留同样的发送时限。
 		SendTimeout: 300 * time.Millisecond,
 		Ports: runtime.DispatchPortsFunc(func(runtime.NodeID) (runtime.DispatchRuntime, bool) {

@@ -408,19 +408,21 @@ func (s *Service) instructionRefusal(ctx context.Context, q sqlite.Querier, run 
 	if run.Isolated {
 		return InstructionRefuseIsolated
 	}
-	task, err := s.deps.Store.Task(ctx, q, run.TaskID)
-	if err != nil {
-		return InstructionRefuseTaskCancelled
-	}
-	if taskStartable(task) != nil {
-		return InstructionRefuseTaskCancelled
-	}
+	// 停止意图先落库：取消任务时会同时写入任务状态与停止意图，先看停止意图能给出
+	// 更准确的原因——排队中的这条输入是被撤销的，而不是“任务不存在”。
 	stops, err := s.deps.Store.ListStopIntentsForRun(ctx, q, run.ID)
 	if err != nil {
 		return InstructionRefuseStopIntent
 	}
 	if len(stops) > 0 {
 		return InstructionRefuseStopIntent
+	}
+	task, err := s.deps.Store.Task(ctx, q, run.TaskID)
+	if err != nil {
+		return InstructionRefuseTaskCancelled
+	}
+	if taskStartable(task) != nil {
+		return InstructionRefuseTaskCancelled
 	}
 	return ""
 }

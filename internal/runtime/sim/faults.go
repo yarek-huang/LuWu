@@ -375,3 +375,21 @@ func (c *Core) AdvanceClock(d time.Duration) {
 		c.mu.Unlock()
 	}
 }
+
+// ReportFirstMessage 模拟模板启动的首条消息结果：sent 表示模板说它已经发出。
+// 模板已经带走首条消息时，普通输入路径不得再发一份。
+func (c *Core) ReportFirstMessage(addr string, sent bool, reason string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec, ok := c.terminals[addr]
+	if !ok {
+		return false
+	}
+	fm := &FirstMessage{Sent: sent}
+	if reason != "" {
+		r := reason
+		fm.Reason = &r
+	}
+	rec.FirstMessage = fm
+	return true
+}

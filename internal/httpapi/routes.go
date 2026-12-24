@@ -75,6 +75,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/assignments/{id}/retries", s.handleRetry)
 	rt.handle("GET /api/v1/runs/{id}", s.handleGetRun)
 	rt.handle("POST /api/v1/runs/{id}/reconciliations", s.handleReconcile)
+	rt.handle("POST /api/v1/runs/{id}/first-instruction-deliveries", s.handleDeliverInstruction)
 	rt.handle("POST /api/v1/runs/{id}/isolations", s.handleIsolate)
 	rt.handle("POST /api/v1/runs/{id}/bot-slot-releases", s.handleBotSlotRelease)
 	rt.handle("POST /api/v1/tasks/{id}/cancel", s.handleCancelTask)
