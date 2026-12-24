@@ -43,6 +43,14 @@ func (c *Core) SetRunErrorAfterStart(n int) {
 	c.runErrorAfterStart = n
 }
 
+// SetSendStarted 设置 terminal.send 回执里 started 的取值：true / false 是运行时的
+// 明确上报，nil 表示没有上报。nil 与 false 都不是“Agent 没开始工作”，只是没依据。
+func (c *Core) SetSendStarted(started *bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendStarted = started
+}
+
 // WipeRecords 丢弃全部终端记录，模拟记录丢失。
 // 之后 terminal.list 是空的，但原进程可能仍在运行。
 func (c *Core) WipeRecords() {

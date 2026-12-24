@@ -26,6 +26,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/yarek-huang/LuWu/internal/audit"
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/gitops"
 	"github.com/yarek-huang/LuWu/internal/preflight"
 	"github.com/yarek-huang/LuWu/internal/runtime"
@@ -94,6 +95,9 @@ type Options struct {
 	Git gitops.Runner
 	// Ports 按节点给出运行时接口；未注册的节点按不可达处理。
 	Ports runtime.DispatchPorts
+	// Blobs 是内容寻址存储：首条任务指令的正文按预检冻结的摘要从这里取出，
+	// 取到的字节必须与摘要一致。为空时不会投递任何指令。
+	Blobs *blob.Store
 	// Logger 记录脱敏的操作行；为空时丢弃。
 	Logger *slog.Logger
 	// SendTimeout 是一次节点调用的时限；为零时用 DefaultSendTimeout。
@@ -112,6 +116,9 @@ type Service struct {
 	deps Options
 	// gate 是唯一的启动发送入口。它只存在于进程内，重启后从持久记录恢复。
 	gate *runtime.LaunchGate
+	// instructionGate 是唯一的首条指令投递入口。它与 gate 分开：启动一次不等于
+	// 首条输入发过一次，两者各有各的持久 claim。
+	instructionGate *runtime.InstructionGate
 
 	nodeMu    sync.Mutex
 	nodeLocks map[runtime.NodeID]*sync.Mutex
@@ -135,10 +142,11 @@ func New(deps Options) *Service {
 		deps.SendTimeout = DefaultSendTimeout
 	}
 	return &Service{
-		deps:      deps,
-		gate:      runtime.NewLaunchGate(),
-		nodeLocks: map[runtime.NodeID]*sync.Mutex{},
-		restored:  map[string]bool{},
+		deps:            deps,
+		gate:            runtime.NewLaunchGate(),
+		instructionGate: runtime.NewInstructionGate(),
+		nodeLocks:       map[runtime.NodeID]*sync.Mutex{},
+		restored:        map[string]bool{},
 	}
 }
 
@@ -581,10 +589,13 @@ type Outcome struct {
 }
 
 // Drive 完成一次占位之后的全部步骤：准备工作树、重核前提、取得唯一发送 claim、
-// 最多发送一次并记录回执。
+// 最多发送一次并记录回执；启动拿到回执之后，再按就绪观测投递一次首条任务指令。
 //
 // 它可以在任何阶段被中断：每一步都先把自己的进度写进事务，恢复时只看持久记录。
 // 已经越过发送 claim 的执行不会再发送，无论上一次的结果是错误、超时还是不明。
+//
+// 启动与首条指令是两件事：启动成功不等于会话已就绪，也不等于指令已经送达。
+// 因此投递只在这里按观测结果做一次，未就绪就只留下一条核对记录。
 func (s *Service) Drive(ctx context.Context, runID string) (Outcome, error) {
 	out := Outcome{RunID: runID}
 	run, err := s.deps.Store.Run(ctx, s.deps.Store.Read(), runID)
@@ -594,6 +605,9 @@ func (s *Service) Drive(ctx context.Context, runID string) (Outcome, error) {
 	out.Phase, out.Active = run.Phase, run.Active
 
 	if err := s.restoreGate(ctx, *run); err != nil {
+		return out, err
+	}
+	if err := s.restoreInstructionGate(ctx, *run); err != nil {
 		return out, err
 	}
 
@@ -617,6 +631,17 @@ func (s *Service) Drive(ctx context.Context, runID string) (Outcome, error) {
 	sent, phase, address, detail := s.claimAndSend(ctx, run)
 	out.Sent, out.Phase, out.Address, out.Detail = sent, phase, address, detail
 	out.Active = true
+
+	if phase != sqlite.RunPhaseAcknowledged {
+		// 连启动都没有确定回执：没有可核实的会话，谈不上投递首条指令。
+		return out, nil
+	}
+	if _, err := s.DeliverFirstInstruction(ctx, runID); err != nil {
+		// 投递步骤自己的失败不改变已经记录的事实：它不会退回去再发一次启动，
+		// 也不会因为这一步出错就把执行释放掉。
+		s.deps.Logger.Log(ctx, slog.LevelWarn, "first_instruction_step_failed", "run_id", runID,
+			"reason", err.Error())
+	}
 	return out, nil
 }
 

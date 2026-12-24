@@ -40,6 +40,10 @@ const (
 	ErrLuwuAlreadyClaimed ErrorKind = "luwu_already_claimed"
 	// ErrLuwuIdentityUnproven 表示现场证据不足以证明启动身份或结束事实。
 	ErrLuwuIdentityUnproven ErrorKind = "luwu_identity_unproven"
+	// ErrLuwuDeliveryClaimed 表示这次执行的首条指令已经越过投递 claim，禁止再投递。
+	ErrLuwuDeliveryClaimed ErrorKind = "luwu_delivery_already_claimed"
+	// ErrLuwuNotDelivered 表示这次执行没有取得投递资格，禁止投递首条指令。
+	ErrLuwuNotDelivered ErrorKind = "luwu_delivery_not_claimed"
 	// ErrLuwuInputNotPermitted 表示当前连接没有输入权，例如只读附加或控制权已撤销。
 	ErrLuwuInputNotPermitted ErrorKind = "luwu_input_not_permitted"
 	// ErrLuwuStreamClosed 表示附加流已经结束。
