@@ -34,8 +34,11 @@ type ticketRequest struct {
 
 type ticketView struct {
 	TicketID string `json:"ticket_id"`
-	// Ticket is the one time credential. It is present exactly once, in the
-	// answer that created it, and is omitted from a replayed answer.
+	// Ticket is the one time credential. It is not stored anywhere: it is
+	// derived from the instance key, so a replay within the same session can
+	// hand the same value back while the ticket is still live (see
+	// ticketCredential). Once the ticket has been consumed or has expired the
+	// field is omitted and the client has to ask again with a new key.
 	Ticket    string `json:"ticket,omitempty"`
 	Kind      string `json:"kind"`
 	ExpiresAt int64  `json:"expires_at"`
@@ -61,6 +64,13 @@ func sessionScopedOperation(operation, sessionID string) string {
 // handleIssueTicket issues one single use WebSocket ticket bound to the
 // current browser session. The ticket is short lived and never replaces the
 // cookie; it is presented once in the handshake URL and burned immediately.
+//
+// The plaintext ticket is derived, not stored (see ticketCredential): the
+// store keeps only its digest. A retry of the very same request inside the
+// same live session therefore gets the very same ticket back while it is
+// still live, and a retry after the ticket was consumed or expired gets the
+// ticket record without a credential — the answer never mints a second ticket
+// under the same key.
 func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 	r, sc, ok := s.guard(w, r)
 	if !ok {
@@ -80,63 +90,100 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 	// The ticket is a session bound credential, so the idempotency record is
 	// scoped to this session: a retry from the same session replays, another
 	// session gets its own ticket.
-	s.runIdempotent(w, r, sc,
-		idemRequest{operation: sessionScopedOperation("stream.ticket_issue", sc.session.ID), target: kind},
-		body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
-			switch kind {
-			case StreamEvents:
-			case StreamTerminal:
-				// Terminal tickets bind to a Run; runs are not part of this slice.
-				return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
-					"终端流转 ticket 需要 Run 对象，尚未提供").with("kind", kind)
-			default:
-				return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
-					"不支持的流类型").with("kind", kind)
-			}
+	s.runIdempotent(w, r, sc, idemRequest{
+		operation: sessionScopedOperation("stream.ticket_issue", sc.session.ID),
+		target:    kind,
+		// A replay re-derives the credential of the ticket it already issued,
+		// but only while that ticket is still live for this very session.
+		reissue: s.reissueTicket(sc.session.ID),
+	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+		switch kind {
+		case StreamEvents:
+		case StreamTerminal:
+			// Terminal tickets bind to a Run; runs are not part of this slice.
+			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
+				"终端流转 ticket 需要 Run 对象，尚未提供").with("kind", kind)
+		default:
+			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
+				"不支持的流类型").with("kind", kind)
+		}
 
-			plain, digest, err := newToken()
-			if err != nil {
-				return result{}, err
+		now := s.nowMS()
+		ticketID := uuid.NewString()
+		expiresAt := now + s.deps.TicketTTL.Milliseconds()
+		// The credential is the HMAC of the session and this random ticket id
+		// under the instance key, so it exists in no table, log line or backup.
+		plain := s.ticketCredential(sc.session.ID, ticketID)
+		if err := s.deps.Store.InsertTicket(ctx, tx, sqlite.Ticket{
+			ID:               ticketID,
+			BrowserSessionID: sc.session.ID,
+			Kind:             kind,
+			Hash:             s.ticketDigest(plain),
+			CreatedAt:        now,
+			ExpiresAt:        expiresAt,
+		}); err != nil {
+			return result{}, err
+		}
+		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+			RequestID: requestID(r),
+			ActorID:   sc.actorID,
+			ObjectID:  ticketID,
+			Action:    audit.ActionTicketIssue,
+			Result:    audit.ResultOK,
+			Summary:   "签发一次性 WS ticket，类型 " + kind,
+		}, now); err != nil {
+			return result{}, err
+		}
+		view := ticketView{
+			TicketID:  ticketID,
+			Ticket:    plain,
+			Kind:      kind,
+			ExpiresAt: expiresAt,
+			Path:      EventsPath,
+		}
+		return result{
+			status: http.StatusCreated,
+			data:   map[string]any{"ticket": view},
+			// The idempotency record keeps the credential-free form, so the
+			// generic result store never holds a usable ticket. A replay
+			// rebuilds the plaintext from the instance key instead.
+			storedData: map[string]any{"ticket": view.redacted()},
+		}, nil
+	})
+}
+
+// reissueTicket builds the replay hook of the ticket endpoint. A replay of the
+// same request inside the same live session gets the same ticket value back,
+// because the value is derived from the instance key rather than stored. The
+// hook answers with ok=false, letting the credential-free record through, once
+// the ticket has been consumed or has expired: a spent or dead ticket is never
+// re-issued under the old key.
+func (s *Server) reissueTicket(sessionID string) func(ctx context.Context, tx *sql.Tx, saved storedResult) (any, bool, error) {
+	return func(ctx context.Context, tx *sql.Tx, saved storedResult) (any, bool, error) {
+		var doc struct {
+			Ticket ticketView `json:"ticket"`
+		}
+		if err := json.Unmarshal(saved.Data, &doc); err != nil || doc.Ticket.TicketID == "" {
+			return nil, false, nil
+		}
+		row, err := s.deps.Store.TicketByID(ctx, tx, doc.Ticket.TicketID)
+		if err != nil {
+			if errors.Is(err, sqlite.ErrNotFound) {
+				return nil, false, nil
 			}
-			now := s.nowMS()
-			ticketID := uuid.NewString()
-			expiresAt := now + s.deps.TicketTTL.Milliseconds()
-			if err := s.deps.Store.InsertTicket(ctx, tx, sqlite.Ticket{
-				ID:               ticketID,
-				BrowserSessionID: sc.session.ID,
-				Kind:             kind,
-				Hash:             digest,
-				CreatedAt:        now,
-				ExpiresAt:        expiresAt,
-			}); err != nil {
-				return result{}, err
-			}
-			if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-				RequestID: requestID(r),
-				ActorID:   sc.actorID,
-				ObjectID:  ticketID,
-				Action:    audit.ActionTicketIssue,
-				Result:    audit.ResultOK,
-				Summary:   "签发一次性 WS ticket，类型 " + kind,
-			}, now); err != nil {
-				return result{}, err
-			}
-			view := ticketView{
-				TicketID:  ticketID,
-				Ticket:    plain,
-				Kind:      kind,
-				ExpiresAt: expiresAt,
-				Path:      EventsPath,
-			}
-			return result{
-				status: http.StatusCreated,
-				data:   map[string]any{"ticket": view},
-				// The plain ticket is handed to this caller once. A replay
-				// reports the same ticket_id and expiry without the credential,
-				// so the result store never holds a usable ticket.
-				storedData: map[string]any{"ticket": view.redacted()},
-			}, nil
-		})
+			return nil, false, err
+		}
+		// The same conditions the handshake will apply: the ticket belongs to
+		// this session, no handshake has burned it, and it has not expired. A
+		// ticket that fails any of them is never handed out again.
+		if row.BrowserSessionID != sessionID || row.Kind != doc.Ticket.Kind ||
+			row.ConsumedAt != nil || s.nowMS() >= row.ExpiresAt {
+			return nil, false, nil
+		}
+		view := doc.Ticket
+		view.Ticket = s.ticketCredential(row.BrowserSessionID, row.ID)
+		return map[string]any{"ticket": view}, true, nil
+	}
 }
 
 // eventView is the API shape of a business event.
@@ -283,8 +330,8 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	var handshake sqlite.TicketHandshake
 	err = s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		out, err := s.deps.Store.ConsumeTicketForSession(ctx, tx, sqlite.TicketHandshakeRequest{
-			TicketHash: hashCode(ticketPlain),
-			CookieHash: hashCode(cookie.Value),
+			TicketHash: s.ticketDigest(ticketPlain),
+			CookieHash: s.sessionDigest(cookie.Value),
 			Kind:       StreamEvents,
 			Now:        now,
 			IdleTTLMS:  s.idleTTLMS(),

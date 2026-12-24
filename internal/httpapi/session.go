@@ -20,18 +20,22 @@ import (
 // tokenBytes is the entropy of every credential the service issues.
 const tokenBytes = 32
 
-// newToken returns a random credential and its digest. Only the digest is
-// stored; the plain value is handed to the browser or the local terminal once.
-func newToken() (plain string, digest []byte, err error) {
+// newToken returns a random credential. It is handed to the browser or the
+// local terminal once; what is stored is a digest, never the value (see
+// sessionDigest and ticketDigest).
+func newToken() (string, error) {
 	buf := make([]byte, tokenBytes)
 	if _, err := rand.Read(buf); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	plain = base64.RawURLEncoding.EncodeToString(buf)
-	return plain, hashCode(plain), nil
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// hashCode is the digest used to look a credential up without keeping it.
+// hashCode is the unkeyed digest of a bootstrap credential. Bootstrap
+// credentials keep a plain SHA-256 on purpose: a printed credential that has
+// not been used yet stays valid for its whole TTL, including across a restart,
+// which is exactly how the operator gets back in when a restart invalidated
+// the browser sessions (see instanceKey).
 func hashCode(plain string) []byte {
 	sum := sha256.Sum256([]byte(plain))
 	return sum[:]
@@ -64,7 +68,7 @@ func (s *Server) resolveSession(r *http.Request) (*sessionContext, *apiError) {
 	if err != nil || cookie.Value == "" {
 		return nil, newError(http.StatusUnauthorized, CodeUnauthenticated, "缺少会话 Cookie")
 	}
-	sess, err := s.deps.Store.SessionByTokenHash(r.Context(), s.deps.Store.Read(), hashCode(cookie.Value))
+	sess, err := s.deps.Store.SessionByTokenHash(r.Context(), s.deps.Store.Read(), s.sessionDigest(cookie.Value))
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return nil, newError(http.StatusUnauthorized, CodeSessionInvalid, "会话无效")
@@ -202,12 +206,13 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plainSession, sessionDigest, err := newToken()
+	plainSession, err := newToken()
 	if err != nil {
 		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "无法生成会话"))
 		return
 	}
-	csrfPlain, _, err := newToken()
+	sessionDigest := s.sessionDigest(plainSession)
+	csrfPlain, err := newToken()
 	if err != nil {
 		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "无法生成 CSRF 令牌"))
 		return
@@ -353,12 +358,13 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	now := s.nowMS()
 
-	plainSession, sessionDigest, err := newToken()
+	plainSession, err := newToken()
 	if err != nil {
 		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "无法生成会话"))
 		return
 	}
-	csrfPlain, _, err := newToken()
+	sessionDigest := s.sessionDigest(plainSession)
+	csrfPlain, err := newToken()
 	if err != nil {
 		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "无法生成 CSRF 令牌"))
 		return
