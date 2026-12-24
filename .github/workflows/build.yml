@@ -1,0 +1,212 @@
+name: Build
+
+# 跨平台构建与打包：先跑完整 CI，再按矩阵构建独立 Web 服务与桌面包，最后汇总校验并生成
+# SHA256SUMS。三个入口：
+#   - workflow_call：由 release.yml 在版本标签校验之后调用；
+#   - workflow_dispatch：手动验证；
+#   - push 到 build/**：默认分支还没合入时也能先验证打包。
+#
+# 不监听标签：标签只走 release.yml，否则同一个标签会被构建两次。
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: '本次构建的版本号（严格 semver，不带 v 前缀）；留空则取 desktop/package.json 的版本'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      version:
+        description: '本次构建实际使用的版本号'
+        value: ${{ jobs.prepare.outputs.version }}
+      bundle:
+        description: '齐套产物与 SHA256SUMS 所在产物包的名字'
+        value: ${{ jobs.aggregate.outputs.bundle }}
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '可选的版本号（严格 semver，不带 v 前缀）；留空则取 desktop/package.json 的版本'
+        required: false
+        default: ''
+  push:
+    branches:
+      - 'build/**'
+
+# 构建只需要读仓库：不发 Release、不写任何东西。写权限只在 release.yml 的发布作业上，
+# 而那一步由 release.yml 自己声明——构建工作流拿不到写权限，也不可能发布。
+permissions:
+  contents: read
+
+concurrency:
+  group: luwu-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: 1.26.x
+  NODE_VERSION: '22'
+  GOTOOLCHAIN: local
+
+jobs:
+  prepare:
+    name: 解析版本号
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # 版本号只经环境变量进来，不拼进命令行；不是严格 semver 就到这里为止。
+      - id: version
+        name: 校验版本号
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: node .github/scripts/resolve-version.mjs
+
+  # 先 CI 再打包：测试没过，一个产物都不构建。
+  ci:
+    name: 先跑 CI
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: 构建 ${{ matrix.os }}-${{ matrix.arch }}
+    needs:
+      - ci
+      - prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # 一个平台失败也要看清其余平台的结果，不互相取消。
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            os: mac
+            arch: arm64
+          - runner: macos-15
+            os: mac
+            arch: x64
+          - runner: windows-2025
+            os: win
+            arch: x64
+          - runner: ubuntu-24.04
+            os: linux
+            arch: x64
+          - runner: ubuntu-24.04
+            os: linux
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: 锁文件镜像源换成 npmjs
+        run: node .github/scripts/rewrite-lockfile-registry.mjs web/package-lock.json desktop/package-lock.json
+
+      - name: 安装前端依赖（不跑后置脚本）
+        run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+
+      - name: 安装桌面端依赖（不跑后置脚本）
+        run: npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+
+      - name: 构建前端产物
+        run: npm --prefix web run build
+
+      # 版本号来自 prepare（标签/输入/清单三者之一），只经环境变量传入脚本。
+      - name: 把版本写进桌面端清单与锁文件
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/set-desktop-version.mjs
+
+      # 独立 Web 服务：-tags webui 把 web/dist 编进 Go 二进制，再打成 tar.gz（Windows 为 zip）。
+      # 交叉构建只靠 GOOS/GOARCH（CGO_ENABLED=0），不需要 arm64 运行器。
+      - name: 构建并打包独立 Web 服务
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: node .github/scripts/pack-server.mjs
+
+      # 桌面包：electron-builder 显式 --publish never、不签名不公证，产物名写死版本/平台/架构。
+      # 直接调脚本而不是 `npm run`：npm 传参要写 `--`，在三种运行器的 shell 上写法不一致。
+      - name: 打包桌面端安装器
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: node desktop/scripts/pack-release.mjs
+
+      - name: 列出本平台产物
+        run: ls build/release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luwu-${{ matrix.os }}-${{ matrix.arch }}
+          path: build/release
+          if-no-files-found: error
+          retention-days: 7
+
+  aggregate:
+    name: 汇总校验与 SHA256SUMS
+    needs:
+      - build
+      - prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle: ${{ steps.bundle.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # 五个平台的产物全部下载到同一个目录：merge-multiple 后文件名必须互不冲突。
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: luwu-*
+          merge-multiple: true
+          path: build/release
+
+      # 精确齐套：少一件、多一件、名字不对、不是那个格式、归档里没有可执行的 luwu 都失败。
+      - id: verify
+        name: 校验齐套并生成 SHA256SUMS
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/verify-release-files.mjs --dir build/release
+
+      - name: 列出汇总产物
+        run: ls -l build/release
+
+      - id: bundle
+        name: 定下产物包名
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: echo "bundle=luwu-${VERSION}-bundle" >> "$GITHUB_OUTPUT"
+
+      # 短期保存：Artifacts 只留 7 天，够一次发布核对；版本标签的正式产物只在草稿 Release 里。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.bundle.outputs.bundle }}
+          path: build/release
+          if-no-files-found: error
+          retention-days: 7

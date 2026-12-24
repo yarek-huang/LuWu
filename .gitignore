@@ -3,3 +3,6 @@ web/node_modules/
 web/dist/
 web/.vite/
 *.tsbuildinfo
+
+# 构建与汇总目录：CI 在这里攒每个平台的产物，下次构建前清空。不入库。
+build/

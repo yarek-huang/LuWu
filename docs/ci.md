@@ -1,0 +1,202 @@
+# 自动测试、跨平台构建与草稿 Release
+
+三个工作流，各自只做一件事：
+
+| 工作流 | 触发 | 做什么 | 权限 |
+| --- | --- | --- | --- |
+| `ci.yml` | push 到 `main` / `dev/**` / `integration/**`、所有 `pull_request`、被下面两个工作流复用调用（`workflow_call`） | 前端测试与构建、桌面端 mock 测试、`go vet`、`go test -race` | `contents: read` |
+| `build.yml` | `workflow_call`、`workflow_dispatch`、push 到 `build/**` | 先跑完整 CI，再按矩阵构建五种平台的独立 Web 服务与桌面包，最后汇总校验齐套并生成 `SHA256SUMS` | `contents: read` |
+| `release.yml` | push 到版本标签 `v*` | 严格校验 semver 标签 → 调用 `build.yml` → 只有全部成功才用一个最小权限作业创建**草稿** Release | 顶层 `contents: read`；只有发布作业 `contents: write` |
+
+## 1. 为什么不会双跑
+
+- `ci.yml` 的 push 触发只列研发分支，**不列** `build/**`，也**不列**任何标签。
+- `build.yml` 的 push 触发只有 `build/**`，同样不列标签；它内部调用 `ci.yml`。
+- `release.yml` 只监听 `v*` 标签；它内部调用 `build.yml`，`build.yml` 再调用 `ci.yml`。
+
+所以：推 `build/x` 只有一次 CI（由 `build.yml` 调起来），打 `v0.1.0` 标签也只有一次构建，
+不会出现「分支一条流水线、标签又一条流水线」各跑一遍的情况。
+
+同一个分支连续推送时，`ci.yml` 按 ref 排队；只有 `pull_request` 会取消上一次
+（`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`）。分支推送与发布构建
+都不取消，`build.yml`、`release.yml` 更是明确 `cancel-in-progress: false`——已经开始的
+发布构建绝不被后来者打断。
+
+## 2. 权限边界
+
+- 三个工作流的**顶层**权限都是 `contents: read`，被复用的 `build.yml` 因此也拿不到写权限
+  （可复用工作流的权限上限由调用方决定）。
+- 全仓只有一处 `contents: write`：`release.yml` 的 `release` 作业，它的步骤只有三步——
+  下载汇总产物、按 `SHA256SUMS` 复核摘要、创建草稿 Release。
+- 每个 `checkout` 都写 `persist-credentials: false`：仓库凭据不留在工作区的 git 配置里。
+- 全程不使用 `secrets.`，不引用任何签名、公证或发布凭据；`pull_request_target` 一次都没有。
+
+## 3. 运行器与工具链
+
+只用 GitHub 公开的标准运行器，且写明确版本，不用 `-latest`、不用大包运行器、不用预览镜像：
+
+| 平台 | 运行器 | 架构 | 说明 |
+| --- | --- | --- | --- |
+| macOS | `macos-15` | arm64、x64 | 两个架构都在 arm64 运行器上构建，x64 由 electron-builder 取对应的 Electron |
+| Windows | `windows-2025` | x64 | |
+| Linux | `ubuntu-24.04` | x64、arm64 | arm64 在 x64 运行器上交叉构建（`CGO_ENABLED=0` + `GOARCH=arm64`） |
+
+工具链：Node 22（`22` → 取最新的 22.x）、Go 1.26.x。`GOTOOLCHAIN=local` 写死，不允许
+`go` 命令自行去下载别的工具链——装了哪个版本就用哪个版本，缺版本直接失败。
+
+## 4. 锁文件与 npm 源
+
+`web/package-lock.json` 与 `desktop/package-lock.json` 的 `resolved` 都指向
+`registry.npmmirror.com`，美区运行器取不到。`npm ci` 只认锁文件里的 `resolved`，改 npm
+的 registry 配置没用，所以每次安装前跑一次替换：
+
+```bash
+node .github/scripts/rewrite-lockfile-registry.mjs web/package-lock.json desktop/package-lock.json
+```
+
+- 只替换 `"resolved"` 里的主机名为 `registry.npmjs.org`，路径与 `sha512` 摘要不动——镜像站
+  的 tarball 路径与 npmjs 一致，替换后 `npm ci` 仍按摘要校验内容。
+- 替换只发生在运行器的工作区，**入库的锁文件保持原样**。
+- 脚本会在替换后核对：没有残留镜像主机、文件仍是合法 JSON、条目数不变；找不到可替换的
+  地址就直接失败（锁文件来源变了要有人看一眼）。
+
+所有安装都带 `--ignore-scripts`：测试与打包都不需要依赖的后置脚本（桌面端测试用 Node
+mock 替换 `electron`，不需要下载 Electron 二进制）。
+
+## 5. 产物清单
+
+一次构建产出 15 件产物，加 `SHA256SUMS` 共 16 件进草稿 Release。文件名由
+`.github/scripts/release-manifest.mjs` 一处决定：
+
+| 平台-架构 | 独立 Web 服务 | 桌面端安装器 |
+| --- | --- | --- |
+| mac-arm64 | `luwu-<版本>-darwin-arm64.tar.gz` | `LuWu-<版本>-mac-arm64.dmg`、`LuWu-<版本>-mac-arm64.zip` |
+| mac-x64 | `luwu-<版本>-darwin-amd64.tar.gz` | `LuWu-<版本>-mac-x64.dmg`、`LuWu-<版本>-mac-x64.zip` |
+| win-x64 | `luwu-<版本>-windows-amd64.zip` | `LuWu-<版本>-win-x64.exe`、`LuWu-<版本>-win-x64.zip` |
+| linux-x64 | `luwu-<版本>-linux-amd64.tar.gz` | `LuWu-<版本>-linux-x64.AppImage`、`LuWu-<版本>-linux-x64.deb` |
+| linux-arm64 | `luwu-<版本>-linux-arm64.tar.gz` | `LuWu-<版本>-linux-arm64.AppImage`、`LuWu-<版本>-linux-arm64.deb` |
+
+服务包用 Go 的 `goos/goarch` 三元组命名，桌面包用 electron 的平台/架构叫法，两者一眼可分。
+
+### 独立 Web 服务（内嵌前端）
+
+```bash
+npm --prefix web ci --ignore-scripts --no-audit --no-fund
+npm --prefix web run build          # 生成 web/dist
+go build -tags webui -trimpath ...  # -tags webui 让 web/dist 编进二进制
+```
+
+- `-tags webui` 是关键：带这个标签构建，`web/webui.go` 才生效，页面与 `/api/v1` 同源；
+  不带标签的构建对页面路径返回 503 并说明构建方法（`web/webui_noui.go`）。
+- 打包用 `tar -czf`（Unix）与 PowerShell `Compress-Archive`（Windows），脚本
+  `.github/scripts/pack-server.mjs` 把两个平台的差别收在一处，工作流里只有一行。
+- **保权限**：tar 保留可执行位，解包即用；汇总校验会用 `tar -tvzf` 逐件确认 `luwu` 上是
+  `-rwx` 开头的权限行，权限丢了就失败（zip 在 Windows 上不需要权限位）。
+
+### 桌面端安装器
+
+```bash
+node desktop/scripts/pack-release.mjs --os mac --arch arm64
+```
+
+脚本内部只做一件事：用 electron-builder 出安装器，并且**明确 `--publish never`**、
+**不签名、不公证**：
+
+- `--publish never` 写死在命令行里；同时清空 `CSC_LINK`、`CSC_KEY_PASSWORD`、
+  `APPLE_ID`、`APPLE_API_KEY`、`GH_TOKEN`、`GITHUB_TOKEN` 等变量，并设
+  `CSC_IDENTITY_AUTO_DISCOVERY=false`，运行器上就算有钥匙串身份也用不上。
+- 打包前核对 `desktop/package.json`：`build.publish` 必须是 `null`、
+  `mac.identity` 必须是 `null`、`win.signAndEditExecutable` 必须是 `false`、不许出现
+  `notarize` / `certificateFile` 之类的字段；任何一条被改过就直接失败。
+- 打包后核对 `desktop/dist`：预期的安装器一件不少、一件不空；出现名字对不上的
+  `LuWu-*` 文件（例如少了 `-x64`）就失败。
+
+### 为什么产物名要写死
+
+electron-builder 的默认命名对 x64 会省略 `-x64`，于是 macOS 上会出现
+`LuWu-0.1.0.dmg` 与 `LuWu-0.1.0-arm64.dmg` 并排——分不清架构，两个架构还可能互相覆盖。
+所以 `artifactName` 里的版本、平台、架构全部写成字面量，只留 `${ext}` 给 electron-builder：
+
+```
+LuWu-<版本>-<平台>-<架构>.${ext}
+```
+
+## 6. 版本号
+
+版本号有三个来源，规则只有一份（`.github/scripts/semver.mjs`）：
+
+| 场景 | 来源 | 规则 |
+| --- | --- | --- |
+| 版本标签 | `v0.1.0` | 必须 `v` 开头，后面是**严格**语义化版本：`MAJOR.MINOR.PATCH`，可带 `-rc.1` 形式的预发布后缀；不许前导零（`01.2.3`）、不许 build metadata（`+abc`）、不许 `v1.2` |
+| 手动/被复用调用 | `inputs.version` | 同上，但不带 `v` 前缀 |
+| 构建分支 | `desktop/package.json` | 清单里已经定死的版本 |
+
+标签或输入的版本号只经**环境变量**进入脚本（`TAG` / `REQUESTED_VERSION`），绝不拼进命令行。
+解析出的版本写进 `desktop/package.json` 与 `desktop/package-lock.json`
+（`.github/scripts/set-desktop-version.mjs`），因为 electron-builder 的版本来自清单，
+不改清单打出来的包还叫 `0.1.0`。写版本号时会核对 `electron` 与 `electron-builder` 仍是
+精确锁定的版本，防止顺手改坏工具链。
+
+## 7. 汇总校验
+
+每个平台的产物先传成一份 artifact（`luwu-<平台>-<架构>`，保留 7 天），汇总作业把它们
+下载到同一个目录（`pattern: luwu-*` + `merge-multiple: true`），再逐条核对：
+
+- **精确齐套**：预期 15 件，少一件、多一件、名字不符都失败。预期清单来自
+  `release-manifest.mjs`，不是从产物反推出来的。
+- **格式签名**：gzip、zip、PE（`MZ`）、ELF、ar（deb）按文件头核对，dmg 核对文件尾的
+  `koly` 签名——空壳或错格式过不去。
+- **归档内容**：`tar -tzf` / `tar -tvzf` 确认服务包里 `luwu` 带可执行位、`LICENSE` 在；
+  `unzip -Z1` 确认 Windows 服务包里有 `luwu.exe`，桌面 zip 里有 `LuWu.app/` 或 `LuWu.exe`。
+- **`SHA256SUMS`**：按文件名排序生成，写完立刻按它自己再核一遍（行数、文件名集合、
+  每一条摘要重新算）。发布作业在上传前还会再跑一次 `sha256sum -c --strict SHA256SUMS`。
+
+汇总产物传成 `luwu-<版本>-bundle`，**保留 7 天**（`retention-days: 7`）：正式产物只在
+草稿 Release 里，Artifacts 只是这次发布的短期中转。
+
+## 8. 草稿 Release：不公开、不覆盖
+
+`release.yml` 的发布作业只做一件事：
+
+```bash
+gh release view "$TAG" --repo "$GITHUB_REPOSITORY"   # 已存在（含草稿）→ 直接失败
+gh release create "$TAG" --draft --title ... --notes-file notes.md release/*
+```
+
+- **永远草稿**：`--draft` 写死，脚本里没有 `gh release edit`、没有 `--latest`，全仓也没有
+  任何把草稿改成公开的命令。是否公开由人决定。
+- **绝不覆盖**：先 `gh release view` 查同名 Release，存在就 `exit 1`；没有 `--clobber`、
+  没有 `gh release delete`，不会删了重来，也不会改已有草稿的内容。
+- 只有 `verify`、`build` 都成功才会跑到这一步（`needs: [verify, build]`）。
+- Release 正文写明产物未签名、未公证，以及各平台首次打开会遇到什么。
+
+## 9. 明确不做的事
+
+- 不在 CI 里启动产品：不跑 `luwu serve`、不启动 Electron、不连节点、不碰任何真实数据目录。
+- 不 `git push`、不触发别的仓库或工作流、不发 npm 包、不推镜像。
+- 不签名、不公证、不发布、不把草稿改成公开。
+- 不引用任何秘密；不使用第三方 action（只用 `actions/*` 官方 action 与本地可复用工作流）。
+
+## 10. 本地校验
+
+```bash
+# 工作流静态校验（读取 .github/workflows 下的文件）
+go test ./internal/ci/
+
+# 桌面端脚本与清单的静态/单元校验（不需要安装 Electron）
+npm --prefix desktop test
+
+# 工作流语法与语义检查（需要网络取 actionlint，走 go 的工具链）
+export PATH="/Users/huangyk/private/github/LuWu/.git/luwu-dev/go/bin:$PATH" GOTELEMETRY=off
+go run github.com/rhysd/actionlint/cmd/actionlint@latest
+```
+
+`internal/ci` 里断言的是本文档写下的每一条硬约束：触发条件不双跑、顶层只读、只有发布
+作业能写、`--publish never` 与签名变量清空、`run` 步骤里没有表达式插值、只钉官方 action
+与三个标准运行器、矩阵与产物清单一致、文档在位。
+
+## 11. 未在本轮验证的部分
+
+本地只做了静态校验（见 [docs/acceptance/31.md](acceptance/31.md)）。真实的
+GitHub Actions 运行、五个平台的交叉打包、产物的实际可运行性，都需要推到远端由人核对：
+本轮没有推送、没有触发远端工作流。

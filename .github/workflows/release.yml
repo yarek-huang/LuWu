@@ -1,0 +1,104 @@
+name: Release
+
+# 版本标签 v* 的唯一入口：
+#   1. verify   —— 严格校验语义化版本标签；
+#   2. build    —— 复用 build.yml（先 CI，再五平台构建打包、汇总校验与 SHA256SUMS）；构建只读；
+#   3. release  —— 只有前面全成功才跑，用最小权限（contents: write）创建**草稿** Release。
+#
+# 不公开、不覆盖：Release 永远是草稿，是否公开由人决定；标签已有 Release 时直接失败，
+# 既不改已有草稿，也不删重来。
+on:
+  push:
+    tags:
+      - 'v*'
+
+# 顶层只读：被复用的 build.yml 因此拿不到任何写权限。
+permissions:
+  contents: read
+
+concurrency:
+  group: luwu-release-${{ github.ref }}
+  # 发布构建绝不中途取消。
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: 校验版本标签
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 标签经环境变量进来：不是 v 加严格 semver 就直接失败，后面一个作业都不会跑。
+      - id: version
+        name: 严格校验 semver 标签
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node .github/scripts/resolve-version.mjs
+
+  build:
+    name: 测试与构建
+    needs: verify
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.verify.outputs.version }}
+
+  release:
+    name: 创建草稿 Release
+    needs:
+      - verify
+      - build
+    runs-on: ubuntu-24.04
+    # 全流程只有这一步拿写权限，且只做一件事：创建草稿 Release。
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: release
+
+      # 上传前先按清单复核一遍摘要：少一件或内容变了都不会进 Release。
+      - name: 复核 SHA256SUMS
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum -c --strict SHA256SUMS
+
+      - name: 创建草稿 Release（已有同名 Release 即失败，不覆盖、不公开）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::标签 $TAG 已经有 Release（含草稿）。这里只新建草稿，不覆盖已有、不改公开状态。"
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          未签名、未公证的构建产物，仅供核对与内部验证。
+
+          - 独立 Web 服务：luwu-<版本>-<平台>-<架构>.tar.gz（Windows 为 .zip），已内嵌前端页面（-tags webui）。
+            macOS / Linux 归档保留可执行位，解包即用；服务仍由你自己启动，参数与账号照旧。
+          - 桌面包：macOS 为 dmg + zip，Windows 为 nsis + zip，Linux 为 AppImage + deb，
+            每个架构的文件名都带 -<架构>，不会互相覆盖。
+          - SHA256SUMS：上面两类的全部产物的 SHA-256，按文件名排序。
+
+          未签名、未公证意味着系统会拦：macOS 首次打开需要放行，Windows 会提示未知发布者，
+          Linux 需要自行确认可执行权限。签名、公证与公开发布都不在本工作流范围内，
+          本 Release 保持草稿状态，是否公开由人决定。
+          NOTES
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "LuWu $VERSION（未签名草稿）" \
+            --notes-file notes.md \
+            release/*

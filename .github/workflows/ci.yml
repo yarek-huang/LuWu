@@ -1,0 +1,106 @@
+name: CI
+
+# 自动测试：研发分支的 push 与所有 pull_request，并作为可复用工作流被 build.yml 调用。
+#
+# 有意**不**监听 build/** 与 v* 标签：那两个入口分别由 build.yml（构建分支验证）和
+# release.yml（版本标签）自己调用本工作流一次。若在这里再挂一遍，同一个提交就会被跑两次
+# ——构建分支与版本标签各双跑一遍，正是要避免的事。
+on:
+  push:
+    branches:
+      - main
+      - 'dev/**'
+      - 'integration/**'
+  pull_request:
+  workflow_call:
+
+# 只读：测试不需要写仓库里的任何东西，token 也不留给后续步骤（checkout 关掉凭据持久化）。
+permissions:
+  contents: read
+
+concurrency:
+  group: luwu-ci-${{ github.ref }}
+  # 只有 PR 会被后一次推送取消；分支推送与发布构建排队等待，不打断正在跑的那一次。
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # 版本工具链：Go 1.26.x、Node 22 最新 22.x。
+  GO_VERSION: 1.26.x
+  NODE_VERSION: '22'
+  # 不允许 go 命令自行下载别的工具链：装的是什么版本就用什么版本，缺版本就直接失败。
+  GOTOOLCHAIN: local
+
+jobs:
+  web:
+    name: Web 测试与构建
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # 锁文件里的 resolved 指向国内镜像，美区运行器上取不到；安装前就地换成 npmjs。
+      - name: 锁文件镜像源换成 npmjs
+        run: node .github/scripts/rewrite-lockfile-registry.mjs web/package-lock.json
+
+      - name: 安装依赖（不跑后置脚本）
+        run: npm --prefix web ci --ignore-scripts --no-audit --no-fund
+
+      - name: 前端测试
+        run: npm --prefix web test
+
+      - name: 前端类型检查与构建
+        run: npm --prefix web run build
+
+      - name: 核对构建产物
+        run: test -f web/dist/index.html
+
+  desktop:
+    name: 桌面端 mock 测试
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: 锁文件镜像源换成 npmjs
+        run: node .github/scripts/rewrite-lockfile-registry.mjs desktop/package-lock.json
+
+      # --ignore-scripts：测试用 Node mock 替换 electron，既不需要 Electron 二进制，
+      # 也就不在 CI 里去下载它。
+      - name: 安装依赖（不跑后置脚本）
+        run: npm --prefix desktop ci --ignore-scripts --no-audit --no-fund
+
+      - name: 桌面端 mock 测试
+        run: npm --prefix desktop test
+
+  go:
+    name: Go 静态检查与竞态测试
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race ./...

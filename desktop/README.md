@@ -90,6 +90,18 @@ npm run pack      # electron-builder --dir，只产出当前平台的未打包�
 **签名、公证、安装器与自动更新都不在本次范围内**：本轮只做开发启动与未签名目录
 打包，产物仅供本机核对。分发前需要另行授权处理各平台的签名与公证。
 
+### 4.1 发布用安装器（CI 用，仍然不签名不公证不发布）
+
+```bash
+VERSION=0.1.0 node scripts/pack-release.mjs --os mac --arch arm64   # 或 npm run pack:release -- --os mac --arch arm64
+```
+
+`pack:release` 与 `pack` 的分工：`pack` 只出未签名目录供本机核对；`pack:release` 出安装器
+（macOS dmg + zip、Windows nsis + zip、Linux AppImage + deb），供 GitHub Actions 汇总进
+**草稿** Release。它同样**明确 `--publish never`、不签名、不公证**，并且把版本号、平台、
+架构写死进产物名（electron-builder 的默认命名会对 x64 省略 `-x64`，两个架构会撞名）。
+触发条件、产物清单与权限边界见 [docs/ci.md](../docs/ci.md)。
+
 进包的文件是白名单：`build.files` 只有 `src/**/*` 与 `package.json`。测试与脚本
 不进包。
 

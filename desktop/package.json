@@ -10,7 +10,8 @@
     "dev": "node scripts/dev.mjs",
     "start": "electron .",
     "test": "node --test \"test/**/*.test.js\"",
-    "pack": "node scripts/pack-unsigned.mjs"
+    "pack": "node scripts/pack-unsigned.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "devDependencies": {
     "electron": "45.8.2",
