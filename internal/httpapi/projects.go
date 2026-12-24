@@ -113,7 +113,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.runIdempotent(w, r, sc, "project.create", body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+	s.runIdempotent(w, r, sc, idemRequest{operation: "project.create"}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
@@ -224,7 +224,9 @@ func (s *Server) handleRenameProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.runIdempotent(w, r, sc, "project.update", body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+	// The target is the addressed project: the same key aimed at another
+	// project must conflict instead of replaying this one's result.
+	s.runIdempotent(w, r, sc, idemRequest{operation: "project.update", target: projectID}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
@@ -296,7 +298,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.runIdempotent(w, r, sc, "repository.create", body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+	s.runIdempotent(w, r, sc, idemRequest{operation: "repository.create", target: projectID}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}

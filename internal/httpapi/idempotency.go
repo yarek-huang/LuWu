@@ -16,8 +16,20 @@ import (
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
-// idemConflict is the internal signal for "same key, different payload".
-var idemConflict = errors.New("httpapi: idempotency key reused with a different payload")
+// idemConflict is the internal signal for "same key, different request".
+var idemConflict = errors.New("httpapi: idempotency key reused with a different request")
+
+// idemRequest describes the identity of one idempotent operation.
+type idemRequest struct {
+	// operation names the action. It is stored as is, so an operation whose
+	// result is bound to one browser session carries that scope in its name
+	// and a record written by another session is never replayed.
+	operation string
+	// target is the id of the object the action addresses (the {id} path
+	// segment), empty for collection level actions. It is part of the request
+	// digest: the same key aimed at another object is another request.
+	target string
+}
 
 // idemInput is what the operation body receives about the request envelope.
 type idemInput struct {
@@ -29,14 +41,17 @@ type idemInput struct {
 // runIdempotent executes a state changing operation exactly once per
 // (actor, operation, key).
 //
-// Ordering (§4.1): authentication and CSRF already happened; the payload digest
+// Ordering (§4.1): authentication and CSRF already happened; the request digest
 // is computed; then inside one serialized write transaction the idempotency
 // record is looked up before any precondition or mutation.
 //
-//   - same key, same payload  -> the stored result is replayed, the operation
+//   - same key, same request  -> the stored result is replayed, the operation
 //     body does not run again, even if the object advanced since;
-//   - same key, other payload -> 409 IDEMPOTENCY_CONFLICT;
+//   - same key, other request -> 409 IDEMPOTENCY_CONFLICT;
 //   - new key                 -> the body runs once and its result is stored.
+//
+// "Same request" means the same addressed object, the same If-Match revision
+// and the same canonical payload: see requestDigest.
 //
 // Only successful results are stored, so a rejected request leaves the key
 // reusable and the caller can fix the input and retry.
@@ -44,7 +59,7 @@ func (s *Server) runIdempotent(
 	w http.ResponseWriter,
 	r *http.Request,
 	sc *sessionContext,
-	operation string,
+	req idemRequest,
 	body []byte,
 	fn func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error),
 ) {
@@ -59,13 +74,13 @@ func (s *Server) runIdempotent(
 		return
 	}
 
-	digest := payloadDigest(body)
-
 	ifMatch, apiErr := parseIfMatch(r)
 	if apiErr != nil {
 		writeError(w, r, apiErr)
 		return
 	}
+
+	digest := requestDigest(req.target, ifMatch, body)
 
 	in := idemInput{key: key, digest: digest, ifMatch: ifMatch}
 	ctx := r.Context()
@@ -78,7 +93,7 @@ func (s *Server) runIdempotent(
 	)
 
 	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		existing, err := s.deps.Store.OperationRequest(ctx, tx, sc.actorID, operation, key)
+		existing, err := s.deps.Store.OperationRequest(ctx, tx, sc.actorID, req.operation, key)
 		if err == nil {
 			if existing.PayloadDigest != digest {
 				return idemConflict
@@ -97,22 +112,28 @@ func (s *Server) runIdempotent(
 		}
 		outcome.status = normalizeStatus(outcome.status)
 
+		// A result that carries a one time credential persists its
+		// credential-free form; everything else persists as produced.
+		persisted := outcome.data
+		if outcome.storedData != nil {
+			persisted = outcome.storedData
+		}
 		raw, err := json.Marshal(storedResult{
-			Data:      marshalData(outcome.data),
+			Data:      marshalData(persisted),
 			Revision:  outcome.revision,
 			RequestID: requestID(r),
 		})
 		if err != nil {
 			return err
 		}
-		target := ""
-		if outcome.location != "" {
+		target := req.target
+		if target == "" && outcome.location != "" {
 			target = outcome.location
 		}
 		record := sqlite.OperationRequest{
 			ID:            uuid.NewString(),
 			ActorID:       sc.actorID,
-			Operation:     operation,
+			Operation:     req.operation,
 			Key:           key,
 			PayloadDigest: digest,
 			Status:        int64(outcome.status),
@@ -133,7 +154,8 @@ func (s *Server) runIdempotent(
 	switch {
 	case errors.Is(err, idemConflict):
 		writeError(w, r, newError(http.StatusConflict, CodeIdempotencyConflict,
-			"同一 Idempotency-Key 被用于不同参数").with("idempotency_key", key))
+			"同一 Idempotency-Key 被用于不同的目标、版本或参数").
+			with("idempotency_key", key))
 		return
 	case err != nil:
 		var apiErr *apiError
@@ -210,12 +232,34 @@ func marshalData(data any) json.RawMessage {
 	return body
 }
 
-// payloadDigest canonicalizes the request body and hashes it. The cookie and
-// headers are deliberately not part of the digest (§4.1): the key identifies
-// the action, not the transport.
-func payloadDigest(body []byte) string {
-	canonical := canonicalJSON(body)
-	sum := sha256.Sum256(canonical)
+// requestDigest hashes everything that identifies one request: the addressed
+// object, the revision precondition and the canonical payload. The cookie and
+// the other headers stay out of it (§4.1): the key identifies the action, not
+// the transport.
+//
+// The target and the precondition are part of the digest on purpose. Hashing
+// the body alone made a key reuse look like a retry of the original call: the
+// same key sent to another project, or to the same project at a later
+// revision, replayed the first result and silently skipped the write the
+// caller asked for. Now only an identical request replays; a different target
+// or a different version is a conflict.
+func requestDigest(target string, ifMatch *int64, body []byte) string {
+	canonical := string(canonicalJSON(body))
+	doc := struct {
+		Body    string `json:"body"`
+		Target  string `json:"target"`
+		IfMatch *int64 `json:"if_match"`
+	}{
+		Body:    canonical,
+		Target:  target,
+		IfMatch: ifMatch,
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		// Unreachable for these field types; keep the digest distinct anyway.
+		encoded = []byte(target + "\x00" + canonical)
+	}
+	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
 

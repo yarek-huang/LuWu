@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -286,15 +287,24 @@ func (s *Server) hostAllowed(host string) bool {
 // checkOrigin enforces the exact allowed Origin (§4.1, §6.4). A missing Origin
 // is refused rather than accepted, because a browser always sends one on a
 // state changing request and its absence means an unexpected caller.
+//
+// A repeated Origin is refused as well: with two values a proxy, a middleware
+// and the handler can each read a different one, so the only safe reading of
+// an ambiguous header is to reject the request.
 func (s *Server) checkOrigin(r *http.Request) *apiError {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
+	values := r.Header.Values("Origin")
+	if len(values) == 0 || strings.TrimSpace(values[0]) == "" {
 		return newError(http.StatusForbidden, CodeOriginRequired, "缺少 Origin 请求头")
 	}
+	if len(values) > 1 {
+		return newError(http.StatusForbidden, CodeOriginNotAllowed, "Origin 请求头重复").
+			with("origin_count", len(values))
+	}
+	origin := strings.TrimSpace(values[0])
 	if strings.EqualFold(origin, "null") {
 		return newError(http.StatusForbidden, CodeOriginNotAllowed, "不接受的 Origin")
 	}
-	if s.originAllowed(origin, r.Host) {
+	if s.originAllowed(origin, r) {
 		return nil
 	}
 	for _, allowed := range s.deps.AllowedOrigins {
@@ -305,15 +315,36 @@ func (s *Server) checkOrigin(r *http.Request) *apiError {
 	return newError(http.StatusForbidden, CodeOriginNotAllowed, "Origin 不是同源地址")
 }
 
-// originAllowed accepts exactly scheme://host where host is the request Host.
-func (s *Server) originAllowed(origin, requestHost string) bool {
-	switch {
-	case strings.HasPrefix(origin, "http://"):
-		return strings.EqualFold(strings.TrimPrefix(origin, "http://"), requestHost)
-	case strings.HasPrefix(origin, "https://"):
-		return strings.EqualFold(strings.TrimPrefix(origin, "https://"), requestHost)
+// originAllowed accepts exactly scheme://host, with no path, query, credentials
+// or fragment, where the scheme is the one the request actually arrived on and
+// the host is the request Host.
+//
+// Matching the scheme matters: a page served over https is a different origin
+// from this plain http loopback listener even when the host and port agree, so
+// `https://127.0.0.1:port` must not be accepted as "same origin".
+func (s *Server) originAllowed(origin string, r *http.Request) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
 	}
-	return false
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	if u.Scheme != requestScheme(r) {
+		return false
+	}
+	if u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+// requestScheme is the scheme the request arrived on.
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 // decodeBody reads a bounded JSON body. Unknown fields are refused so a typo

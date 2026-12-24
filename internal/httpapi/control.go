@@ -82,7 +82,7 @@ func (s *Server) handleActivate(w http.ResponseWriter, r *http.Request) {
 	}
 	reason := strings.TrimSpace(req.Reason)
 
-	s.runIdempotent(w, r, sc, "installation.activate", body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+	s.runIdempotent(w, r, sc, idemRequest{operation: "installation.activate"}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		inst, err := s.deps.Store.Installation(ctx, tx)
 		if err != nil {
 			return result{}, err

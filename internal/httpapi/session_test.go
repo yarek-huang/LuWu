@@ -196,6 +196,44 @@ func TestWrongOriginIsRejected(t *testing.T) {
 		}
 	})
 
+	t.Run("wrong scheme", func(t *testing.T) {
+		// This listener is plain http on loopback, so an https page is a
+		// different origin even with the same host and port.
+		headers := h.writeHeaders(csrf, "key-origin-5")
+		headers["Origin"] = "https://" + strings.TrimPrefix(h.origin, "http://")
+		resp := h.do(http.MethodPost, "/api/v1/projects", map[string]string{"name": "x"}, headers)
+		if resp.status != http.StatusForbidden || resp.errorCode() != httpapi.CodeOriginNotAllowed {
+			t.Fatalf("https origin on an http listener: status=%d code=%q body=%s",
+				resp.status, resp.errorCode(), resp.body)
+		}
+	})
+
+	t.Run("repeated origin", func(t *testing.T) {
+		// Two Origin values are ambiguous: a proxy, a middleware and the
+		// handler can each read a different one.
+		header := http.Header{}
+		header.Set(httpapi.CSRFHeader, csrf)
+		header.Set(httpapi.IdempotencyHeader, "key-origin-6")
+		header.Add("Origin", h.origin)
+		header.Add("Origin", h.origin)
+		resp := h.doHeaders(nil, http.MethodPost, "/api/v1/projects", `{"name":"x"}`, header)
+		if resp.status != http.StatusForbidden || resp.errorCode() != httpapi.CodeOriginNotAllowed {
+			t.Fatalf("repeated origin: status=%d code=%q body=%s", resp.status, resp.errorCode(), resp.body)
+		}
+		if count, _ := resp.errorField("origin_count").(float64); count != 2 {
+			t.Errorf("repeated origin reports origin_count = %v, want 2", resp.errorField("origin_count"))
+		}
+	})
+
+	t.Run("origin with a path", func(t *testing.T) {
+		headers := h.writeHeaders(csrf, "key-origin-7")
+		headers["Origin"] = h.origin + "/projects"
+		resp := h.do(http.MethodPost, "/api/v1/projects", map[string]string{"name": "x"}, headers)
+		if resp.status != http.StatusForbidden || resp.errorCode() != httpapi.CodeOriginNotAllowed {
+			t.Fatalf("origin with a path: status=%d code=%q", resp.status, resp.errorCode())
+		}
+	})
+
 	t.Run("non loopback host", func(t *testing.T) {
 		// DNS rebinding: the attacker's name resolves to 127.0.0.1, so the
 		// Host header carries the attacker's domain.
