@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    />
+    <title>LuWu · 服务未连接</title>
+    <style>
+      :root {
+        color-scheme: dark light;
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+        box-sizing: border-box;
+        background: #0f1115;
+        color: #e6e8ee;
+        font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      main {
+        max-width: 560px;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 20px;
+        font-weight: 600;
+      }
+      p {
+        margin: 0 0 12px;
+        color: #a8afbf;
+      }
+      code {
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: #1a1e27;
+        color: #d6dbe7;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 13px;
+      }
+      .target {
+        margin: 16px 0;
+        padding: 12px 14px;
+        border: 1px solid #232833;
+        border-radius: 8px;
+        background: #141821;
+        color: #9fd2ff;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        word-break: break-all;
+      }
+      .build {
+        margin: 16px 0;
+        padding: 12px 14px;
+        border: 1px solid #3b3222;
+        border-radius: 8px;
+        background: #1c1810;
+      }
+      .build p {
+        color: #d9c9a3;
+      }
+      .cmd {
+        margin: 0 0 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        color: #f0dcae;
+        word-break: break-all;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        margin-top: 20px;
+      }
+      a.retry {
+        display: inline-block;
+        padding: 8px 18px;
+        border-radius: 6px;
+        background: #2f6feb;
+        color: #fff;
+        text-decoration: none;
+        font-weight: 600;
+      }
+      a.retry:hover {
+        background: #3d7cf5;
+      }
+      .hint {
+        margin: 0;
+        font-size: 13px;
+        color: #7d8595;
+      }
+      .detail {
+        margin-top: 18px;
+        font-size: 12px;
+        color: #666d7d;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="title">控制服务没有响应</h1>
+      <p>
+        LuWu 桌面端不启动服务，它只连接你自己启动的 Go 控制服务。请先在终端里启动服务，桌面端会自动重试。
+      </p>
+      <div class="target" id="target">http://127.0.0.1:7777/</div>
+      <section class="build" id="build" hidden>
+        <p>
+          这个端口上有服务在响应，但它没有把 LuWu 的根页面交出来。多半是这份二进制没有用
+          <code>webui</code> 标签构建。请在仓库根目录重新构建后再启动：
+        </p>
+        <p class="cmd">cd web &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..</p>
+        <p class="cmd">go build -tags webui -o bin/luwu ./cmd/luwu</p>
+      </section>
+      <p id="start">
+        启动示例：<code>luwu serve --data-dir DIR --listen 127.0.0.1:7777</code>，服务需要用
+        <code>-tags webui</code> 构建才能提供根页面。
+      </p>
+      <div class="actions">
+        <a class="retry" id="retry" href="http://127.0.0.1:7777/">立即重试</a>
+        <p class="hint">也可以按菜单里的「重试连接」，或等待自动重试。</p>
+      </div>
+      <p class="detail" id="detail"></p>
+    </main>
+    <script>
+      // 只从主进程附加的查询串里取目标地址与失败原因，不发起任何网络请求。
+      (function () {
+        var params = new URLSearchParams(window.location.search || "");
+        var url = params.get("url") || "";
+        var target = document.getElementById("target");
+        var retry = document.getElementById("retry");
+        if (url && /^http:\/\/[^/]+$/.test(url.replace(/\/$/, ""))) {
+          target.textContent = url;
+          retry.setAttribute("href", url);
+        }
+        // hint=webui 由主进程写入：只有服务确实在响应、但没交出根页面时才展开构建方法。
+        if (params.get("hint") === "webui") {
+          document.getElementById("build").hidden = false;
+          document.getElementById("start").hidden = true;
+          document.getElementById("title").textContent = "服务没有提供 Web UI";
+        }
+        var code = params.get("code") || "";
+        var reason = params.get("reason") || "";
+        var parts = [];
+        if (/^[1-5][0-9][0-9]$/.test(code)) parts.push("HTTP " + code);
+        else if (code) parts.push("错误码 " + code);
+        if (reason) parts.push(reason);
+        if (parts.length) {
+          document.getElementById("detail").textContent = "上次失败：" + parts.join(" · ");
+        }
+      })();
+    </script>
+  </body>
+</html>
