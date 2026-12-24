@@ -53,6 +53,17 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/projects/{id}/tasks", s.handleCreateTask)
 	rt.handle("GET /api/v1/tasks/{id}", s.handleGetTask)
 	rt.handle("PATCH /api/v1/tasks/{id}", s.handleUpdateTask)
+	// Acceptance routes are registered before the delivery creation route: the
+	// candidate list and the evidence a delivery is judged against are part of
+	// the same task surface.
+	rt.handle("GET /api/v1/tasks/{id}/acceptance-input-suggestions", s.handleAcceptanceInputSuggestions)
+	rt.handle("POST /api/v1/tasks/{id}/candidate-sets", s.handleCreateCandidateSet)
+	rt.handle("POST /api/v1/tasks/{id}/evidence", s.handleCreateEvidence)
+	rt.handle("POST /api/v1/tasks/{id}/evidence-conflicts/{cid}/reviews", s.handleConflictReview)
+	rt.handle("GET /api/v1/tasks/{id}/acceptance-review", s.handleAcceptanceReview)
+	rt.handle("POST /api/v1/tasks/{id}/acceptance", s.handleAcceptance)
+	rt.handle("POST /api/v1/tasks/{id}/reopen", s.handleReopen)
+	rt.handle("POST /api/v1/candidates/{id}/availability-checks", s.handleCandidateAvailabilityCheck)
 	rt.handle("POST /api/v1/tasks/{id}/assignments", s.handleCreateAssignment)
 	rt.handle("GET /api/v1/assignments/{id}", s.handleGetAssignment)
 	rt.handle("PATCH /api/v1/assignments/{id}", s.handleUpdateAssignment)

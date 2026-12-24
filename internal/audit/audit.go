@@ -61,6 +61,14 @@ const (
 	ActionDeliveryCreate    = "delivery.create"
 	ActionDeliveryReview    = "delivery.review"
 	ActionAvailabilityCheck = "availability.check"
+
+	// Acceptance: candidates, evidence, conflicts and the human decision.
+	ActionCandidateSetCreate = "candidate_set.create"
+	ActionEvidenceCreate     = "evidence.create"
+	ActionConflictReview     = "evidence.conflict_review"
+	ActionTaskAccept         = "task.accept"
+	ActionTaskReject         = "task.reject"
+	ActionTaskReopen         = "task.reopen"
 )
 
 // Event is one sanitized audit record. It never holds a credential.

@@ -233,9 +233,8 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 				"任务修订已变化，请重新读取后重试").
 				with("current_revision", task.Revision).with("provided_revision", *in.ifMatch)
 		}
-		if task.State == "accepted" {
-			return result{}, newError(http.StatusConflict, CodeConflict,
-				"任务已验收，调整验收范围前必须显式重开")
+		if apiErr := s.guardAcceptedTask(task, "调整验收范围"); apiErr != nil {
+			return result{}, apiErr
 		}
 		title := task.Title
 		if strings.TrimSpace(req.Title) != "" {
@@ -269,8 +268,17 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return result{}, err
 		}
-		if apiErr := s.appendTaskRevision(ctx, tx, *updated, sc.actorID,
-			firstNonEmpty(strings.TrimSpace(req.Reason), "修订任务"), now); apiErr != nil {
+		// A revised acceptance item or a revised required input invalidates
+		// exactly the evidence that depended on the old revision (§7.3).
+		invalidated, apiErr := s.recomputeEvidenceValidity(ctx, tx, *updated, "task_scope", now)
+		if apiErr != nil {
+			return result{}, apiErr
+		}
+		reason := firstNonEmpty(strings.TrimSpace(req.Reason), "修订任务")
+		if len(invalidated) > 0 {
+			reason += "（失效证据 " + itoa(int64(len(invalidated))) + " 项）"
+		}
+		if apiErr := s.appendTaskRevision(ctx, tx, *updated, sc.actorID, reason, now); apiErr != nil {
 			return result{}, apiErr
 		}
 		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
@@ -735,6 +743,13 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 				"分工修订已变化，请重新读取后重试").
 				with("current_revision", assignment.Revision).with("provided_revision", *in.ifMatch)
 		}
+		task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
+		if err != nil {
+			return result{}, err
+		}
+		if apiErr := s.guardAcceptedTask(task, "调整分工范围"); apiErr != nil {
+			return result{}, apiErr
+		}
 		updated := *assignment
 		if strings.TrimSpace(req.BotID) != "" {
 			bot, err := s.deps.Store.Bot(ctx, tx, strings.TrimSpace(req.BotID))
@@ -1015,6 +1030,13 @@ func (s *Server) handleCreateDelivery(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return result{}, err
 		}
+		task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
+		if err != nil {
+			return result{}, err
+		}
+		if apiErr := s.guardAcceptedTask(task, "登记新的交付"); apiErr != nil {
+			return result{}, apiErr
+		}
 		now := s.nowMS()
 		delivery := sqlite.Delivery{
 			ID: uuid.NewString(), AssignmentID: assignment.ID, TaskID: assignment.TaskID,
@@ -1030,6 +1052,22 @@ func (s *Server) handleCreateDelivery(w http.ResponseWriter, r *http.Request) {
 			}
 			return result{}, err
 		}
+		// A new delivery changes the source of any candidate built from an older
+		// delivery of this assignment and repository: those candidates wait for a
+		// human re-confirmation instead of switching version silently (§7.2).
+		if _, err := s.deps.Store.MarkCandidatesReviewDue(ctx, tx, task.ID, assignment.ID, repo.ID,
+			delivery.CreatedAt, "来源交付新增了更新的版本，需要人工重新确认采纳"); err != nil {
+			return result{}, err
+		}
+		updatedTask, apiErr := s.bumpTaskRevision(ctx, tx, task.ID, sc.actorID,
+			"登记交付 "+oid.String(), now)
+		if apiErr != nil {
+			return result{}, apiErr
+		}
+		invalidated, apiErr := s.recomputeEvidenceValidity(ctx, tx, *updatedTask, "delivery", now)
+		if apiErr != nil {
+			return result{}, apiErr
+		}
 		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
 			RequestID: requestID(r), ActorID: sc.actorID, ObjectID: delivery.ID,
 			Action: audit.ActionDeliveryCreate, Result: audit.ResultOK,
@@ -1044,10 +1082,11 @@ func (s *Server) handleCreateDelivery(w http.ResponseWriter, r *http.Request) {
 		return result{
 			status: http.StatusCreated,
 			data: map[string]any{"delivery": map[string]any{
-				"id": delivery.ID, "assignment_id": assignment.ID, "repo_id": repo.ID,
-				"commit_algorithm": oid.Algorithm, "commit_oid": oid.Value,
+				"id": delivery.ID, "assignment_id": assignment.ID, "task_id": task.ID,
+				"repo_id": repo.ID, "commit_algorithm": oid.Algorithm, "commit_oid": oid.Value,
 				"summary": delivery.Summary, "state": delivery.State, "created_at": now,
-			}},
+			}, "task_revision": updatedTask.Revision,
+				"invalidated_evidence_ids": nonNilStrings(invalidated)},
 			location: "/api/v1/deliveries/" + delivery.ID,
 		}, nil
 	})

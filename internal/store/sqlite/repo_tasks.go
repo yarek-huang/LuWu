@@ -646,3 +646,23 @@ func (s *Store) AssignmentPrerequisiteEdges(ctx context.Context, q Querier, task
 	}
 	return edges, rows.Err()
 }
+
+// TouchTaskRevision advances only the task revision, without touching the goal
+// or the acceptance scope. It is how a dependent change (a new candidate, a
+// piece of evidence, a conflict review) makes an open page stale (§3.4).
+func (s *Store) TouchTaskRevision(ctx context.Context, q Querier, id string, expectRevision, now int64) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE tasks SET revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?`,
+		now, id, expectRevision)
+	if err != nil {
+		return fmt.Errorf("sqlite: touch task revision: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrStaleRevision
+	}
+	return nil
+}
