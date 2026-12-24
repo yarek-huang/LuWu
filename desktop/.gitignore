@@ -1,0 +1,5 @@
+# 依赖与打包产物由 npm ci 与打包脚本生成，不入库。
+node_modules/
+dist/
+.cache/
+*.log
