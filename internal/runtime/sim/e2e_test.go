@@ -46,7 +46,8 @@ func (h *harness) ctx() context.Context {
 func (h *harness) claim(runID string, argv []string, cwd string) runtime.LaunchClaim {
 	return runtime.LaunchClaim{
 		RequestID: "req-" + runID, RunID: runID, Node: "node-a",
-		Phase: runtime.PhaseSendClaimed, SendClaimed: true,
+		RecordTrust: runtime.ClaimTrustLocalPersisted,
+		Phase:       runtime.PhaseSendClaimed, SendClaimed: true,
 		ClaimedAt:      time.Now().Add(-time.Second),
 		SentAt:         time.Now(),
 		Argv:           argv,
@@ -490,11 +491,12 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 	}
 
 	// 未越过 claim 的执行在重启后才允许首次发送，且只发一次。
+	// 记录必须是可信完整的本地持久记录：零值或只剩 RunID 的恢复记录只能是 unknown。
 	fresh := runtime.LaunchClaim{
 		RequestID: "req-run-5", RunID: "run-5", Node: "node-a",
-		Phase: runtime.PhasePrepared, SendClaimed: false,
+		RecordTrust: runtime.ClaimTrustLocalPersisted,
+		Phase:       runtime.PhasePrepared, SendClaimed: false,
 		ClaimedAt: time.Now(),
-		SentAt:    time.Now(),
 		Argv:      []string{"codex"}, Cwd: "/work/repo2",
 		Labels: map[string]string{"luwu.run": "run-5"},
 	}

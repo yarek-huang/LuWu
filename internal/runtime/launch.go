@@ -25,6 +25,21 @@ const (
 	PhaseEnded              LaunchPhase = "ended"
 )
 
+// ClaimTrust 说明一份启动资格记录自身的来源。
+//
+// 零值不是“这次执行没有发送过”的意思，而是“这份记录不可信”：它可能还没写、写了一半、
+// 读不出来、只剩一个 id，或者本来就不是本地持久存储里的那一条。
+// 核对与恢复都不许据此下的任何结论——尤其是“未启动”。
+type ClaimTrust string
+
+const (
+	// ClaimTrustUnspecified 是零值：来源不明、缺失或损坏的记录。
+	ClaimTrustUnspecified ClaimTrust = ""
+	// ClaimTrustLocalPersisted 表示这是控制服务本地持久存储里完整写入的一条记录，
+	// 由唯一写入者在进入阶段时一并落盘。只有它能作为本地不变量的依据。
+	ClaimTrustLocalPersisted ClaimTrust = "local_persisted"
+)
+
 // LaunchClaim 是一次派发的唯一启动资格及关联要素。
 //
 // 它是核对（Reconcile）的全部输入之一，因此它记录的必须是证据，不是猜测：
@@ -33,7 +48,10 @@ type LaunchClaim struct {
 	RequestID string
 	RunID     string
 	Node      NodeID
-	Phase     LaunchPhase
+	// RecordTrust 说明这份记录自身的来源。零值（缺失、零值结构、只有 id、损坏）
+	// 时，任何判决都只能是 unknown。
+	RecordTrust ClaimTrust
+	Phase       LaunchPhase
 	// SendClaimed 为真表示唯一的发送入口已经把本执行从 prepared 换到 send_claimed。
 	// 一旦为真，任何恢复流程都不得把它变回可发送。
 	SendClaimed bool
@@ -59,6 +77,57 @@ func (c LaunchClaim) SentTime() time.Time {
 		return c.SentAt
 	}
 	return c.ClaimedAt
+}
+
+// claimIntegrity 报告这份记录本身是不是一条可信、完整的启动资格记录。
+// 返回值第一位是不可信的原因，第二位表示“确实不可信”；调用方必须按 unknown 处理：
+// 缺失、零值结构、只有 RunID、来源不明与写了一半的记录都在此列。
+func claimIntegrity(claim LaunchClaim) (string, bool) {
+	switch {
+	case claim.RunID == "":
+		return "claim_record_missing_run", true
+	case claim.RecordTrust != ClaimTrustLocalPersisted:
+		return "claim_record_untrusted", true
+	case claim.Node == "":
+		return "claim_record_missing_node", true
+	case claim.ClaimedAt.IsZero():
+		return "claim_record_missing_claim_time", true
+	}
+	return "", false
+}
+
+// preSendPhase 报告阶段是否还停在发送之前。
+// 这些阶段都表示发起进程尚未取得发送资格，也尚未有任何可能的发送。
+func preSendPhase(p LaunchPhase) bool {
+	switch p {
+	case PhaseReserved, PhasePreparing, PhasePrepared, PhasePreparationBlocked:
+		return true
+	}
+	return false
+}
+
+// neverSendClaimedReason 报告 claim 是否构成“这次执行从未取得发送资格”的可信证明。
+// 返回空字符串表示构成；非空表示缺证据或记录自相矛盾，此时只能 keep_unknown。
+//
+// 构成证明要求全部成立：记录可信完整并绑定 Run 与节点；没有越过 send claim；
+// 阶段仍在发送之前；没有回执；没有发送时刻。任何一项缺失或矛盾都不构成“未启动”证明。
+func neverSendClaimedReason(claim LaunchClaim) string {
+	if reason, bad := claimIntegrity(claim); bad {
+		return reason
+	}
+	if claim.SendClaimed {
+		return "claim_send_already_claimed"
+	}
+	if !preSendPhase(claim.Phase) {
+		return "claim_phase_contradicts_send_claim"
+	}
+	if claim.Receipt != nil {
+		return "claim_receipt_without_send_claim"
+	}
+	if !claim.SentAt.IsZero() {
+		return "claim_sent_at_without_send_claim"
+	}
+	return ""
 }
 
 // Sender 是唯一一次启动发送的抽象。实现不得包含网络重试。
@@ -130,9 +199,11 @@ func NewLaunchGate() *LaunchGate {
 
 // Claim 记录一次发送资格。同一执行重复 claim 会被接受（恢复时会重新进入同一阶段），
 // 但已经发送过的执行不能再进入发送路径。
+//
+// 它只接受可信完整的记录：来源不明、缺失或自相矛盾的 claim 不能建立发送资格。
 func (g *LaunchGate) Claim(claim LaunchClaim) error {
-	if claim.RunID == "" {
-		return newError(ErrLuwuNotClaimed, "run id required", nil)
+	if reason, bad := claimIntegrity(claim); bad {
+		return newError(ErrLuwuNotClaimed, "claim record is not trusted: "+reason, nil)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -143,18 +214,36 @@ func (g *LaunchGate) Claim(claim LaunchClaim) error {
 	return nil
 }
 
-// Restore 从持久记录恢复一次已越过发送 claim 的执行。
-// 控制服务重启后不再有内存状态，因此必须显式声明“这一次已经发送过”，
-// 否则新的发送入口会误以为可以首次发送。
+// Restore 从持久记录恢复一次执行。控制服务重启后不再有内存状态，
+// 因此必须显式声明记录里写了什么，否则新的发送入口会误以为可以首次发送。
+//
+// 它按记录内容保守处理：
+//   - 记录不可信或不完整（缺失、零值结构、只有 RunID、来源不明、写了一半）：
+//     不能证明没有发送过，一律按“可能已发送”处理并返回错误，这次执行从此不再可发送；
+//   - 记录可信且已越过 send claim：按“已发送”恢复，不再可发送；
+//   - 记录可信、字段自洽且仍停在发送之前：这是唯一允许恢复后首次发送的情形。
 func (g *LaunchGate) Restore(claim LaunchClaim) error {
-	if claim.RunID == "" {
-		return newError(ErrLuwuNotClaimed, "run id required", nil)
-	}
+	reason, bad := claimIntegrity(claim)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.claimed[claim.RunID] = true
+	if claim.RunID != "" {
+		g.claimed[claim.RunID] = true
+	}
+	if bad {
+		if claim.RunID != "" {
+			// 不可信的记录不能证明没有发送过：占住发送资格，避免任何自动重发。
+			g.sent[claim.RunID] = true
+		}
+		return newError(ErrLuwuNotClaimed, "restore refused: "+reason, nil)
+	}
 	if claim.SendClaimed {
 		g.sent[claim.RunID] = true
+		return nil
+	}
+	if r := neverSendClaimedReason(claim); r != "" {
+		// 标志说没发过，别的字段却指向发送之后：记录自相矛盾，按可能已发送处理。
+		g.sent[claim.RunID] = true
+		return newError(ErrLuwuNotClaimed, "restore refused: "+r, nil)
 	}
 	return nil
 }
@@ -167,9 +256,17 @@ func (g *LaunchGate) StartOnce(ctx context.Context, claim LaunchClaim, send Send
 		g.mu.Unlock()
 		return StartReceipt{}, newError(ErrLuwuAlreadyClaimed, "launch already sent for run", nil)
 	}
+	if reason, bad := claimIntegrity(claim); bad {
+		g.mu.Unlock()
+		return StartReceipt{}, newError(ErrLuwuNotClaimed, "claim record is not trusted: "+reason, nil)
+	}
 	if !claim.SendClaimed {
 		g.mu.Unlock()
 		return StartReceipt{}, newError(ErrLuwuNotClaimed, "phase has not reached send_claimed", nil)
+	}
+	if preSendPhase(claim.Phase) {
+		g.mu.Unlock()
+		return StartReceipt{}, newError(ErrLuwuNotClaimed, "claim phase contradicts send claim", nil)
 	}
 	if !g.claimed[claim.RunID] {
 		g.mu.Unlock()
@@ -249,6 +346,8 @@ const (
 	// ReconcileKeepUnknown 表示证据不足：保留 unknown 与分工占用，禁止自动重发。
 	ReconcileKeepUnknown ReconcileAction = "keep_unknown"
 	// ReconcileProvenNotStarted 表示得到可信未启动证明，可以结束旧尝试。
+	// 它只在记录可信完整、绑定 Run 与节点、字段自洽且仍停在发送之前时给出；
+	// 缺失、零值、只有 RunID 或来源不明的记录永不给这一结论。
 	ReconcileProvenNotStarted ReconcileAction = "proven_not_started"
 	// ReconcileProvenEnded 表示已核实现场程序结束。解除占用前仍需核对原身份、
 	// 子进程与相关写入、工作树现场。
@@ -278,25 +377,41 @@ func (ReconcileDecision) MayResend() bool { return false }
 // Reconcile 根据 claim 与现场观测决定下一步。
 //
 // 判定顺序刻意保守，任何一项不成立就停在 keep_unknown：
-//  1. 未越过 send claim：本地发送器不变量是可信的未启动证明；
-//  2. 节点不可达、或观测不是来自发送的目标节点：没有现场依据；
-//  3. 发送时或取证时的节点进程身份要素缺失（空/丢失的 claim）：一律 unknown；
-//  4. 实例连续性：core.id 变化＝状态被清空；core pid 变化＝core 进程换过；
+//  0. 记录自身必须可信完整：缺失、零值结构、只有 RunID、来源不明或写了一半的记录
+//     不构成任何证明，包括“未启动”；
+//  1. 未越过 send claim：只有可信完整、字段自洽且仍停在发送之前的记录，才是
+//     “这次执行从未取得发送资格”的证明（证据 = local_sender_invariant）；
+//  2. 已声明越过 send claim，阶段却仍在发送之前或记录字段自相矛盾：一律 unknown；
+//  3. 节点不可达、或观测不是来自发送的目标节点：没有现场依据；
+//  4. 发送时或取证时的节点进程身份要素缺失（空/丢失的 claim）：一律 unknown；
+//  5. 实例连续性：core.id 变化＝状态被清空；core pid 变化＝core 进程换过；
 //     uptime 不覆盖发送时刻＝中间重启过；holder 进程变化＝原程序可能已被丢弃；
-//  5. 绑定：只有确定回执或人工受控核查记录能把这次启动绑定到一个具体终端进程。
+//  6. 绑定：只有确定回执或人工受控核查记录能把这次启动绑定到一个具体终端进程。
 //     argv/cwd/时间窗/标签只是线索，只能把结论升级为 await_operator；
-//  6. 结束：需要绑定的记录以确定结果结束（或有核查记录确认程序已结束）、
+//  7. 结束：需要绑定的记录以确定结果结束（或有核查记录确认程序已结束）、
 //     同一 Run 没有其他 live 终端、也没有子终端在跑，并且残余写入已核对且干净。
 //
 // 发送错误码从不构成未启动证明：错误可能发生在程序已创建之后。
 func Reconcile(claim LaunchClaim, obs NodeObservation) ReconcileDecision {
 	dec := ReconcileDecision{RunID: claim.RunID, Evidence: EvidenceNone, Candidates: len(obs.Terminals)}
 
+	if reason, bad := claimIntegrity(claim); bad {
+		// 记录本身不可信：零值 LaunchClaim{}、只有 RunID、来源不明或写了一半，
+		// 都不能读成“没有发送过”。
+		return keepUnknown(dec, reason)
+	}
 	if !claim.SendClaimed {
+		if reason := neverSendClaimedReason(claim); reason != "" {
+			return keepUnknown(dec, reason)
+		}
 		dec.Action = ReconcileProvenNotStarted
 		dec.Evidence = EvidenceLocalSenderInvariant
 		dec.Reasons = append(dec.Reasons, "sender_never_claimed")
 		return dec
+	}
+	if preSendPhase(claim.Phase) {
+		// 已经声明越过 send claim，阶段却还停在发送之前：记录自相矛盾，不猜。
+		return keepUnknown(dec, "claim_phase_contradicts_send_claim")
 	}
 	if !obs.Reachable {
 		return keepUnknown(dec, "node_unreachable")
