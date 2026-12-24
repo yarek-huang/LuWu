@@ -41,22 +41,24 @@ type retryBody struct {
 // runView 是一个执行的完整只读视图：固定的输入、控制服务知道的阶段、现场和
 // 每一次决定。它把四类事实分开呈现，不把进程退出当作交付结论。
 type runView struct {
-	RunID          string            `json:"run_id"`
-	AssignmentID   string            `json:"assignment_id"`
-	TaskID         string            `json:"task_id"`
-	AttemptNo      int64             `json:"attempt_no"`
-	Active         bool              `json:"active"`
-	Phase          string            `json:"phase"`
-	Isolated       bool              `json:"isolated"`
-	Revision       int64             `json:"revision"`
-	BotID          string            `json:"bot_id"`
-	BotVersionID   string            `json:"bot_version_id"`
-	BindingID      string            `json:"binding_id,omitempty"`
-	NodeID         string            `json:"node_id,omitempty"`
-	RepoID         string            `json:"repo_id,omitempty"`
-	Baseline       runOIDView        `json:"baseline"`
-	SnapshotID     string            `json:"snapshot_id"`
-	ReleaseProofID string            `json:"release_proof_id,omitempty"`
+	RunID        string     `json:"run_id"`
+	AssignmentID string     `json:"assignment_id"`
+	TaskID       string     `json:"task_id"`
+	AttemptNo    int64      `json:"attempt_no"`
+	Active       bool       `json:"active"`
+	Phase        string     `json:"phase"`
+	Isolated     bool       `json:"isolated"`
+	Revision     int64      `json:"revision"`
+	BotID        string     `json:"bot_id"`
+	BotVersionID string     `json:"bot_version_id"`
+	BindingID    string     `json:"binding_id,omitempty"`
+	NodeID       string     `json:"node_id,omitempty"`
+	RepoID       string     `json:"repo_id,omitempty"`
+	Baseline     runOIDView `json:"baseline"`
+	SnapshotID   string     `json:"snapshot_id"`
+	// ReleaseProofID 是释放这次执行所依据的核对记录。空字符串表示“还没有释放证明”：
+	// 这个键始终出现，客户端不必把“字段缺失”当成“没有证明”来猜。
+	ReleaseProofID string            `json:"release_proof_id"`
 	CreatedAt      int64             `json:"created_at"`
 	UpdatedAt      int64             `json:"updated_at"`
 	Worktree       *runWorktreeView  `json:"worktree,omitempty"`

@@ -913,7 +913,7 @@ func TestPreflightShowsToolCostSensitiveMaterialBudgetAndWorktree(t *testing.T) 
 			t.Fatalf("cost_source = %v", cost)
 		}
 		worktree := plan["target_worktree"].(map[string]any)
-		if !strings.Contains(fmt.Sprint(worktree["path_template"]), "/srv/luwu/backend/.luwu/worktrees/") {
+		if !strings.Contains(fmt.Sprint(worktree["path_template"]), "/srv/luwu/.luwu/worktrees/") {
 			t.Fatalf("worktree = %v", worktree)
 		}
 		if fmt.Sprint(worktree["branch_template"]) == "" {

@@ -221,7 +221,12 @@ func TestBuildProducesAReadyPlanWithEveryShownInput(t *testing.T) {
 	if plan.Worktree == nil || !plan.Worktree.InsideRoot {
 		t.Fatalf("worktree = %+v", plan.Worktree)
 	}
-	if !strings.HasPrefix(plan.Worktree.PathTemplate, "/srv/luwu/backend/.luwu/worktrees/") {
+	// The template sits under the node's allowed root, not inside the main
+	// copy: a directory inside the main copy shows up in its own status.
+	if plan.Worktree.OutsideMain != true {
+		t.Fatalf("worktree must sit outside the main copy: %+v", plan.Worktree)
+	}
+	if !strings.HasPrefix(plan.Worktree.PathTemplate, "/srv/luwu/.luwu/worktrees/") {
 		t.Fatalf("worktree path = %q", plan.Worktree.PathTemplate)
 	}
 	if plan.Budget.AvailableInputBytes != 4096-512-512 {
