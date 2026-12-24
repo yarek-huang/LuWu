@@ -14,6 +14,10 @@ func (s *Server) routes(rt *router) {
 	rt.handle("GET /api/v1/session", s.handleSessionInfo)
 	rt.handle("POST /api/v1/session/rotate", s.handleSessionRotate)
 	rt.handle("DELETE /api/v1/session", s.handleSessionLogout)
+	// Pairing: an explicitly clicked, authenticated request mints one short
+	// lived single use credential for another end. It is plumbing as well, and
+	// it is the only place the credential value ever appears.
+	rt.handle("POST /api/v1/session/pairing-credentials", s.handleIssuePairingCredential)
 
 	// Business objects.
 	rt.handle("GET /api/v1/projects", s.handleListProjects)
@@ -122,4 +126,23 @@ func (s *Server) routes(rt *router) {
 	rt.mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, newError(http.StatusNotFound, CodeNotFound, "接口不存在"))
 	})
+	// The same boundary one level up, so the page handler mounted at "/" can
+	// never answer an API shaped path with HTML: a caller that mistypes a
+	// version gets the JSON envelope, not the app shell.
+	rt.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, r, newError(http.StatusNotFound, CodeNotFound, "接口不存在"))
+	})
+
+	// The page and its static assets live on this very origin, behind the same
+	// Host check as the API. It is mounted last and only when a build wired a
+	// handler in: with no frontend artifacts the service is API only.
+	//
+	// It is registered without a method, because the mux refuses a
+	// method-specific pattern over a broader path than a method-less one
+	// ("GET /" would conflict with "/api/v1/"). The handler answers 405 for
+	// anything but GET and HEAD itself, and the API patterns above stay more
+	// specific, so an /api path never reaches this.
+	if s.deps.Web != nil {
+		rt.mux.HandleFunc("/", s.handleWeb)
+	}
 }

@@ -14,6 +14,15 @@ const (
 	labelSessionCookie = "luwu/session-cookie/v1"
 	labelTicketHash    = "luwu/ws-ticket-hash/v1"
 	labelTicketValue   = "luwu/ws-ticket-value/v1"
+	// labelPairingHash is the stored form of a pairing credential. Unlike the
+	// bootstrap credential printed to the terminal, a pairing credential is
+	// issued by a live session and dies with it, so it can be keyed: after a
+	// restart the digests of the previous process match nothing.
+	labelPairingHash = "luwu/pairing-credential-hash/v1"
+	// labelPairingValue derives the plain credential from the random id of its
+	// row, so a pairing credential (like a WS ticket) exists in no table, log
+	// line, backup or URL and there is still nothing to replay from disk.
+	labelPairingValue = "luwu/pairing-credential-value/v1"
 )
 
 // instanceKeyBytes is the entropy of the per process credential key.
@@ -77,4 +86,19 @@ func (s *Server) ticketDigest(plain string) []byte {
 // can compute it.
 func (s *Server) ticketCredential(sessionID, ticketID string) string {
 	return base64.RawURLEncoding.EncodeToString(s.key.derive(labelTicketValue, sessionID, ticketID))
+}
+
+// pairingDigest is the stored form of a pairing credential
+// (pairing_credentials.credential_hash). The credential itself is never a
+// column of any table.
+func (s *Server) pairingDigest(plain string) []byte {
+	return s.key.derive(labelPairingHash, plain)
+}
+
+// pairingCredential derives the plaintext of one pairing credential from the
+// instance key, the issuing session and the random row id. It is 256 bits of
+// HMAC output, so nothing on disk can be turned into the credential, and the
+// issuing response is the only place the value ever appears.
+func (s *Server) pairingCredential(issuerSessionID, credentialID string) string {
+	return base64.RawURLEncoding.EncodeToString(s.key.derive(labelPairingValue, issuerSessionID, credentialID))
 }

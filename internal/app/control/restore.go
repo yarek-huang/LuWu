@@ -135,6 +135,11 @@ func Restore(ctx context.Context, fromDir, dataDir string, cfg Config) (RestoreR
 			return err
 		}
 		out.ExpiredBootstrapTokens = expired
+		// Pairing credentials were issued by the sessions of the previous
+		// installation; they die with them.
+		if _, err := store.RevokeAllPairingCredentials(ctx, tx, now, "installation_restored"); err != nil {
+			return err
+		}
 		if _, err := store.EnsurePersonalIdentity(ctx, tx, now); err != nil {
 			return err
 		}

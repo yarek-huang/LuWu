@@ -169,8 +169,22 @@ type bootstrapRequest struct {
 	Token string `json:"token"`
 }
 
-// handleBootstrap exchanges a single use bootstrap credential for an
+// handleBootstrap exchanges a single use credential for an
 // HttpOnly/SameSite=Strict session cookie plus a CSRF token.
+//
+// Two credential families open a session, and both are exchanged here, in the
+// request body:
+//
+//   - the bootstrap credential the control service printed to the trusted
+//     terminal at startup (or at restore). It belongs to the installation and
+//     survives a restart;
+//   - the pairing credential a logged in end issued for another end (a second
+//     browser, the desktop shell). It belongs to the issuing session and dies
+//     with it.
+//
+// Neither is ever accepted from a URL: a credential in a query string ends up
+// in a history, a referrer and a proxy log, so the body is the only carrier.
+// A refused pairing credential reads exactly like a refused bootstrap one.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if apiErr := s.checkOrigin(r); apiErr != nil {
 		writeError(w, r, apiErr)
@@ -195,7 +209,16 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	token, err := s.deps.Store.BootstrapTokenByHash(ctx, s.deps.Store.Read(), hashCode(req.Token))
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
-			writeError(w, r, rejected)
+			// Not a printed bootstrap credential. It may be a pairing
+			// credential from another end; that family has its own table and
+			// its own (shorter, session bound) lifetime.
+			view, cookie, cookieExpiresAt, apiErr := s.redeemPairingCredential(r, req.Token)
+			if apiErr != nil {
+				writeError(w, r, apiErr)
+				return
+			}
+			s.setSessionCookie(w, cookie, cookieExpiresAt)
+			s.writeResult(w, r, result{status: http.StatusOK, data: view}, false)
 			return
 		}
 		writeError(w, r, storeError(err))
@@ -381,6 +404,12 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 		if _, err := s.deps.Store.RevokeSessionTickets(ctx, tx, oldID, now); err != nil {
 			return err
 		}
+		// A credential issued by the previous session dies with it, in the
+		// same transaction, so a rotation cannot leave a live pairing
+		// credential behind.
+		if _, err := s.deps.Store.RevokeOpenPairingCredentials(ctx, tx, oldID, now, "rotated"); err != nil {
+			return err
+		}
 		if err := s.deps.Store.InsertSession(ctx, tx, sqlite.Session{
 			ID:             newID,
 			InstallationID: sc.session.InstallationID,
@@ -439,6 +468,12 @@ func (s *Server) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if _, err := s.deps.Store.RevokeSessionTickets(ctx, tx, sc.session.ID, now); err != nil {
+			return err
+		}
+		// 注销失效: every unused pairing credential this session handed out
+		// stops working with it. The redemption path re-checks the issuing
+		// session as well, so the guarantee does not depend on this pass alone.
+		if _, err := s.deps.Store.RevokeOpenPairingCredentials(ctx, tx, sc.session.ID, now, "logout"); err != nil {
 			return err
 		}
 		return s.deps.Store.AppendAudit(ctx, tx, audit.Event{

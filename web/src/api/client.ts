@@ -174,6 +174,16 @@ export type StreamTicket = {
   path: string;
 };
 
+/** 另一端的配对凭据：一次性、短期有效，只经正文传回，绝不放链接里。 */
+export type PairingCredential = {
+  credential_id: string;
+  credential: string;
+  issued_by_session: string;
+  issued_at: number;
+  expires_at: number;
+  transport: string;
+};
+
 export type ClientOptions = {
   // baseUrl 默认为同源；测试里可以换成假服务。
   baseUrl?: string;
@@ -204,6 +214,36 @@ export class LuWuClient {
     );
     this.csrf = data.csrf_token;
     return data;
+  }
+
+  /**
+   * session 读取当前会话，刷新页面后据此恢复（GET /api/v1/session）。
+   * Cookie 是 HttpOnly，脚本只拿得到 CSRF 令牌。
+   */
+  async session(): Promise<SessionInfo> {
+    const data = await this.request<SessionInfo>("GET", "/api/v1/session", undefined, { csrf: false });
+    this.csrf = data.csrf_token;
+    return data;
+  }
+
+  /** logout 只注销本端会话；另一端的会话不受影响（独立退出）。 */
+  async logout(): Promise<void> {
+    await this.request("DELETE", "/api/v1/session", undefined, { csrf: true, idempotent: false });
+    this.csrf = "";
+  }
+
+  /**
+   * issuePairingCredential 由已登录的一端显式点击后，为另一端签发一次性配对
+   * 凭据。凭据只出现在这次响应里：不进 URL、不进日志、库里只留摘要。
+   */
+  async issuePairingCredential(): Promise<PairingCredential> {
+    const data = await this.request<{ pairing: PairingCredential }>(
+      "POST",
+      "/api/v1/session/pairing-credentials",
+      {},
+      { idempotent: false },
+    );
+    return data.pairing;
   }
 
   async listTerminalSessions(): Promise<TerminalSessionView[]> {
