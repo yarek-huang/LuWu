@@ -1049,11 +1049,14 @@ func TestConcurrentAcceptanceAndCandidateChange(t *testing.T) {
 			if containsAll(frozen, oidFrontend2) {
 				t.Fatalf("the snapshot must not contain a later candidate: %v", frozen)
 			}
-			if candidateSet.status != http.StatusCreated {
-				t.Fatalf("the candidate change must then be refused on the accepted task: status=%d body=%s",
-					candidateSet.status, candidateSet.body)
+			// The candidate change must then be refused: an accepted task can only
+			// take a new candidate after an explicit reopen.
+			if candidateSet.status == http.StatusCreated {
+				t.Fatalf("a candidate change must not succeed on a freshly accepted task: %s", candidateSet.body)
 			}
-			_ = candidateSet
+			if candidateSet.status != http.StatusConflict && candidateSet.status != http.StatusPreconditionFailed {
+				t.Fatalf("unexpected refusal: status=%d body=%s", candidateSet.status, candidateSet.body)
+			}
 		default:
 			// The candidate change won: the acceptance must be refused, never
 			// silently applied to the new version.
