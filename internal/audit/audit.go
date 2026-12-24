@@ -76,6 +76,14 @@ const (
 	ActionTaskCancel      = "task.cancel"
 	ActionRunIsolate      = "run.isolate"
 	ActionBotSlotRelease  = "run.bot_slot_release"
+
+	// Terminal stream: control grants are audited, input bytes never are.
+	ActionTerminalControlTake   = "terminal.control_take"
+	ActionTerminalControlFree   = "terminal.control_release"
+	ActionTerminalBlocked       = "terminal.blocked"
+	ActionTerminalBlockRead     = "terminal.block_read"
+	ActionTerminalBlockResolved = "terminal.block_resolved"
+	ActionTerminalInputDenied   = "terminal.input_denied"
 )
 
 // Event is one sanitized audit record. It never holds a credential.

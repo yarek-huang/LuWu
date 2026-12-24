@@ -271,6 +271,9 @@ const (
 	HandshakeTicketSpent   HandshakeRejection = "ticket_spent"
 	HandshakeTicketExpired HandshakeRejection = "ticket_expired"
 	HandshakeTicketKind    HandshakeRejection = "ticket_kind_mismatch"
+	// HandshakeTicketTarget means the ticket was issued for another target
+	// (another terminal session) than the one the handshake asked for.
+	HandshakeTicketTarget HandshakeRejection = "ticket_target_mismatch"
 	// The cookie the handshake carried does not prove the session that owns
 	// the ticket.
 	HandshakeSessionUnknown    HandshakeRejection = "session_unknown"
@@ -289,7 +292,10 @@ type TicketHandshakeRequest struct {
 	// Kind is the stream the caller wants; a ticket for another stream is
 	// refused instead of being burned.
 	Kind string
-	Now  int64
+	// TargetID, when set, is the object the caller wants to reach. A ticket
+	// issued for another target is refused and stays unburned.
+	TargetID string
+	Now      int64
 	// IdleTTLMS is the idle window of a session; 0 disables the idle check.
 	IdleTTLMS int64
 }
@@ -347,6 +353,8 @@ func (s *Store) ConsumeTicketForSession(ctx context.Context, q Querier, in Ticke
 		out.Rejection = HandshakeTicketExpired
 	case in.Kind != "" && ticket.Kind != in.Kind:
 		out.Rejection = HandshakeTicketKind
+	case in.TargetID != "" && (ticket.TargetID == nil || *ticket.TargetID != in.TargetID):
+		out.Rejection = HandshakeTicketTarget
 	case sess.ID != ticket.BrowserSessionID:
 		// A ticket is worthless to any other session, even a live one.
 		out.Rejection = HandshakeSessionMismatch
