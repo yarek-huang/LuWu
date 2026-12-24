@@ -170,7 +170,7 @@ func TestLaunchGateSendsAtMostOnce(t *testing.T) {
 	calls := 0
 	send := func(ctx context.Context, req StartRequest) (StartReceipt, error) {
 		calls++
-		return StartReceipt{Address: "t7", CoreID: "core-1"}, nil
+		return StartReceipt{Address: "t7", Identity: testIdentity()}, nil
 	}
 
 	if err := gate.Claim(claim); err != nil {
@@ -260,19 +260,36 @@ type errBare struct{}
 
 func (errBare) Error() string { return "connection reset by peer" }
 
-func claimForReconcile() LaunchClaim {
-	return LaunchClaim{
-		RequestID: "req-1", RunID: "run-1", Node: "node-a",
-		Phase: PhaseLaunchUnknown, SendClaimed: true,
-		ClaimedAt:    time.Unix(1798600000, 0).UTC(),
-		Argv:         []string{"claude"},
-		Cwd:          "/work/repo",
-		Labels:       map[string]string{"luwu.run": "run-1"},
-		CoreIDAtSend: "core-1",
+func testIdentity() NodeProcessIdentity {
+	return NodeProcessIdentity{
+		CoreID:         "core-1",
+		CorePid:        4242,
+		CoreUptimeMs:   3600000, // core 已运行一小时
+		HolderInstance: "holder-1",
+		HolderPid:      4243,
 	}
 }
 
-func candidateRecord(createdMs int64) TerminalRecord {
+var reconcileObservedAt = time.Unix(1798600010, 0).UTC()
+
+func claimForReconcile() LaunchClaim {
+	sent := time.Unix(1798600000, 0).UTC()
+	return LaunchClaim{
+		RequestID: "req-1", RunID: "run-1", Node: "node-a",
+		Phase: PhaseLaunchUnknown, SendClaimed: true,
+		ClaimedAt:      sent.Add(-time.Second),
+		SentAt:         sent,
+		Argv:           []string{"claude"},
+		Cwd:            "/work/repo",
+		Labels:         map[string]string{"luwu.run": "run-1"},
+		IdentityAtSend: testIdentity(),
+		Receipt: &ReceiptIdentity{
+			Address: "t7", CreatedMs: sent.UnixMilli() + 500, Pid: 4242,
+		},
+	}
+}
+
+func boundRecordForTest(createdMs int64) TerminalRecord {
 	pid := 4242
 	return TerminalRecord{
 		Address:   "t7",
@@ -286,83 +303,317 @@ func candidateRecord(createdMs int64) TerminalRecord {
 	}
 }
 
-// 验收 2：回执丢失与记录丢失时，无法证明身份就保留 unknown 且禁止自动重发。
+// observeForTest 构造一份证据齐全的观测：回执绑定、进程连续、残余写入已核对干净。
+// 每个用例只改它关心的那一项，因此失败原因可以唯一归因。
+func observeForTest(claim LaunchClaim) NodeObservation {
+	return NodeObservation{
+		Node: "node-a", Reachable: true,
+		Identity:       testIdentity(),
+		Terminals:      []TerminalRecord{boundRecordForTest(claim.Receipt.CreatedMs)},
+		ResidualWrites: &ResidualWrites{Checked: true, ObservedAt: reconcileObservedAt},
+		ObservedAt:     reconcileObservedAt,
+	}
+}
+
+// 验收 2（负向）：任何一项可信独立证据缺失都必须是 keep_unknown，绝不关联、绝不重发。
 func TestReconcileKeepsUnknown(t *testing.T) {
 	claim := claimForReconcile()
-	now := time.Unix(1798600010, 0).UTC()
 
-	t.Run("never claimed is proven not started", func(t *testing.T) {
-		c := claim
-		c.SendClaimed = false
-		c.Phase = PhasePrepared
-		dec := Reconcile(c, NodeObservation{Node: "node-a", Reachable: true, CoreID: "core-1"})
-		if dec.Action != ReconcileProvenNotStarted {
-			t.Fatalf("action = %s", dec.Action)
-		}
-		if dec.MayResend() {
-			t.Fatal("reconcile must never permit a resend")
-		}
-	})
+	cases := []struct {
+		name   string
+		mutate func(*LaunchClaim, *NodeObservation)
+		want   ReconcileAction
+		reason string
+	}{
+		{
+			name: "never claimed is proven not started",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.SendClaimed = false
+				c.Phase = PhasePrepared
+			},
+			want: ReconcileProvenNotStarted, reason: "sender_never_claimed",
+		},
+		{
+			name:   "unreachable node keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Reachable = false },
+			want:   ReconcileKeepUnknown, reason: "node_unreachable",
+		},
+		{
+			// 观测必须来自发送的目标节点：别的节点的记录不能说明这次启动。
+			name:   "observation from another node keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Node = "node-b" },
+			want:   ReconcileKeepUnknown, reason: "node_mismatch",
+		},
+		{
+			name:   "claim without node keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { c.Node = "" },
+			want:   ReconcileKeepUnknown, reason: "node_mismatch",
+		},
+		{
+			// 空/丢失的 claim：发送时没有记下节点进程身份。
+			name:   "empty claim identity keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { c.IdentityAtSend = NodeProcessIdentity{} },
+			want:   ReconcileKeepUnknown, reason: "no_process_identity_at_send",
+		},
+		{
+			name: "claim identity without holder keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.IdentityAtSend.HolderInstance = ""
+			},
+			want: ReconcileKeepUnknown, reason: "no_process_identity_at_send",
+		},
+		{
+			name: "observation identity without holder keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Identity.HolderPid = 0
+			},
+			want: ReconcileKeepUnknown, reason: "no_process_identity_at_observe",
+		},
+		{
+			// CoreInfo.id 只在状态被清空时重置：变化说明旧记录与旧地址都不可信。
+			name:   "state wiped (core id changed) keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Identity.CoreID = "core-1-wiped" },
+			want:   ReconcileKeepUnknown, reason: "state_wiped_core_id_changed",
+		},
+		{
+			// CoreInfo.id 相同不代表同一个 core 进程：只认 server.status 的 pid。
+			name:   "core process restarted (same core id, new pid) keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Identity.CorePid = 5150 },
+			want:   ReconcileKeepUnknown, reason: "core_process_changed",
+		},
+		{
+			// uptime 不覆盖发送时刻：中间换过 core 进程。
+			name:   "core uptime not covering the send keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Identity.CoreUptimeMs = 1000 },
+			want:   ReconcileKeepUnknown, reason: "core_uptime_does_not_cover_launch",
+		},
+		{
+			name:   "unknown uptime keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Identity.CoreUptimeMs = 0 },
+			want:   ReconcileKeepUnknown, reason: "core_uptime_does_not_cover_launch",
+		},
+		{
+			name:   "holder process changed keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Identity.HolderInstance = "holder-2" },
+			want:   ReconcileKeepUnknown, reason: "holder_process_changed",
+		},
+		{
+			// 核心负例：argv、cwd、时间窗、标签全部吻合，但没有可信独立证据。
+			name:   "argv cwd and time window alone never associate",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { c.Receipt = nil },
+			want:   ReconcileKeepUnknown, reason: "no_binding_evidence",
+		},
+		{
+			// 回执身份不全：不能绑定任何具体进程。
+			name:   "incomplete receipt identity keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { c.Receipt.Pid = 0 },
+			want:   ReconcileKeepUnknown, reason: "receipt_identity_incomplete",
+		},
+		{
+			name:   "bound record missing keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { o.Terminals = nil },
+			want:   ReconcileKeepUnknown, reason: "bound_record_missing",
+		},
+		{
+			// 同一地址下换了进程（keep 新 shell）：原进程已不在，但结束与残余写入未核实。
+			name: "record identity mismatch keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				rec := boundRecordForTest(c.Receipt.CreatedMs + 1)
+				pid := 5150
+				rec.Pid = &pid
+				o.Terminals = []TerminalRecord{rec}
+			},
+			want: ReconcileKeepUnknown, reason: "bound_record_identity_mismatch",
+		},
+		{
+			name: "spawn_pending keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].Reason = ReasonSpawnPending
+			},
+			want: ReconcileKeepUnknown, reason: "record_spawn_pending",
+		},
+		{
+			name: "program lost awaiting a new shell keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].Reason = ReasonHolderLost
+			},
+			want: ReconcileKeepUnknown, reason: "program_lost_awaiting_shell",
+		},
+		{
+			name: "finished without residual write check keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].State = TerminalFinished
+				o.Terminals[0].Reason = ReasonExited
+				o.ResidualWrites = nil
+			},
+			want: ReconcileKeepUnknown, reason: "residual_writes_not_checked",
+		},
+		{
+			name: "finished with residual writes keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].State = TerminalFinished
+				o.Terminals[0].Reason = ReasonExited
+				o.ResidualWrites.Dirty = true
+				o.ResidualWrites.Paths = []string{"M main.go"}
+			},
+			want: ReconcileKeepUnknown, reason: "residual_writes_present",
+		},
+		{
+			name: "finished but child terminal still live keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].State = TerminalFinished
+				o.Terminals[0].Reason = ReasonExited
+				parent := TerminalAddress("t7")
+				child := boundRecordForTest(c.Receipt.CreatedMs + 10)
+				child.Address = "t8"
+				child.Argv = []string{"bash"}
+				child.Parent = &parent
+				o.Terminals = append(o.Terminals, child)
+			},
+			want: ReconcileKeepUnknown, reason: "child_terminals_still_live",
+		},
+		{
+			name: "finished but another terminal of the same run is live keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals[0].State = TerminalFinished
+				o.Terminals[0].Reason = ReasonExited
+				other := boundRecordForTest(c.Receipt.CreatedMs + 10)
+				other.Address = "t9"
+				other.Argv = []string{"bash"}
+				o.Terminals = append(o.Terminals, other)
+			},
+			want: ReconcileKeepUnknown, reason: "same_run_terminal_still_live",
+		},
+		{
+			// 发送错误码加空列表也不构成未启动证明。
+			name: "launch error plus empty list never proves not started",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				o.Terminals = nil
+				o.LaunchFailure = &LaunchFailure{Kind: ErrSpawnFailed, RunID: c.RunID}
+			},
+			want: ReconcileKeepUnknown, reason: "launch_error_recorded:spawn_failed",
+		},
+		{
+			// 不同节点的人工核查记录不能用于关联。
+			name: "attestation from another node keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.Receipt = nil
+				o.Attestation = attestForTest(c, *o)
+				o.Attestation.Node = "node-b"
+			},
+			want: ReconcileKeepUnknown, reason: "attestation_other_node",
+		},
+		{
+			name: "attestation for another run keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.Receipt = nil
+				o.Attestation = attestForTest(c, *o)
+				o.Attestation.RunID = "run-2"
+			},
+			want: ReconcileKeepUnknown, reason: "attestation_other_run",
+		},
+		{
+			name: "attestation before the send keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.Receipt = nil
+				o.Attestation = attestForTest(c, *o)
+				o.Attestation.VerifiedAt = c.SentAt.Add(-time.Hour)
+			},
+			want: ReconcileKeepUnknown, reason: "attestation_before_send",
+		},
+		{
+			name: "attestation against another node process keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.Receipt = nil
+				o.Attestation = attestForTest(c, *o)
+				o.Attestation.Identity.CorePid = 9999
+			},
+			want: ReconcileKeepUnknown, reason: "attestation_identity_mismatch",
+		},
+		{
+			name: "incomplete attestation keeps unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				c.Receipt = nil
+				o.Attestation = attestForTest(c, *o)
+				o.Attestation.VerifiedAt = time.Time{}
+			},
+			want: ReconcileKeepUnknown, reason: "attestation_incomplete",
+		},
+		{
+			// 检索线索指向另一个终端：不猜，转人工。
+			name: "conflicting retrieval hint escalates to an operator",
+			mutate: func(c *LaunchClaim, o *NodeObservation) {
+				other := boundRecordForTest(c.Receipt.CreatedMs + 10)
+				other.Address = "t9"
+				o.Terminals = append(o.Terminals, other)
+			},
+			want: ReconcileAwaitOperator, reason: "conflicting_retrieval_hint",
+		},
+	}
 
-	t.Run("unreachable node keeps unknown", func(t *testing.T) {
-		dec := Reconcile(claim, NodeObservation{Node: "node-a", Reachable: false})
-		if dec.Action != ReconcileKeepUnknown {
-			t.Fatalf("action = %s", dec.Action)
-		}
-		if !slices.Contains(dec.Reasons, "node_unreachable") {
-			t.Fatalf("reasons = %v", dec.Reasons)
-		}
-	})
-
-	t.Run("empty list alone never proves not started", func(t *testing.T) {
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: nil, ObservedAt: now,
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cloneClaimForTest(claim)
+			o := observeForTest(c)
+			tc.mutate(&c, &o)
+			dec := Reconcile(c, o)
+			if dec.Action != tc.want {
+				t.Fatalf("action = %s, want %s (reasons=%v)", dec.Action, tc.want, dec.Reasons)
+			}
+			if !slices.Contains(dec.Reasons, tc.reason) {
+				t.Fatalf("reasons = %v, want %q", dec.Reasons, tc.reason)
+			}
+			if dec.MayResend() {
+				t.Fatal("reconcile must never permit a resend")
+			}
+			if tc.want == ReconcileKeepUnknown && dec.Evidence != EvidenceNone {
+				t.Fatalf("keep_unknown must not claim evidence, got %s", dec.Evidence)
+			}
+			if tc.want == ReconcileKeepUnknown && dec.Address != "" {
+				t.Fatalf("keep_unknown must not bind an address, got %s", dec.Address)
+			}
 		})
-		if dec.Action != ReconcileKeepUnknown {
-			t.Fatalf("action = %s", dec.Action)
-		}
-		if !slices.Contains(dec.Reasons, "no_matching_terminal") {
-			t.Fatalf("reasons = %v", dec.Reasons)
-		}
-	})
+	}
+}
 
-	t.Run("runtime instance change keeps unknown", func(t *testing.T) {
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1-r",
-			Terminals:  []TerminalRecord{candidateRecord(claim.ClaimedAt.UnixMilli() + 500)},
-			ObservedAt: now,
-		})
-		if dec.Action != ReconcileKeepUnknown {
-			t.Fatalf("action = %s", dec.Action)
-		}
-		if !slices.Contains(dec.Reasons, "runtime_instance_changed") {
-			t.Fatalf("reasons = %v", dec.Reasons)
-		}
-	})
+// cloneClaimForTest 深拷贝 claim，避免一个用例改 Receipt 影响其他用例。
+func cloneClaimForTest(in LaunchClaim) LaunchClaim {
+	out := in
+	if in.Receipt != nil {
+		r := *in.Receipt
+		out.Receipt = &r
+	}
+	return out
+}
 
-	t.Run("unordered args do not correlate", func(t *testing.T) {
-		rec := candidateRecord(claim.ClaimedAt.UnixMilli() + 500)
-		rec.Argv = []string{"claude", "--resume"}
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: []TerminalRecord{rec}, ObservedAt: now,
-		})
-		if dec.Action != ReconcileKeepUnknown {
-			t.Fatalf("action = %s", dec.Action)
-		}
-	})
+// attestForTest 构造一条合法的人工受控核查记录。
+func attestForTest(claim *LaunchClaim, obs NodeObservation) *Attestation {
+	rec := obs.Terminals[0]
+	pid := 0
+	if rec.Pid != nil {
+		pid = *rec.Pid
+	}
+	return &Attestation{
+		Kind: AttestRunBoundToTerminal, Node: claim.Node, RunID: claim.RunID,
+		Identity: obs.Identity,
+		Address:  rec.Address, CreatedMs: rec.CreatedMs, Pid: pid,
+		VerifiedAt: claim.SentAt.Add(time.Second), VerifiedBy: "operator",
+	}
+}
 
-	t.Run("single correlated candidate associates the same run", func(t *testing.T) {
-		rec := candidateRecord(claim.ClaimedAt.UnixMilli() + 500)
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: []TerminalRecord{rec}, ObservedAt: now,
-		})
+// 验收 2（正向）：只有可信独立证据齐全时才能关联或认定结束。
+func TestReconcileAssociatesOnlyWithTrustedEvidence(t *testing.T) {
+	claim := claimForReconcile()
+
+	t.Run("send receipt binds the live record", func(t *testing.T) {
+		dec := Reconcile(claim, observeForTest(claim))
 		if dec.Action != ReconcileAssociate {
-			t.Fatalf("action = %s reasons=%v", dec.Action, dec.Reasons)
+			t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
 		}
-		if dec.Address != "t7" || dec.Incarnation.Pid != 4242 {
+		if dec.Evidence != EvidenceSendReceipt {
+			t.Fatalf("evidence = %s", dec.Evidence)
+		}
+		if dec.Address != "t7" || dec.Incarnation.Pid != 4242 || dec.Incarnation.CorePid != 4242 {
 			t.Fatalf("decision = %+v", dec)
 		}
 		if dec.MayResend() {
@@ -370,44 +621,71 @@ func TestReconcileKeepsUnknown(t *testing.T) {
 		}
 	})
 
-	t.Run("two candidates need an operator", func(t *testing.T) {
-		a := candidateRecord(claim.ClaimedAt.UnixMilli() + 500)
-		b := candidateRecord(claim.ClaimedAt.UnixMilli() + 600)
-		b.Address = "t8"
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: []TerminalRecord{a, b}, ObservedAt: now,
-		})
-		if dec.Action != ReconcileAwaitOperator {
-			t.Fatalf("action = %s", dec.Action)
+	t.Run("operator attestation binds when the receipt was lost", func(t *testing.T) {
+		c := cloneClaimForTest(claim)
+		c.Receipt = nil
+		o := observeForTest(claim)
+		o.Attestation = attestForTest(&c, o)
+		dec := Reconcile(c, o)
+		if dec.Action != ReconcileAssociate {
+			t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+		}
+		if dec.Evidence != EvidenceAttestation {
+			t.Fatalf("evidence = %s", dec.Evidence)
 		}
 	})
 
-	t.Run("finished candidate proves an end but not a free slot", func(t *testing.T) {
-		rec := candidateRecord(claim.ClaimedAt.UnixMilli() + 500)
-		rec.State = TerminalFinished
-		rec.Reason = ReasonExited
-		dec := Reconcile(claim, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: []TerminalRecord{rec}, ObservedAt: now,
-		})
+	t.Run("finished record with clean residual writes proves the end", func(t *testing.T) {
+		o := observeForTest(claim)
+		o.Terminals[0].State = TerminalFinished
+		o.Terminals[0].Reason = ReasonExited
+		dec := Reconcile(claim, o)
 		if dec.Action != ReconcileProvenEnded {
-			t.Fatalf("action = %s", dec.Action)
+			t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+		}
+		if dec.Evidence != EvidenceSendReceipt {
+			t.Fatalf("evidence = %s", dec.Evidence)
 		}
 	})
 
-	t.Run("missing instance at send time keeps unknown", func(t *testing.T) {
-		c := claim
-		c.CoreIDAtSend = ""
-		rec := candidateRecord(c.ClaimedAt.UnixMilli() + 500)
-		dec := Reconcile(c, NodeObservation{
-			Node: "node-a", Reachable: true, CoreID: "core-1",
-			Terminals: []TerminalRecord{rec}, ObservedAt: now,
-		})
+	t.Run("attested program end proves the end of a finished record", func(t *testing.T) {
+		c := cloneClaimForTest(claim)
+		c.Receipt = nil
+		o := observeForTest(claim)
+		o.Terminals[0].State = TerminalFinished
+		o.Terminals[0].Reason = ReasonKilled
+		o.Attestation = attestForTest(&c, o)
+		o.Attestation.Kind = AttestProgramEnded
+		dec := Reconcile(c, o)
+		if dec.Action != ReconcileProvenEnded {
+			t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+		}
+	})
+
+	t.Run("an attested end contradicting a live record keeps unknown", func(t *testing.T) {
+		c := cloneClaimForTest(claim)
+		c.Receipt = nil
+		o := observeForTest(claim)
+		o.Attestation = attestForTest(&c, o)
+		o.Attestation.Kind = AttestProgramEnded
+		dec := Reconcile(c, o)
+		if dec.Action != ReconcileKeepUnknown {
+			t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+		}
+		if !slices.Contains(dec.Reasons, "attestation_contradicts_live_record") {
+			t.Fatalf("reasons = %v", dec.Reasons)
+		}
+	})
+
+	t.Run("hints are recorded but never bind", func(t *testing.T) {
+		c := cloneClaimForTest(claim)
+		c.Receipt = nil
+		o := observeForTest(claim)
+		dec := Reconcile(c, o)
 		if dec.Action != ReconcileKeepUnknown {
 			t.Fatalf("action = %s", dec.Action)
 		}
-		if !slices.Contains(dec.Reasons, "no_runtime_instance_recorded_at_send") {
+		if !slices.Contains(dec.Reasons, "retrieval_hints:1") {
 			t.Fatalf("reasons = %v", dec.Reasons)
 		}
 	})
@@ -415,20 +693,22 @@ func TestReconcileKeepsUnknown(t *testing.T) {
 
 // 验收 3：区分原进程重新附加与 keep 产生的新 shell。
 func TestClassifyReattach(t *testing.T) {
-	before := candidateRecord(1798600000000)
+	id := testIdentity()
+	beforeRec := boundRecordForTest(1798600000000)
+	before := ObservedTerminal{Record: beforeRec, Identity: id}
 
 	t.Run("same incarnation is the original process", func(t *testing.T) {
-		after := before.Clone()
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
+		after := ObservedTerminal{Record: beforeRec.Clone(), Identity: id}
+		out := ClassifyReattach(before, after, nil)
 		if out.Kind != ReattachOriginalProcess || !out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
 		}
 	})
 
-	t.Run("core crash keeps the process but history may be inexact", func(t *testing.T) {
-		after := before.Clone()
-		after.Screen = ScreenInexact
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
+	t.Run("inexact screen still proves the original process", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.Screen = ScreenInexact
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
 		if out.Kind != ReattachOriginalProcess {
 			t.Fatalf("outcome = %+v", out)
 		}
@@ -437,22 +717,70 @@ func TestClassifyReattach(t *testing.T) {
 		}
 	})
 
-	t.Run("lost event means the program is gone", func(t *testing.T) {
-		after := before.Clone()
-		ev := Event{Seq: 22, Type: EventLost, Terminal: "t7"}
-		out := ClassifyReattach(before, "core-1", after, "core-1", []Event{ev})
-		if out.Kind != ReattachReplaceShell || out.AgentSurvived {
+	t.Run("another address is another terminal", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.Address = "t8"
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
+		if out.Kind != ReattachUnknown || out.AgentSurvived {
+			t.Fatalf("outcome = %+v", out)
+		}
+		if out.Reasons[0] != "address_mismatch" {
+			t.Fatalf("reasons = %v", out.Reasons)
+		}
+	})
+
+	t.Run("state wiped keeps unknown", func(t *testing.T) {
+		other := id
+		other.CoreID = "core-1-wiped"
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: other}, nil)
+		if out.Kind != ReattachUnknown {
 			t.Fatalf("outcome = %+v", out)
 		}
 	})
 
-	t.Run("restarted event is a new shell", func(t *testing.T) {
-		after := before.Clone()
-		newPid := 5150
-		after.Pid = &newPid
-		after.CreatedMs = 1798601000000
-		ev := Event{Seq: 23, Type: EventRestarted, Terminal: "t7"}
-		out := ClassifyReattach(before, "core-1", after, "core-1", []Event{ev})
+	t.Run("core process changed keeps unknown", func(t *testing.T) {
+		// core.id 不变（永久 id），但 core 进程换过 → 没有独立证据证明是同一进程。
+		other := id
+		other.CorePid = 5150
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: other}, nil)
+		if out.Kind != ReattachUnknown || out.AgentSurvived {
+			t.Fatalf("outcome = %+v", out)
+		}
+		if out.Reasons[0] != "core_process_changed" {
+			t.Fatalf("reasons = %v", out.Reasons)
+		}
+	})
+
+	t.Run("holder process changed keeps unknown", func(t *testing.T) {
+		other := id
+		other.HolderInstance = "holder-2"
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: other}, nil)
+		if out.Kind != ReattachUnknown {
+			t.Fatalf("outcome = %+v", out)
+		}
+	})
+
+	t.Run("missing node process identity keeps unknown", func(t *testing.T) {
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone()}, nil)
+		if out.Kind != ReattachUnknown || out.AgentSurvived {
+			t.Fatalf("outcome = %+v", out)
+		}
+	})
+
+	t.Run("only lost means awaiting a new shell, not a new shell", func(t *testing.T) {
+		ev := Event{Seq: 22, Type: EventLost, Terminal: "t7"}
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: id}, []Event{ev})
+		if out.Kind != ReattachAwaitingShell || out.AgentSurvived {
+			t.Fatalf("outcome = %+v", out)
+		}
+	})
+
+	t.Run("lost then restarted is a new shell", func(t *testing.T) {
+		evs := []Event{
+			{Seq: 22, Type: EventLost, Terminal: "t7"},
+			{Seq: 23, Type: EventRestarted, Terminal: "t7"},
+		}
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: id}, evs)
 		if out.Kind != ReattachReplaceShell || out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
 		}
@@ -461,51 +789,84 @@ func TestClassifyReattach(t *testing.T) {
 		}
 	})
 
-	t.Run("pid change without events is still a new shell", func(t *testing.T) {
-		after := before.Clone()
+	t.Run("events for another terminal are ignored", func(t *testing.T) {
+		ev := Event{Seq: 22, Type: EventRestarted, Terminal: "t8"}
+		out := ClassifyReattach(before, ObservedTerminal{Record: beforeRec.Clone(), Identity: id}, []Event{ev})
+		if out.Kind != ReattachOriginalProcess {
+			t.Fatalf("outcome = %+v", out)
+		}
+	})
+
+	t.Run("pid change is a new shell", func(t *testing.T) {
+		rec := beforeRec.Clone()
 		newPid := 5150
-		after.Pid = &newPid
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
+		rec.Pid = &newPid
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
+		if out.Kind != ReattachReplaceShell || out.AgentSurvived {
+			t.Fatalf("outcome = %+v", out)
+		}
+	})
+
+	t.Run("creation time change is a new shell", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.CreatedMs = 1798601000000
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
 		if out.Kind != ReattachReplaceShell || out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
 		}
 	})
 
 	t.Run("record waiting for its new shell is not the original", func(t *testing.T) {
-		after := before.Clone()
-		after.Reason = ReasonHolderLost
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
-		if out.Kind != ReattachReplaceShell || out.AgentSurvived {
+		rec := beforeRec.Clone()
+		rec.Reason = ReasonSignaled
+		noPid := rec.Clone()
+		noPid.Pid = nil
+		out := ClassifyReattach(before, ObservedTerminal{Record: noPid, Identity: id}, nil)
+		if out.Kind != ReattachAwaitingShell || out.AgentSurvived {
+			t.Fatalf("outcome = %+v (reason=%s)", out, rec.Reason)
+		}
+	})
+
+	t.Run("finished record with the same identity is gone", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.State = TerminalFinished
+		rec.Reason = ReasonExited
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
+		if out.Kind != ReattachGone || out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
 		}
 	})
 
-	t.Run("finished record cannot be reattached", func(t *testing.T) {
-		after := before.Clone()
-		after.State = TerminalFinished
-		after.Reason = ReasonExited
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
-		if out.Kind != ReattachGone {
+	t.Run("finished record with unknown identity keeps unknown", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.State = TerminalFinished
+		rec.Reason = ReasonExited
+		rec.Pid = nil
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
+		if out.Kind != ReattachUnknown || out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
+		}
+		if out.Reasons[0] != "finished_identity_unproven" {
+			t.Fatalf("reasons = %v", out.Reasons)
 		}
 	})
 
-	t.Run("missing identity elements stay unknown", func(t *testing.T) {
-		after := before.Clone()
-		after.Pid = nil
-		out := ClassifyReattach(before, "core-1", after, "core-1", nil)
+	t.Run("finished record of another process keeps unknown", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.State = TerminalFinished
+		rec.Reason = ReasonExited
+		rec.CreatedMs = 1798601000000
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
 		if out.Kind != ReattachUnknown {
 			t.Fatalf("outcome = %+v", out)
 		}
-		if out.AgentSurvived {
-			t.Fatal("unknown must never claim the agent survived")
-		}
 	})
 
-	t.Run("changed runtime instance stays unknown", func(t *testing.T) {
-		after := before.Clone()
-		out := ClassifyReattach(before, "core-1", after, "core-1-r", nil)
-		if out.Kind != ReattachUnknown {
+	t.Run("missing pid stays unknown", func(t *testing.T) {
+		rec := beforeRec.Clone()
+		rec.Pid = nil
+		out := ClassifyReattach(before, ObservedTerminal{Record: rec, Identity: id}, nil)
+		if out.Kind != ReattachUnknown || out.AgentSurvived {
 			t.Fatalf("outcome = %+v", out)
 		}
 	})

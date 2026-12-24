@@ -178,10 +178,13 @@ func (r TerminalRecord) LabelValue(key string) (string, bool) {
 
 // HelloInfo 是一次握手核对得到的能力快照，按节点、连接和代际分别保存。
 type HelloInfo struct {
-	Generation              uint32
-	Version                 string
-	Methods                 []string
-	Features                []string
+	Generation uint32
+	Version    string
+	Methods    []string
+	Features   []string
+	// CoreID 是 hello 给出的 CoreInfo.id：永久随机 id，只在状态被清空时重置。
+	// 它跨 core 重启保持不变，因此不能当作“本次 core 进程”的身份。
+	// 进程级事实（core pid、uptime、holder 进程）只能从 server.status 取得。
 	CoreID                  string
 	CoreName                string
 	Framed                  bool

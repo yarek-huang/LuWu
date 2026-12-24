@@ -7,6 +7,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/yarek-huang/LuWu/internal/runtime"
 )
 
 // Status 是终端记录里的 7501 自报状态。
@@ -119,7 +121,12 @@ func WithoutMethods(methods ...string) Option {
 }
 
 // WithClock 设置模拟 core 的时间来源。
-func WithClock(fn func() time.Time) Option { return func(c *Core) { c.clock = fn } }
+func WithClock(fn func() time.Time) Option {
+	return func(c *Core) {
+		c.clock = fn
+		c.coreStartedAt = fn().Add(-time.Hour)
+	}
+}
 
 // Core 是模拟的 hc v0.1.23 core。
 //
@@ -128,7 +135,17 @@ func WithClock(fn func() time.Time) Option { return func(c *Core) { c.clock = fn
 type Core struct {
 	mu sync.Mutex
 
-	coreID       string
+	// coreID 是 CoreInfo.id。固定发行版语义是“永久随机 id，只在状态被清空时重置”，
+	// 因此它跨 core 重启保持不变；只有 WipeState 会换一个新的。
+	coreID string
+	// corePid 是 server.status.pid 的模拟值：core 进程换过它就变。
+	corePid int
+	// coreStartedAt 与 uptime_ms 对应：core 进程已经运行了多久。
+	coreStartedAt time.Time
+	// holderInstance / holderPid 是 HolderInfo 的进程级事实。
+	holderInstance string
+	holderPid      int
+
 	name         string
 	version      string
 	generation   uint32
@@ -156,15 +173,19 @@ type Core struct {
 // NewCore 创建模拟 core。
 func NewCore(opts ...Option) *Core {
 	c := &Core{
-		coreID:       "core-sim-0001",
-		name:         "sim-host",
-		version:      "0.1.23",
-		generation:   1,
-		features:     []string{"automatic_input", "resize_notifications"},
-		keepsRunning: boolPtr(false),
-		terminals:    map[string]*Terminal{},
-		dropResponse: map[string]int{},
-		clock:        time.Now,
+		coreID:         "core-sim-0001",
+		corePid:        4242,
+		coreStartedAt:  time.Now().Add(-time.Hour),
+		holderInstance: "holder-instance-1",
+		holderPid:      4243,
+		name:           "sim-host",
+		version:        "0.1.23",
+		generation:     1,
+		features:       []string{"automatic_input", "resize_notifications"},
+		keepsRunning:   boolPtr(false),
+		terminals:      map[string]*Terminal{},
+		dropResponse:   map[string]int{},
+		clock:          time.Now,
 	}
 	c.methods = simMethods()
 	for _, o := range opts {
@@ -184,11 +205,26 @@ func simMethods() []string {
 
 func boolPtr(b bool) *bool { return &b }
 
-// ID 返回当前运行时实例 id。RestartCore 之后会变化。
+// ID 返回 CoreInfo.id。按固定发行版语义它是“永久随机 id，只在状态被清空时重置”，
+// 因此 RestartCore 不改变它，只有 WipeState 改变它。
 func (c *Core) ID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.coreID
+}
+
+// ProcessIdentity 返回模拟 core 当前的节点进程级身份证据（来自模拟的 server.status）。
+// 这些值是 L1 夹具：真实 hc 上的取值须由实机核对提供。
+func (c *Core) ProcessIdentity() runtime.NodeProcessIdentity {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return runtime.NodeProcessIdentity{
+		CoreID:         c.coreID,
+		CorePid:        c.corePid,
+		CoreUptimeMs:   c.clock().Sub(c.coreStartedAt).Milliseconds(),
+		HolderInstance: c.holderInstance,
+		HolderPid:      c.holderPid,
+	}
 }
 
 // Now 返回模拟 core 的当前时间。
@@ -618,15 +654,21 @@ func (c *Core) eventsSubscribe(wc *wireConn, params map[string]any) (any, map[st
 func (c *Core) serverStatus() any {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	holder := map[string]any{
+		"pid":       c.holderPid,
+		"instance":  c.holderInstance,
+		"current":   true,
+		"terminals": len(c.terminals),
+	}
 	return map[string]any{
 		"core":                       map[string]any{"id": c.coreID, "name": c.name},
 		"version":                    c.version,
-		"pid":                        4242,
-		"uptime_ms":                  1000,
+		"pid":                        c.corePid,
+		"uptime_ms":                  c.clock().Sub(c.coreStartedAt).Milliseconds(),
 		"live":                       len(c.terminals),
 		"finished":                   0,
-		"holder":                     map[string]any{"pid": 4243, "instance": "holder-1", "current": true, "terminals": len(c.terminals)},
-		"holders":                    []any{},
+		"holder":                     holder,
+		"holders":                    []any{holder},
 		"keeps_running_after_logout": c.keepsRunning,
 	}
 }

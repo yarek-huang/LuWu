@@ -34,7 +34,7 @@ func (c *Core) SetSpawnPending(v bool) {
 	c.spawnPending = v
 }
 
-// WipeRecords 丢弃全部终端记录，模拟记录丢失或状态被清空。
+// WipeRecords 丢弃全部终端记录，模拟记录丢失。
 // 之后 terminal.list 是空的，但原进程可能仍在运行。
 func (c *Core) WipeRecords() {
 	c.mu.Lock()
@@ -43,12 +43,27 @@ func (c *Core) WipeRecords() {
 	c.closeAllStreams()
 }
 
-// RestartCore 模拟 core 进程重启：运行时实例 id 变化，seq 归零。
+// WipeState 模拟状态被清空：记录丢失，且 CoreInfo.id 换成新的随机 id。
+// 这是固定发行版里 core.id 唯一会变化的时机，因此它同时也让旧地址与旧记录都不可信。
+func (c *Core) WipeState() {
+	c.mu.Lock()
+	c.terminals = map[string]*Terminal{}
+	c.coreID = c.coreID + "-wiped"
+	c.seq = 0
+	c.subs = nil
+	c.mu.Unlock()
+	c.closeAllStreams()
+}
+
+// RestartCore 模拟 core 进程重启：core 进程 pid 变化、uptime 归零、seq 归零。
+// 按固定发行版 CoreInfo 语义，core.id 是“永久随机 id，只在状态被清空时重置”，
+// 所以这里 **不** 改变 core.id——重启本身不体现为 id 变化。
 // withRecords 为真时保留终端记录（holder 仍拥有终端），屏幕标为 inexact；
 // 为假时记录全部丢失。
 func (c *Core) RestartCore(withRecords bool) {
 	c.mu.Lock()
-	c.coreID = c.coreID + "-r"
+	c.corePid++
+	c.coreStartedAt = c.clock()
 	c.seq = 0
 	if !withRecords {
 		c.terminals = map[string]*Terminal{}
@@ -59,6 +74,24 @@ func (c *Core) RestartCore(withRecords bool) {
 		}
 	}
 	c.subs = nil
+	c.mu.Unlock()
+	c.closeAllStreams()
+}
+
+// RestartHolder 模拟 holder 进程重启：holder 实例与 pid 变化，它运行的终端全部丢失
+// （keep 会原地等待新 shell）。core 进程与 core.id 都不变。
+func (c *Core) RestartHolder() {
+	c.mu.Lock()
+	c.holderPid++
+	c.holderInstance = c.holderInstance + "-next"
+	for _, t := range c.terminals {
+		if t.State == "live" {
+			reason := "holder_lost"
+			t.Reason = &reason
+			t.Pid = nil
+			t.Foreground = nil
+		}
+	}
 	c.mu.Unlock()
 	c.closeAllStreams()
 }
