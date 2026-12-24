@@ -43,6 +43,7 @@ type DeliveryReview struct {
 type AvailabilityCheck struct {
 	ID               string
 	DeliveryID       *string
+	CandidateID      *string
 	TargetNodeID     string
 	CommitAlgorithm  string
 	CommitOID        string
@@ -182,12 +183,12 @@ func (s *Store) LatestDeliveryReview(ctx context.Context, q Querier, deliveryID 
 // InsertAvailabilityCheck records a check of a commit on a target node.
 func (s *Store) InsertAvailabilityCheck(ctx context.Context, q Querier, c AvailabilityCheck) error {
 	_, err := q.ExecContext(ctx,
-		`INSERT INTO availability_checks (id, delivery_id, target_node_id, commit_algorithm, commit_oid,
-		                                  location_revision, method, result, source, proof_ref,
-		                                  recorded_by, checked_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.DeliveryID, c.TargetNodeID, c.CommitAlgorithm, c.CommitOID, c.LocationRevision,
-		c.Method, c.Result, c.Source, c.ProofRef, c.RecordedBy, c.CheckedAt)
+		`INSERT INTO availability_checks (id, delivery_id, candidate_id, target_node_id, commit_algorithm,
+		                                  commit_oid, location_revision, method, result, source,
+		                                  proof_ref, recorded_by, checked_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.DeliveryID, c.CandidateID, c.TargetNodeID, c.CommitAlgorithm, c.CommitOID,
+		c.LocationRevision, c.Method, c.Result, c.Source, c.ProofRef, c.RecordedBy, c.CheckedAt)
 	if err != nil {
 		if isConstraintError(err) {
 			return fmt.Errorf("%w: availability check rejected: %v", ErrConflict, err)
