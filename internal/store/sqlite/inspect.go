@@ -19,6 +19,12 @@ type Inspection struct {
 	AuditHighWater int64
 	EventHighWater int64
 	Installation   *Installation
+	// BlobRefs are the blob references the rows themselves hold, and
+	// RenderedDigests the digests of the rendered contexts those rows name.
+	// Together they say which objects outside the database a complete copy
+	// must carry; a database from before those tables existed has none.
+	BlobRefs        []string
+	RenderedDigests []string
 }
 
 // Inspect opens path read-only and immutable, so inspecting a backup can never
@@ -92,6 +98,9 @@ func Inspect(ctx context.Context, path string) (*Inspection, error) {
 		}
 	}
 	if in.ContentDigest, err = ContentDigest(ctx, db); err != nil {
+		return nil, err
+	}
+	if in.BlobRefs, in.RenderedDigests, err = BlobReferences(ctx, db); err != nil {
 		return nil, err
 	}
 	return in, nil

@@ -18,6 +18,9 @@ type Report struct {
 	IntegrityOK    bool
 	IntegrityNotes []string
 	ForeignKeyViol int
+	// Blobs is how many material and rendered context objects the backup
+	// carries. Every one of them was checked against its own digest.
+	Blobs int
 }
 
 // Verify checks a backup directory against its manifest and returns a report.
@@ -78,5 +81,11 @@ func Verify(ctx context.Context, dir string) (Report, error) {
 		return report, fmt.Errorf("%w: event high water %d in database, %d in manifest",
 			ErrVerification, inspection.EventHighWater, m.EventHighWater)
 	}
+	// The objects outside the database are part of what was backed up: they
+	// must be the exact set the rows name and must still hash to themselves.
+	if err := verifyBlobs(dir, m, inspection); err != nil {
+		return report, fmt.Errorf("%w: %w", ErrVerification, err)
+	}
+	report.Blobs = len(m.Blobs)
 	return report, nil
 }

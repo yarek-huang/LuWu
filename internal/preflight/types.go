@@ -418,6 +418,15 @@ type Snapshot struct {
 	OmissionsJSON      string
 	CreatedAt          int64
 	Materials          []ContextMaterial
+	// Rendered is the exact document `RenderedDigest` covers. It stays in
+	// memory: the caller stores these bytes in the local blob store under
+	// `RenderedBlobRef`, so a confirmed plan's input can be rebuilt byte for
+	// byte and the stored context is the one the digest describes (§7.1).
+	Rendered []byte
+	// RenderedBlobRef is where `Rendered` lives in the content addressed blob
+	// store. It is derived from the digest, so it never depends on a name, and
+	// it is part of the manifest the plan digests.
+	RenderedBlobRef string
 }
 
 // ContextMaterial is one row of the snapshot manifest.

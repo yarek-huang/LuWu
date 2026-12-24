@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/yarek-huang/LuWu/internal/audit"
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/preflight"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
@@ -322,6 +326,14 @@ func blockerCodes(blockers []preflight.Blocker) []string {
 	return out
 }
 
+// storeSnapshot records the immutable input set and archives the rendered
+// context in the local blob store.
+//
+// The bytes written are the document the plan was assembled from, never a
+// restatement of its digest: the digest and the size are re-checked here, and
+// any mismatch aborts the surrounding transaction, so a snapshot that does not
+// describe what the user was shown is not persisted. A failed store is an
+// error, not a silently missing context (§7.1).
 func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.Snapshot, rows []sqlite.SnapshotMaterial) *apiError {
 	record := sqlite.InputSnapshot{
 		ID: snap.ID, ProjectID: snap.ProjectID, TaskID: snap.TaskID,
@@ -331,12 +343,40 @@ func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.S
 		RenderedDigest: snap.RenderedDigest, RenderedBytes: snap.RenderedBytes,
 		BudgetJSON: snap.BudgetJSON, OmissionsJSON: snap.OmissionsJSON, CreatedAt: snap.CreatedAt,
 	}
-	// The rendered context is kept in the local blob store, so the exact input
-	// of a confirmed plan can be rebuilt (§7.1).
-	if s.deps.Blobs != nil {
-		if _, renderedRef, _, putErr := s.deps.Blobs.Put([]byte(snap.RenderedDigest)); putErr == nil {
-			record.ManifestJSON = annotateManifest(snap.ManifestJSON, renderedRef)
+	rendered := snap.Rendered
+	if int64(len(rendered)) != snap.RenderedBytes {
+		return newError(http.StatusInternalServerError, CodeInternal,
+			"渲染上下文长度与快照不一致，预检未记录").
+			with("rendered_bytes", snap.RenderedBytes).with("actual_bytes", len(rendered))
+	}
+	sum := sha256.Sum256(rendered)
+	if digest := hex.EncodeToString(sum[:]); digest != snap.RenderedDigest {
+		return newError(http.StatusInternalServerError, CodeInternal,
+			"渲染上下文摘要与快照不一致，预检未记录").
+			with("expected_digest", snap.RenderedDigest).with("actual_digest", digest)
+	}
+	if apiErr := s.refuseUnauthorizedLeak(rendered, rows); apiErr != nil {
+		return apiErr
+	}
+	if s.deps.Blobs == nil {
+		return newError(http.StatusServiceUnavailable, CodeMaterialUnavailable,
+			"本地材料存储不可用，无法保存渲染上下文")
+	}
+	digest, ref, size, putErr := s.deps.Blobs.Put(rendered)
+	if putErr != nil {
+		if errors.Is(putErr, blob.ErrTooLarge) {
+			return newError(http.StatusUnprocessableEntity, CodeInvalidBody,
+				"渲染上下文超过本地存储上限，请精简材料或降低预算后再预检").
+				with("limit_bytes", blob.MaxBytes)
 		}
+		return newError(http.StatusServiceUnavailable, CodeMaterialUnavailable, "渲染上下文写入失败")
+	}
+	// The stored object must be exactly the document the digest names, in the
+	// place the manifest records.
+	if digest != snap.RenderedDigest || ref != snap.RenderedBlobRef || size != snap.RenderedBytes {
+		return newError(http.StatusInternalServerError, CodeInternal,
+			"渲染上下文写入后与摘要不一致，预检未记录").
+			with("expected_ref", snap.RenderedBlobRef).with("actual_ref", ref)
 	}
 	if err := s.deps.Store.InsertInputSnapshot(ctx, tx, record, rows); err != nil {
 		if errors.Is(err, sqlite.ErrConflict) {
@@ -347,18 +387,35 @@ func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.S
 	return nil
 }
 
-// annotateManifest records where the rendered context blob lives.
-func annotateManifest(manifest, ref string) string {
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(manifest), &doc); err != nil {
-		return manifest
+// refuseUnauthorizedLeak reads back every material the snapshot records as
+// unauthorised and refuses the write if its content appears in the rendered
+// document. The renderer already skips those materials; this is the check
+// right before the context is archived, so a regression cannot produce a
+// snapshot that carries a secret nobody authorised.
+func (s *Server) refuseUnauthorizedLeak(rendered []byte, rows []sqlite.SnapshotMaterial) *apiError {
+	if s.deps.Blobs == nil {
+		return nil
 	}
-	doc["rendered_blob_ref"] = ref
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		return manifest
+	for _, row := range rows {
+		if row.Authorized || row.BlobRef == "" {
+			continue
+		}
+		content, err := s.deps.Blobs.GetByRef(row.BlobRef)
+		if err != nil {
+			if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrBadReference) {
+				// Nothing readable to compare against, so nothing can leak.
+				continue
+			}
+			return newError(http.StatusServiceUnavailable, CodeMaterialUnavailable,
+				"无法核对未授权材料的内容，预检未记录")
+		}
+		if len(content) > 0 && bytes.Contains(rendered, content) {
+			return newError(http.StatusInternalServerError, CodeInternal,
+				"未授权材料的内容出现在渲染上下文中，预检未记录").
+				with("material_id", row.MaterialID).with("revision", row.MaterialRevision)
+		}
 	}
-	return string(raw)
+	return nil
 }
 
 // assemble builds the plan from the current state inside the caller's

@@ -399,6 +399,10 @@ func Build(in Input) (Plan, Snapshot) {
 	}
 
 	snapshot := buildSnapshot(in, plan)
+	// The rendered document itself is handed back with the snapshot: the
+	// caller stores exactly these bytes, so the archived context is what the
+	// digest names instead of a restatement of it.
+	snapshot.Rendered = rendered
 	plan.ConfigDigest = digestOf(snapshot.ConfigJSON)
 	plan.ManifestDigest = digestOf(snapshot.ManifestJSON)
 	return plan, snapshot

@@ -258,3 +258,68 @@ func hashRows(sum io.Writer, rows *sql.Rows) error {
 	}
 	return rows.Err()
 }
+
+// BlobReferences lists what a database points at outside itself: the blob
+// references stored in its own rows (material content and the frozen rows of
+// every input snapshot) and the rendered context digest of each snapshot. The
+// rendered document is content addressed, so its reference follows from the
+// digest and only the digest is a column.
+//
+// A database from before those tables existed simply has none, which is what
+// keeps an older backup restorable.
+func BlobReferences(ctx context.Context, q Querier) (refs, renderedDigests []string, err error) {
+	collect := func(table, expr string) ([]string, error) {
+		present, err := tableExists(ctx, q, table)
+		if err != nil || !present {
+			return nil, err
+		}
+		rows, err := q.QueryContext(ctx, `SELECT DISTINCT `+expr+` FROM `+table+` ORDER BY 1`)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: list %s references: %w", table, err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var value sql.NullString
+			if err := rows.Scan(&value); err != nil {
+				return nil, err
+			}
+			if value.Valid && value.String != "" {
+				out = append(out, value.String)
+			}
+		}
+		return out, rows.Err()
+	}
+
+	set := map[string]bool{}
+	for _, table := range []string{"material_versions", "context_materials"} {
+		values, err := collect(table, "blob_ref")
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, v := range values {
+			set[v] = true
+		}
+	}
+	for ref := range set {
+		refs = append(refs, ref)
+	}
+	sort.Strings(refs)
+
+	if renderedDigests, err = collect("input_snapshots", "rendered_digest"); err != nil {
+		return nil, nil, err
+	}
+	return refs, renderedDigests, nil
+}
+
+// tableExists reports whether a table is part of this database, so a query
+// against a table added by a later migration can be skipped on an older file
+// instead of failing.
+func tableExists(ctx context.Context, q Querier, name string) (bool, error) {
+	var n int64
+	if err := q.QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		return false, fmt.Errorf("sqlite: look up table %s: %w", name, err)
+	}
+	return n > 0, nil
+}

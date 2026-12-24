@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/yarek-huang/LuWu/internal/blob"
 )
 
 // Digested returns the plan with the two volatile fields cleared, so the digest
@@ -203,6 +205,10 @@ func buildSnapshot(in Input, plan Plan) Snapshot {
 		BotVersionID:       plan.Bot.VersionID,
 		RenderedDigest:     plan.RenderedDigest,
 		RenderedBytes:      plan.RenderedBytes,
+		// The rendered context is content addressed, so where it lives follows
+		// from the digest and needs no lookup. Recording it in the manifest
+		// keeps the reference under the manifest digest.
+		RenderedBlobRef: blob.RefPrefix + plan.RenderedDigest,
 	}
 
 	config := map[string]any{
@@ -273,12 +279,15 @@ func buildSnapshot(in Input, plan Plan) Snapshot {
 		})
 	}
 	manifest := map[string]any{
-		"materials":     manifestMaterials,
-		"omissions":     plan.Omissions,
-		"acceptance":    plan.Task.Items,
-		"prerequisites": plan.Prerequisites,
-		"blockers":      plan.Blockers,
-		"verdict":       plan.Verdict,
+		"materials":         manifestMaterials,
+		"omissions":         plan.Omissions,
+		"acceptance":        plan.Task.Items,
+		"prerequisites":     plan.Prerequisites,
+		"blockers":          plan.Blockers,
+		"verdict":           plan.Verdict,
+		"rendered_digest":   plan.RenderedDigest,
+		"rendered_bytes":    plan.RenderedBytes,
+		"rendered_blob_ref": snap.RenderedBlobRef,
 	}
 	snap.ManifestJSON = SnapshotJSON(manifest)
 	snap.BudgetJSON = SnapshotJSON(plan.Budget)

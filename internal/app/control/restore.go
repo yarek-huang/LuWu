@@ -12,6 +12,7 @@ import (
 
 	"github.com/yarek-huang/LuWu/internal/audit"
 	"github.com/yarek-huang/LuWu/internal/backup"
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -25,6 +26,9 @@ type RestoreResult struct {
 	RevokedTickets         int64
 	ExpiredBootstrapTokens int64
 	TableCounts            map[string]int64
+	// Blobs is how many material and rendered context objects were written
+	// back into the restored data directory.
+	Blobs int
 }
 
 // Restore copies a verified backup into a fresh data directory and leaves it
@@ -87,6 +91,17 @@ func Restore(ctx context.Context, fromDir, dataDir string, cfg Config) (RestoreR
 		_ = os.Remove(target)
 		return out, fmt.Errorf("%w: restored copy content digest does not match the manifest", backup.ErrVerification)
 	}
+
+	// The materials and rendered contexts the rows reference live outside the
+	// database: a restore that copied only the database would leave every
+	// confirmed plan unreadable. Each object is written back under the
+	// reference the rows name and re-checked against its digest.
+	restoredBlobs, blobErr := restoreBlobs(fromDir, dataDir, report.Manifest, copied)
+	if blobErr != nil {
+		_ = os.Remove(target)
+		return out, blobErr
+	}
+	out.Blobs = restoredBlobs
 
 	cfg.DataDir = dataDir
 	cfg = cfg.normalize()
@@ -170,6 +185,68 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+// restoreBlobs writes the material and rendered context objects of a backup
+// into the restored data directory, under the content addressed references the
+// rows of the restored database point at.
+//
+// Content addressing makes this self-verifying: the bytes read from the backup
+// must hash to the reference they claim, so a swapped or truncated object is
+// refused instead of being restored. A backup of a database with no such rows
+// carries no objects and restores nothing extra.
+func restoreBlobs(fromDir, dataDir string, manifest backup.Manifest, copied *sqlite.Inspection) (int, error) {
+	if len(manifest.Blobs) == 0 {
+		return 0, nil
+	}
+	// The restored rows and the manifest must name exactly the same objects,
+	// otherwise the copy would carry a plan that cannot be rebuilt.
+	referenced := map[string]bool{}
+	for _, ref := range copied.BlobRefs {
+		referenced[ref] = true
+	}
+	for _, digest := range copied.RenderedDigests {
+		referenced[blob.RefPrefix+digest] = true
+	}
+	if len(referenced) != len(manifest.Blobs) {
+		return 0, fmt.Errorf("%w: restored database references %d objects, the manifest carries %d",
+			backup.ErrVerification, len(referenced), len(manifest.Blobs))
+	}
+
+	store, err := blob.New(dataDir)
+	if err != nil {
+		return 0, err
+	}
+	restored := 0
+	for _, entry := range manifest.Blobs {
+		if !referenced[entry.Ref] {
+			return restored, fmt.Errorf("%w: the backup carries %s which the restored database does not reference",
+				backup.ErrBadBlob, entry.Ref)
+		}
+		source, err := backup.BlobPath(fromDir, entry.Ref)
+		if err != nil {
+			return restored, err
+		}
+		content, err := os.ReadFile(source)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return restored, fmt.Errorf("%w: %s is missing from the backup", backup.ErrMissingBlob, entry.Ref)
+			}
+			return restored, fmt.Errorf("control: read backup object %s: %w", entry.Ref, err)
+		}
+		digest, ref, size, err := store.Put(content)
+		if err != nil {
+			return restored, fmt.Errorf("control: restore object %s: %w", entry.Ref, err)
+		}
+		if ref != entry.Ref || digest != entry.Digest || size != entry.Size {
+			// The object on disk is not the one the manifest describes: the
+			// restored copy would not be what was backed up.
+			return restored, fmt.Errorf("%w: %s does not match the manifest (%s, %d bytes)",
+				backup.ErrVerification, entry.Ref, digest, size)
+		}
+		restored++
+	}
+	return restored, nil
+}
+
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -195,6 +272,8 @@ func copyFile(src, dst string) error {
 
 // CreateBackup snapshots a control database into dir. It works on a live
 // database: VACUUM INTO writes a consistent snapshot without stopping writers.
+// The material content and rendered contexts the database references are
+// copied alongside it, so the backup is a complete control copy (§3.4).
 func CreateBackup(ctx context.Context, dataDir, outDir string, cfg Config) (backup.Manifest, error) {
 	cfg.DataDir = dataDir
 	cfg = cfg.normalize()
@@ -206,9 +285,14 @@ func CreateBackup(ctx context.Context, dataDir, outDir string, cfg Config) (back
 	if _, err := store.Migrate(ctx); err != nil {
 		return backup.Manifest{}, err
 	}
+	blobs, err := blob.New(dataDir)
+	if err != nil {
+		return backup.Manifest{}, err
+	}
 	return backup.Create(ctx, store, outDir, backup.Options{
 		AppVersion: Version,
 		Now:        cfg.Now,
+		Blobs:      blobs,
 	})
 }
 

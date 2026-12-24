@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -23,6 +24,12 @@ type Options struct {
 	// MinFreeBytes overrides the free space requirement. Zero means "require
 	// three times the database size plus one mebibyte".
 	MinFreeBytes int64
+	// Blobs is the local content store the database references. Every object a
+	// row points at is copied into the backup, so a restore yields a control
+	// service that can still read the materials and rebuild the rendered
+	// context of a confirmed plan (§3.4). It may be nil only when the database
+	// references no objects at all, as an older schema does.
+	Blobs *blob.Store
 }
 
 // Create writes a consistent backup into dir.
@@ -85,9 +92,20 @@ func Create(ctx context.Context, st *sqlite.Store, dir string, opts Options) (Ma
 			ErrVerification, len(inspection.ForeignKeys))
 	}
 
+	// The database is only half of a control backup: the material content and
+	// the rendered context of the confirmed plans live outside it, and a copy
+	// without them cannot rebuild what the user confirmed.
+	blobs, blobFiles, err := copyBlobs(inspection, opts.Blobs, dir)
+	if err != nil {
+		_ = os.Remove(snapshot)
+		discardBlobCopies(dir, blobFiles)
+		return m, err
+	}
+
 	digest, snapshotSize, err := digestFile(snapshot)
 	if err != nil {
 		_ = os.Remove(snapshot)
+		discardBlobCopies(dir, blobFiles)
 		return m, fmt.Errorf("backup: digest snapshot: %w", err)
 	}
 
@@ -113,10 +131,13 @@ func Create(ctx context.Context, st *sqlite.Store, dir string, opts Options) (Ma
 		TableCounts:    inspection.Tables,
 		AuditHighWater: inspection.AuditHighWater,
 		EventHighWater: inspection.EventHighWater,
+		Blobs:          blobs,
 		Excluded:       DefaultExcluded(),
 	}
 	if err := WriteManifest(dir, m); err != nil {
 		_ = os.Remove(snapshot)
+		_ = os.Remove(filepath.Join(dir, ManifestName))
+		discardBlobCopies(dir, blobFiles)
 		return Manifest{}, err
 	}
 	// Keep the snapshot readable only by the owner.
