@@ -85,6 +85,19 @@ export type TerminalSessionView = {
   control: ControlView;
   pending_blocks: number;
   blocks?: BlockView[];
+  /** The execution this terminal is bound to, when it is bound to one. */
+  binding?: TerminalBindingView;
+};
+
+/** A trusted binding of one terminal session to the execution it shows. */
+export type TerminalBindingView = {
+  session_id: string;
+  run_id: string;
+  assignment_id: string;
+  task_id: string;
+  node_id: string;
+  process_address: string;
+  bound_at: number;
 };
 
 export type InboxItem = {
@@ -97,6 +110,14 @@ export type InboxItem = {
     control: ControlView;
     node_trusted: boolean;
     isolated: boolean;
+    /**
+     * The real ids of the execution the terminal is bound to. A session id is
+     * never a task id: while a session is unbound these are absent and there is
+     * no task to open.
+     */
+    run_id?: string;
+    assignment_id?: string;
+    task_id?: string;
   };
 };
 

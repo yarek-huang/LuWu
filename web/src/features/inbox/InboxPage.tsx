@@ -10,12 +10,19 @@ import { FactsSummary } from "../facts/FactsSummary";
 
 export type InboxPageProps = {
   client: LuWuClient;
-  onLocate?: (sessionId: string) => void;
+  /**
+   * Locating a terminal opens the task its execution belongs to, with the
+   * session in view. It is only offered when the session is bound: a session id
+   * is not a task id, so an unbound terminal has no task to open.
+   */
+  onLocate?: (taskId: string, sessionId: string) => void;
 };
 
 export function InboxPage(props: InboxPageProps): JSX.Element {
   const { client } = props;
   const [items, setItems] = useState<InboxItem[] | null>(null);
+  // 按真实 task_id 过滤：只看某个任务的阻塞，或看全部未绑定任务之外的所有项。
+  const [taskFilter, setTaskFilter] = useState<string>("");
   const [cursor, setCursor] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -55,6 +62,21 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
       window.clearInterval(timer);
     };
   }, [client, cursor, refresh]);
+
+  // 每个任务一行：task_id 来自终端绑定的执行，未绑定的会话没有任务可比对，
+  // 因此它们只在「全部任务」里出现，也永远不会被当作某个任务的终端。
+  const taskOptions = Array.from(
+    new Set(
+      (items ?? [])
+        .map((item) => item.session.task_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  )
+    .sort()
+    .map((taskId) => ({ taskId }));
+  const visible = (items ?? []).filter(
+    (item) => !taskFilter || item.session.task_id === taskFilter,
+  );
 
   const markRead = useCallback(
     async (item: InboxItem) => {
@@ -105,16 +127,33 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
 
       {items === null && <p className="ledger__session">正在读取待处理……</p>}
 
-      {items !== null && items.length === 0 && (
+      {items !== null && taskOptions.length > 0 && (
+        <label className="ledger__filter">
+          只看任务
+          <select
+            value={taskFilter}
+            onChange={(event) => setTaskFilter(event.target.value)}
+          >
+            <option value="">全部任务</option>
+            {taskOptions.map((option) => (
+              <option key={option.taskId} value={option.taskId}>
+                {option.taskId}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {items !== null && visible.length === 0 && (
         <div className="empty">
           <strong>没有待处理的阻塞</strong>
           终端里没有等待人工的原因。阻塞解除后从这里移出，复发会作为新的发生重新提醒。
         </div>
       )}
 
-      {items !== null && items.length > 0 && (
+      {items !== null && visible.length > 0 && (
         <ul className="ledger">
-          {items.map((item) => {
+          {visible.map((item) => {
             const block = item.block;
             const read = block.state === "read";
             return (
@@ -139,7 +178,16 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
                   <button
                     type="button"
                     className="button button--quiet"
-                    onClick={() => props.onLocate?.(block.session_id)}
+                    onClick={() =>
+                      item.session.task_id &&
+                      props.onLocate?.(item.session.task_id, block.session_id)
+                    }
+                    disabled={!item.session.task_id}
+                    title={
+                      item.session.task_id
+                        ? "打开该终端所属的任务"
+                        : "该终端尚未绑定到执行，没有可跳转的任务"
+                    }
                   >
                     定位终端
                   </button>

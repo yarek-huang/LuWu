@@ -40,8 +40,16 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
           client.getTerminalSession(sessionId),
           client.getFacts(sessionId),
         ]);
-        setSession(view);
-        setHistory(facts.history);
+        // 按真实的 task_id 隔离：终端只在本任务的界面上展示。绑定到别的执行的
+        // 会话不属于这个任务，宁可不显示，也不把它当作本任务的终端。
+        const bound = view.binding?.task_id;
+        if (bound && bound !== taskId) {
+          setSession(null);
+          setHistory([]);
+        } else {
+          setSession(view);
+          setHistory(facts.history);
+        }
       }
       setError(null);
     } catch (err) {
@@ -64,6 +72,7 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
     return <p className="ledger__session">正在读取任务……</p>;
   }
 
+  // 未绑定执行的会话没有 task_id 可比对：它仍然展示，但不属于任何任务的执行。
   const pendingBlocks = (session?.blocks ?? []).filter((b) => b.pending);
   const resolvedBlocks = (session?.blocks ?? []).filter((b) => !b.pending);
 

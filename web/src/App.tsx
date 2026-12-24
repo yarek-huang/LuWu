@@ -115,8 +115,10 @@ export function App(props: { client?: LuWuClient }): JSX.Element {
       {route.name === "inbox" ? (
         <InboxPage
           client={client}
-          onLocate={(sessionId) => {
-            setRoute({ name: "task", taskId: "当前任务", sessionId });
+          onLocate={(taskId, sessionId) => {
+            // The task id comes from the session's binding, never from the
+            // session id itself.
+            setRoute({ name: "task", taskId, sessionId });
           }}
         />
       ) : (
