@@ -480,12 +480,17 @@ func (b *Bridge) ensureSession(ctx context.Context, info SessionInfo) (*session,
 	b.sessions[info.ID] = ses
 	b.mu.Unlock()
 
-	if err := b.store.RegisterTerminalSession(ctx, b.store.Read(), sqlite.TerminalSession{
-		ID:           info.ID,
-		DisplayName:  info.DisplayName,
-		NodeLabel:    info.NodeLabel,
-		RegisteredAt: b.nowMS(),
+	if err := b.store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return b.store.RegisterTerminalSession(ctx, tx, sqlite.TerminalSession{
+			ID:           info.ID,
+			DisplayName:  info.DisplayName,
+			NodeLabel:    info.NodeLabel,
+			RegisteredAt: b.nowMS(),
+		})
 	}); err != nil {
+		b.mu.Lock()
+		delete(b.sessions, info.ID)
+		b.mu.Unlock()
 		return nil, err
 	}
 	return ses, nil

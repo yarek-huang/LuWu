@@ -59,6 +59,10 @@ type Attachment struct {
 	// writer; nothing else may block on it.
 	out chan []byte
 
+	// stateMu guards the life and death of the connection. It is the innermost
+	// lock of the attachment: mu and the session lock may be held while taking
+	// it, never the other way round.
+	stateMu   sync.Mutex
 	mu        sync.Mutex
 	cursor    int64
 	inFlight  int
@@ -104,8 +108,8 @@ func (a *Attachment) Out() <-chan []byte { return a.out }
 
 // EndReason reports why the attachment ended, empty while it is alive.
 func (a *Attachment) EndReason() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
 	return a.ended
 }
 
@@ -252,34 +256,48 @@ func (a *Attachment) sendNow(msg ServerMessage) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.sendLocked(body, msg.Type)
-}
-
-func (a *Attachment) sendLocked(body []byte, kind string) {
-	if a.closed {
+	if a.Closed() {
+		a.mu.Unlock()
 		return
 	}
+	full := false
 	select {
 	case a.out <- body:
-		if kind == MsgData || kind == MsgScreen {
+		if msg.Type == MsgData || msg.Type == MsgScreen {
 			a.queued += len(body)
 		}
-		// A message left the queue because the writer consumed it? The writer
-		// accounts for that itself; here we only bound what is waiting.
 	default:
-		a.endLocked(EndSlowConsumer)
+		full = true
 	}
+	a.mu.Unlock()
+	if full {
+		a.ses.endAttachment(a, EndSlowConsumer)
+	}
+}
+
+// endAttachment ends one attachment under the session lock, which is the only
+// place write authority is revoked.
+func (s *session) endAttachment(a *Attachment, reason string) {
+	s.mu.Lock()
+	a.endLocked(reason)
+	delete(s.subs, a)
+	s.mu.Unlock()
+	s.wakeAll()
 }
 
 // endLocked marks the attachment finished and wakes everyone waiting on it.
+// The caller holds the session lock, because ending a connection is also where
+// the write authority it held is revoked.
 func (a *Attachment) endLocked(reason string) {
+	a.stateMu.Lock()
 	if a.closed {
+		a.stateMu.Unlock()
 		return
 	}
 	a.closed = true
 	a.ended = reason
 	close(a.done)
+	a.stateMu.Unlock()
 	if a.ses != nil {
 		if a.ses.control != nil && a.ses.control.connID == a.id {
 			// Losing the connection revokes the write authority at once: a
@@ -301,8 +319,8 @@ func (a *Attachment) Detach(reason string) {
 
 // Closed reports whether the connection has ended.
 func (a *Attachment) Closed() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
 	return a.closed
 }
 
@@ -336,7 +354,7 @@ func (a *Attachment) pump() {
 // sendAvailable sends at most one chunk and reports whether it sent something.
 func (a *Attachment) sendAvailable() bool {
 	a.mu.Lock()
-	if a.closed {
+	if a.Closed() {
 		a.mu.Unlock()
 		return false
 	}
@@ -374,15 +392,21 @@ func (a *Attachment) sendAvailable() bool {
 	start := a.cursor - a.ses.base
 	chunk := append([]byte(nil), a.ses.backlog[start:start+int64(budget)]...)
 	offset := a.cursor
-	a.cursor += int64(len(chunk))
-	a.ses.mu.Unlock()
 
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
+	// The cursor moves under the attachment lock: the session reader compares it
+	// with the backlog while holding the session lock.
+	a.cursor += int64(len(chunk))
+	closed := a.Closed()
+	if !closed {
+		a.inFlight += len(chunk)
+	}
+	a.mu.Unlock()
+	a.ses.mu.Unlock()
+	if closed {
 		return false
 	}
-	a.inFlight += len(chunk)
+	a.mu.Lock()
 	body, err := jsonString(ServerMessage{
 		Type:         MsgData,
 		SessionID:    a.ses.id,
@@ -397,12 +421,17 @@ func (a *Attachment) sendAvailable() bool {
 		return false
 	}
 	a.queued += len(body)
+	full := false
 	select {
 	case a.out <- body:
 	default:
-		a.endLocked(EndSlowConsumer)
+		full = true
 	}
 	a.mu.Unlock()
+	if full {
+		a.ses.endAttachment(a, EndSlowConsumer)
+		return false
+	}
 	return true
 }
 
@@ -427,11 +456,10 @@ func (a *Attachment) Consumed(n int) error {
 	if n <= 0 {
 		return deny(DenyUnknownMessage, "consumed 必须为正数")
 	}
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		return &DenyError{Reason: a.ended, Message: "连接已结束"}
+	if a.Closed() {
+		return &DenyError{Reason: a.EndReason(), Message: "连接已结束"}
 	}
+	a.mu.Lock()
 	if n > a.inFlight {
 		n = a.inFlight
 	}
@@ -492,13 +520,9 @@ func (a *Attachment) authorizeAndForward(msg ClientMessage, kind string) error {
 		return deny(DenyNotWriter, "输入帧的 connection_id 不是当前连接")
 	}
 
-	a.mu.Lock()
-	if a.closed {
-		reason := a.ended
-		a.mu.Unlock()
-		return &DenyError{Reason: reason, Message: "连接已结束"}
+	if a.Closed() {
+		return &DenyError{Reason: a.EndReason(), Message: "连接已结束"}
 	}
-	a.mu.Unlock()
 
 	// 2. The control service itself may write (it is not in read-only recovery).
 	if a.b.opt.Writable != nil && !a.b.opt.Writable() {
@@ -546,13 +570,19 @@ func (a *Attachment) authorizeAndForward(msg ClientMessage, kind string) error {
 		return deny(DenySessionRebound, "会话已绑定到新的终端记录，请重新附加")
 	}
 	now := a.b.nowMS()
-	if ses.control == nil || ses.control.connID != a.id {
+	if ses.control == nil {
 		ses.mu.Unlock()
 		return deny(DenyNotWriter, "本连接不持有输入权")
 	}
 	if msg.ControlEpoch != ses.control.epoch {
+		// The frame presents an epoch that is no longer current: the authority
+		// moved on, whatever this connection used to hold.
 		ses.mu.Unlock()
 		return deny(DenyEpochRevoked, "输入权已转移到新的 epoch")
+	}
+	if ses.control.connID != a.id {
+		ses.mu.Unlock()
+		return deny(DenyNotWriter, "本连接不持有输入权")
 	}
 	if now >= ses.control.expiresAt {
 		ses.control = nil
@@ -652,11 +682,14 @@ func (a *Attachment) authorizeControl(msg ClientMessage) error {
 	if ses.streamEpoch != a.streamEpoch {
 		return deny(DenySessionRebound, "会话已绑定到新的终端记录，请重新附加")
 	}
-	if ses.control == nil || ses.control.connID != a.id {
+	if ses.control == nil {
 		return deny(DenyNotWriter, "本连接不持有输入权")
 	}
 	if msg.ControlEpoch != ses.control.epoch {
 		return deny(DenyEpochRevoked, "输入权已转移到新的 epoch")
+	}
+	if ses.control.connID != a.id {
+		return deny(DenyNotWriter, "本连接不持有输入权")
 	}
 	if a.b.nowMS() >= ses.control.expiresAt {
 		ses.control = nil
@@ -798,9 +831,10 @@ func (b *Bridge) broadcastControl(ses *session) {
 
 func (b *Bridge) broadcastControlLocked(ses *session) {
 	msg := ServerMessage{
-		Type:      MsgControlChanged,
-		SessionID: ses.id,
-		Writable:  ses.control != nil,
+		Type:        MsgControlChanged,
+		SessionID:   ses.id,
+		StreamEpoch: ses.streamEpoch,
+		Writable:    ses.control != nil,
 	}
 	if ses.control != nil {
 		msg.ControlEpoch = ses.control.epoch
