@@ -75,10 +75,14 @@ type ScopeItem struct {
 
 // AssignmentRef is the acceptance relevant part of one assignment.
 type AssignmentRef struct {
-	ID                string  `json:"id"`
-	Revision          int64   `json:"revision"`
-	Required          bool    `json:"required"`
-	ReviewState       string  `json:"review_state"`
+	ID          string `json:"id"`
+	Revision    int64  `json:"revision"`
+	Required    bool   `json:"required"`
+	ReviewState string `json:"review_state"`
+	// HasBinding separates code work from a material or design review: a review
+	// assignment has no repository, so it is confirmed by the material evidence
+	// and never has to invent a delivery or a run (§7.3).
+	HasBinding        bool    `json:"has_binding"`
 	CurrentDeliveryID *string `json:"current_delivery_id,omitempty"`
 }
 
@@ -305,7 +309,9 @@ func Evaluate(facts Facts) Review {
 	// Required assignments: each one needs a human confirmed delivery of the
 	// version the task points at. A run exit code never stands in for that.
 	for _, a := range facts.Assignments {
-		if !a.Required {
+		if !a.Required || !a.HasBinding {
+			// A material or design review has no repository and no delivery: the
+			// record of it is the material evidence with its confirmer and time.
 			continue
 		}
 		if a.ReviewState != "passed" || a.CurrentDeliveryID == nil {
@@ -318,6 +324,23 @@ func Evaluate(facts Facts) Review {
 				},
 			})
 		}
+	}
+
+	// A candidate whose source delivery changed waits for a human
+	// re-confirmation: the version is never switched automatically and the task
+	// cannot be accepted on a candidate that is due review (§7.2).
+	for _, c := range review.Candidates {
+		if !c.ReviewDue {
+			continue
+		}
+		review.Blockers = append(review.Blockers, Blocker{
+			Code:    BlockerCandidateReviewDue,
+			Message: "候选的来源交付已变化，需要人工重新确认后才能继续验收",
+			Details: map[string]any{
+				"repo_id": c.RepoID, "candidate_id": c.CandidateID,
+				"commit_oid": c.OID, "review_note": c.ReviewNote,
+			},
+		})
 	}
 
 	// Open conflicts block the whole acceptance, whatever else is in place.
@@ -418,8 +441,7 @@ func itemBlockers(item ScopeItem, facts Facts, candByRepo map[string]CandidateRe
 		return out
 	}
 	for _, repoID := range item.RequiredRepos {
-		cand, ok := candByRepo[repoID]
-		if !ok {
+		if _, ok := candByRepo[repoID]; !ok {
 			out = append(out, Blocker{
 				Code:    BlockerMissingCandidate,
 				ItemID:  item.ItemID,
@@ -427,17 +449,6 @@ func itemBlockers(item ScopeItem, facts Facts, candByRepo map[string]CandidateRe
 				Details: map[string]any{"repo_id": repoID, "item_revision": item.Revision},
 			})
 			continue
-		}
-		if cand.ReviewDue {
-			out = append(out, Blocker{
-				Code:    BlockerCandidateReviewDue,
-				ItemID:  item.ItemID,
-				Message: "候选的来源交付已变化，需要人工重新确认后才能继续验收",
-				Details: map[string]any{
-					"repo_id": repoID, "candidate_id": cand.CandidateID,
-					"commit_oid": cand.OID, "review_note": cand.ReviewNote,
-				},
-			})
 		}
 	}
 	for _, materialID := range item.RequiredMaterials {
@@ -798,6 +809,7 @@ func assignmentsSection(facts Facts) map[string]any {
 	for _, a := range list {
 		rows = append(rows, map[string]any{
 			"id": a.ID, "revision": a.Revision, "required": a.Required,
+			"has_binding":  a.HasBinding,
 			"review_state": a.ReviewState, "current_delivery_id": strOrEmpty(a.CurrentDeliveryID),
 		})
 	}

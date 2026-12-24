@@ -164,7 +164,8 @@ func (s *Server) loadAcceptanceFacts(ctx context.Context, q sqlite.Querier, task
 	for _, a := range assignments {
 		facts.Assignments = append(facts.Assignments, acceptance.AssignmentRef{
 			ID: a.ID, Revision: a.Revision, Required: a.Required,
-			ReviewState: a.ReviewState, CurrentDeliveryID: a.CurrentDeliveryID,
+			ReviewState: a.ReviewState, HasBinding: a.BindingID != nil,
+			CurrentDeliveryID: a.CurrentDeliveryID,
 		})
 	}
 
@@ -643,6 +644,11 @@ func (s *Server) handleCreateCandidateSet(w http.ResponseWriter, r *http.Request
 					with("field", "entries.integration_delivery_id").with("repo_id", repoID)
 			}
 
+			if origin != sqlite.OriginManualIntegration && len(entry.Sources) == 0 {
+				return result{}, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
+					"候选必须保留来源交付：直接交付与 Bot 集成的候选都要指明来自哪份交付").
+					with("field", "entries.sources").with("repo_id", repoID)
+			}
 			sources := make([]sqlite.CandidateSource, 0, len(entry.Sources))
 			seenSources := map[string]bool{}
 			for _, src := range entry.Sources {
@@ -688,6 +694,19 @@ func (s *Server) handleCreateCandidateSet(w http.ResponseWriter, r *http.Request
 				})
 			}
 
+			if origin == sqlite.OriginBotIntegration && integrationDeliveryID != nil {
+				named := false
+				for _, src := range sources {
+					if src.DeliveryID == *integrationDeliveryID {
+						named = true
+					}
+				}
+				if !named {
+					return result{}, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
+						"Bot 集成的候选必须把集成交付列在来源交付里").
+						with("field", "entries.sources").with("delivery_id", *integrationDeliveryID)
+				}
+			}
 			candidate, reused, apiErr := s.reusableOrNewCandidate(ctx, tx, task, repo.ID, sqlite.RepoCandidate{
 				ID: uuid.NewString(), TaskID: task.ID, ProjectID: task.ProjectID, RepoID: repo.ID,
 				CommitAlgorithm: oid.Algorithm, CommitOID: oid.Value, Origin: origin,
@@ -1573,6 +1592,13 @@ func (s *Server) openOrJoinConflict(ctx context.Context, tx *sql.Tx, task *sqlit
 			members, err := s.deps.Store.EvidenceConflictMembers(ctx, tx, open.ID)
 			if err != nil {
 				return nil, storeError(err)
+			}
+			// A report that supersedes one of the members is the retest a human
+			// may name as the replacement: it does not join the conflict, and it
+			// does not resolve it either (§7.3).
+			if evidence.SupersedesID != nil && containsString(members, *evidence.SupersedesID) {
+				conflictIDs = append(conflictIDs, open.ID)
+				continue
 			}
 			if !containsString(members, evidence.ID) {
 				if err := s.deps.Store.InsertEvidenceConflictMember(ctx, tx, open.ID, evidence.ID, now); err != nil {

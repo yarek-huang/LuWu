@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -330,6 +331,12 @@ func (s *Server) storeAcceptanceItems(ctx context.Context, tx *sql.Tx, taskID, a
 		itemID := ""
 		revision := int64(1)
 		if current, ok := byKey[draft.StableKey]; ok {
+			// An unchanged requirement keeps its revision, so its evidence stays
+			// current: only a substantive change invalidates the reports that
+			// depended on the old revision (§7.3).
+			if sameAcceptanceRequirement(current, draft, required) {
+				continue
+			}
 			itemID = current.ItemID
 			revision = current.Revision + 1
 		} else {
@@ -379,6 +386,35 @@ func (s *Server) storeAcceptanceItems(ctx context.Context, tx *sql.Tx, taskID, a
 		})
 	}
 	return views, nil
+}
+
+// sameAcceptanceRequirement reports whether a draft asks for exactly what the
+// current revision already requires.
+func sameAcceptanceRequirement(current sqlite.AcceptanceItemRevision, draft acceptanceDraft, required bool) bool {
+	if current.Text != draft.Text || current.Required != required {
+		return false
+	}
+	if current.VerificationMethod != draft.VerificationMethod || current.InputKind != draft.InputKind {
+		return false
+	}
+	return sameStringSet(current.RequiredRepos, draft.RequiredRepos) &&
+		sameStringSet(current.RequiredMaterials, draft.RequiredMaterials)
+}
+
+func sameStringSet(a, b []string) bool {
+	left := append([]string{}, a...)
+	right := append([]string{}, b...)
+	sort.Strings(left)
+	sort.Strings(right)
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // acceptanceDraft is a validated acceptance item request.
@@ -1056,7 +1092,7 @@ func (s *Server) handleCreateDelivery(w http.ResponseWriter, r *http.Request) {
 		// delivery of this assignment and repository: those candidates wait for a
 		// human re-confirmation instead of switching version silently (§7.2).
 		if _, err := s.deps.Store.MarkCandidatesReviewDue(ctx, tx, task.ID, assignment.ID, repo.ID,
-			delivery.CreatedAt, "来源交付新增了更新的版本，需要人工重新确认采纳"); err != nil {
+			"来源交付新增了更新的版本，需要人工重新确认采纳"); err != nil {
 			return result{}, err
 		}
 		updatedTask, apiErr := s.bumpTaskRevision(ctx, tx, task.ID, sc.actorID,
@@ -1149,6 +1185,26 @@ func (s *Server) handleDeliveryReview(w http.ResponseWriter, r *http.Request) {
 		if err := s.deps.Store.InsertDeliveryReview(ctx, tx, review); err != nil {
 			return result{}, err
 		}
+		// The review binds to the delivery version: the assignment now names the
+		// confirmed (or rejected) delivery and the revision it was judged at.
+		reviewState := "rejected"
+		if decision == "pass" {
+			reviewState = "passed"
+		}
+		if err := s.deps.Store.SetAssignmentReviewState(ctx, tx, assignment.ID, reviewState,
+			&delivery.ID, assignment.Revision, now); err != nil {
+			if errors.Is(err, sqlite.ErrStaleRevision) {
+				return result{}, newError(http.StatusPreconditionFailed, CodeRevisionMismatch,
+					"分工修订已变化，请重新读取后重试")
+			}
+			return result{}, err
+		}
+		if updatedTask, apiErr := s.bumpTaskRevision(ctx, tx, task.ID, sc.actorID,
+			"交付复核 "+decision, now); apiErr == nil {
+			task = updatedTask
+		} else {
+			return result{}, apiErr
+		}
 		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
 			RequestID: requestID(r), ActorID: sc.actorID, ObjectID: delivery.ID,
 			Action: audit.ActionDeliveryReview, Result: audit.ResultOK,
@@ -1166,7 +1222,9 @@ func (s *Server) handleDeliveryReview(w http.ResponseWriter, r *http.Request) {
 				"id": review.ID, "delivery_id": delivery.ID, "decision": decision,
 				"reason": reason, "reviewed_by": sc.actorID, "reviewed_at": now,
 				"task_revision": task.Revision, "assignment_revision": assignment.Revision,
-			}},
+			}, "assignment_review_state": reviewState,
+				"task_revision": task.Revision},
+			revision: &task.Revision,
 		}, nil
 	})
 }

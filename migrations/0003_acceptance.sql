@@ -514,7 +514,7 @@ CREATE TABLE acceptance_snapshots (
     task_revision INTEGER NOT NULL CHECK (task_revision > 0),
     snapshot_json TEXT    NOT NULL,
     digest        TEXT    NOT NULL CHECK (length(digest) = 64),
-    review_token  TEXT    NOT NULL CHECK (length(review_token) = 64),
+    review_token  TEXT    NOT NULL CHECK (length(review_token) BETWEEN 16 AND 200),
     actor_id      TEXT    NOT NULL REFERENCES actors (id) ON DELETE RESTRICT,
     accepted_at   INTEGER NOT NULL,
     UNIQUE (task_id, task_revision)

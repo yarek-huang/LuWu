@@ -364,10 +364,12 @@ func (s *Store) CandidateSources(ctx context.Context, q Querier, candidateID str
 	return out, rows.Err()
 }
 
-// MarkCandidatesReviewDue flags every candidate of a task that was built from an
-// older delivery of the changed assignment and repository, so a source change
-// waits for a human re-confirmation instead of silently switching version.
-func (s *Store) MarkCandidatesReviewDue(ctx context.Context, q Querier, taskID, assignmentID, repoID string, olderThan int64, note string) (int64, error) {
+// MarkCandidatesReviewDue flags every candidate of a task whose sources name a
+// delivery that is no longer the newest delivery of the changed assignment and
+// repository, so a source change waits for a human re-confirmation instead of
+// switching version silently (§7.2). A candidate that already includes the newest
+// delivery is up to date and stays untouched.
+func (s *Store) MarkCandidatesReviewDue(ctx context.Context, q Querier, taskID, assignmentID, repoID, note string) (int64, error) {
 	res, err := q.ExecContext(ctx,
 		`UPDATE repo_candidates SET review_due = 1, review_note = ?
 		  WHERE task_id = ? AND repo_id = ? AND review_due = 0
@@ -375,9 +377,10 @@ func (s *Store) MarkCandidatesReviewDue(ctx context.Context, q Querier, taskID, 
 		        SELECT 1 FROM candidate_sources src
 		          JOIN deliveries d ON d.id = src.delivery_id
 		         WHERE src.candidate_id = repo_candidates.id
-		           AND d.assignment_id = ?
-		           AND d.created_at < ?)`,
-		note, taskID, repoID, assignmentID, olderThan)
+		           AND d.assignment_id = ? AND d.repo_id = ?
+		           AND d.rowid < (SELECT MAX(rowid) FROM deliveries
+		                           WHERE assignment_id = ? AND repo_id = ?))`,
+		note, taskID, repoID, assignmentID, repoID, assignmentID, repoID)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite: mark candidates review due: %w", err)
 	}

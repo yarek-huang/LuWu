@@ -666,3 +666,28 @@ func (s *Store) TouchTaskRevision(ctx context.Context, q Querier, id string, exp
 	}
 	return nil
 }
+
+// SetAssignmentReviewState records the human conclusion about an assignment's
+// current delivery and advances the assignment revision, so the acceptance view
+// names the exact revision a review was made against (§3.2 "复核绑定版本").
+func (s *Store) SetAssignmentReviewState(ctx context.Context, q Querier, assignmentID, reviewState string, deliveryID *string, expectRevision, now int64) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE assignments
+		    SET review_state = ?, current_delivery_id = ?, revision = revision + 1, updated_at = ?
+		  WHERE id = ? AND revision = ? AND retired_at IS NULL`,
+		reviewState, deliveryID, now, assignmentID, expectRevision)
+	if err != nil {
+		if isConstraintError(err, "foreign key") {
+			return fmt.Errorf("%w: current delivery does not belong to this assignment", ErrConflict)
+		}
+		return fmt.Errorf("sqlite: set assignment review state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrStaleRevision
+	}
+	return nil
+}
