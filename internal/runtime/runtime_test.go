@@ -276,6 +276,13 @@ func TestLaunchGateRefusesUntrustedRecords(t *testing.T) {
 		if _, err := gate.StartOnce(ctx, trustedClaimForTest("run-6", PhasePrepared, true), count); !IsKind(err, ErrLuwuNotClaimed) {
 			t.Fatalf("err = %v, want not claimed", err)
 		}
+		// 阶段缺失或写坏同样算自相矛盾：不能读成“已越过发送”。
+		if _, err := gate.StartOnce(ctx, trustedClaimForTest("run-6", "", true), count); !IsKind(err, ErrLuwuNotClaimed) {
+			t.Fatalf("err = %v, want not claimed", err)
+		}
+		if _, err := gate.StartOnce(ctx, trustedClaimForTest("run-6", "half_written", true), count); !IsKind(err, ErrLuwuNotClaimed) {
+			t.Fatalf("err = %v, want not claimed", err)
+		}
 		if calls != 0 {
 			t.Fatalf("send called %d times, want 0", calls)
 		}
@@ -334,6 +341,28 @@ func TestLaunchGateRefusesUntrustedRecords(t *testing.T) {
 			return StartReceipt{}, nil
 		}
 		if _, err := gate.StartOnce(ctx, trustedClaimForTest("run-8", PhaseSendClaimed, true), count); !IsKind(err, ErrLuwuAlreadyClaimed) {
+			t.Fatalf("err = %v, want already claimed", err)
+		}
+		if calls != 0 {
+			t.Fatalf("send called %d times, want 0", calls)
+		}
+	})
+
+	t.Run("restore of a send-claimed record with no phase blocks the run for good", func(t *testing.T) {
+		gate := NewLaunchGate()
+		// 标志说已越过发送、阶段却没写下来：记录自相矛盾，按“可能已发送”处理。
+		if err := gate.Restore(trustedClaimForTest("run-12", "", true)); !IsKind(err, ErrLuwuNotClaimed) {
+			t.Fatalf("err = %v, want not claimed", err)
+		}
+		calls := 0
+		count := func(ctx context.Context, req StartRequest) (StartReceipt, error) {
+			calls++
+			return StartReceipt{}, nil
+		}
+		if err := gate.Claim(trustedClaimForTest("run-12", PhaseSendClaimed, true)); !IsKind(err, ErrLuwuAlreadyClaimed) {
+			t.Fatalf("claim err = %v, want already claimed", err)
+		}
+		if _, err := gate.StartOnce(ctx, trustedClaimForTest("run-12", PhaseSendClaimed, true), count); !IsKind(err, ErrLuwuAlreadyClaimed) {
 			t.Fatalf("err = %v, want already claimed", err)
 		}
 		if calls != 0 {
@@ -596,6 +625,12 @@ func TestReconcileKeepsUnknown(t *testing.T) {
 		{
 			name:   "send-claimed record without a phase is unknown",
 			mutate: func(c *LaunchClaim, o *NodeObservation) { c.Phase = "" },
+			want:   ReconcileKeepUnknown, reason: "claim_phase_contradicts_send_claim",
+		},
+		{
+			// 不认识的阶段同样不能读成“已发送”：写坏了的记录一律 unknown。
+			name:   "send-claimed record with an unrecognised phase is unknown",
+			mutate: func(c *LaunchClaim, o *NodeObservation) { c.Phase = "half_written" },
 			want:   ReconcileKeepUnknown, reason: "claim_phase_contradicts_send_claim",
 		},
 		{
@@ -930,6 +965,16 @@ func TestReconcileNeverProvesNotStartedWithoutTrustedRecord(t *testing.T) {
 			claim: LaunchClaim{
 				RunID: bound.RunID, Node: bound.Node, RecordTrust: ClaimTrustLocalPersisted,
 				ClaimedAt: sent, Argv: bound.Argv, Cwd: bound.Cwd,
+			},
+		},
+		{
+			// 声明越过 send claim，却连阶段都没写下来：写了一半的记录。
+			name: "send-claimed record with no phase at all",
+			claim: LaunchClaim{
+				RunID: bound.RunID, Node: bound.Node, RecordTrust: ClaimTrustLocalPersisted,
+				ClaimedAt: sent, SentAt: sent, SendClaimed: true,
+				Argv: bound.Argv, Cwd: bound.Cwd, Labels: bound.Labels,
+				IdentityAtSend: bound.IdentityAtSend, Receipt: bound.Receipt,
 			},
 		},
 		{

@@ -106,6 +106,19 @@ func preSendPhase(p LaunchPhase) bool {
 	return false
 }
 
+// postSendPhase 报告阶段是否确实停在发送资格之后。
+//
+// 只有显式列出的阶段算数：空值与不认识的字符串表示记录写了一半或已经损坏，
+// 既不能读成“仍在发送之前”，也不能读成“已经发送”。
+func postSendPhase(p LaunchPhase) bool {
+	switch p {
+	case PhaseSendClaimed, PhaseAcknowledged, PhaseLaunchUnknown, PhaseReconciling,
+		PhaseStopPending, PhaseEnded:
+		return true
+	}
+	return false
+}
+
 // neverSendClaimedReason 报告 claim 是否构成“这次执行从未取得发送资格”的可信证明。
 // 返回空字符串表示构成；非空表示缺证据或记录自相矛盾，此时只能 keep_unknown。
 //
@@ -238,6 +251,11 @@ func (g *LaunchGate) Restore(claim LaunchClaim) error {
 	}
 	if claim.SendClaimed {
 		g.sent[claim.RunID] = true
+		if !postSendPhase(claim.Phase) {
+			// 标志说已经越过发送，阶段却空着或停在发送之前：记录自相矛盾。
+			// 仍然按“可能已发送”占住资格，并如实报告记录不可用。
+			return newError(ErrLuwuNotClaimed, "restore refused: claim_phase_contradicts_send_claim", nil)
+		}
 		return nil
 	}
 	if r := neverSendClaimedReason(claim); r != "" {
@@ -264,7 +282,7 @@ func (g *LaunchGate) StartOnce(ctx context.Context, claim LaunchClaim, send Send
 		g.mu.Unlock()
 		return StartReceipt{}, newError(ErrLuwuNotClaimed, "phase has not reached send_claimed", nil)
 	}
-	if preSendPhase(claim.Phase) {
+	if !postSendPhase(claim.Phase) {
 		g.mu.Unlock()
 		return StartReceipt{}, newError(ErrLuwuNotClaimed, "claim phase contradicts send claim", nil)
 	}
@@ -409,8 +427,9 @@ func Reconcile(claim LaunchClaim, obs NodeObservation) ReconcileDecision {
 		dec.Reasons = append(dec.Reasons, "sender_never_claimed")
 		return dec
 	}
-	if preSendPhase(claim.Phase) {
-		// 已经声明越过 send claim，阶段却还停在发送之前：记录自相矛盾，不猜。
+	if !postSendPhase(claim.Phase) {
+		// 已经声明越过 send claim，阶段却空着、损坏或停在发送之前：
+		// 记录自相矛盾，既不能说未启动，也不能据此关联，不猜。
 		return keepUnknown(dec, "claim_phase_contradicts_send_claim")
 	}
 	if !obs.Reachable {
