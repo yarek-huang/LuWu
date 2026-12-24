@@ -37,7 +37,7 @@
 
 | 平台 | 运行器 | 架构 | 说明 |
 | --- | --- | --- | --- |
-| macOS | `macos-15` | arm64、x64 | 两个架构都在 arm64 运行器上构建，x64 由 electron-builder 取对应的 Electron |
+| macOS | `macos-26` | arm64、x64 | 两个架构都在 arm64 运行器上构建，x64 由 electron-builder 取对应的 Electron |
 | Windows | `windows-2025` | x64 | |
 | Linux | `ubuntu-24.04` | x64、arm64 | arm64 在 x64 运行器上交叉构建（`CGO_ENABLED=0` + `GOARCH=arm64`） |
 

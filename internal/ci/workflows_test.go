@@ -21,15 +21,15 @@ import (
 var allowedRunners = map[string]bool{
 	"ubuntu-24.04":  true,
 	"windows-2025":  true,
-	"macos-15":      true,
+	"macos-26":      true,
 	"matrix.runner": true, // expanded from the matrix below
 }
 
 // The release matrix, written out in full. If the workflow or the artifact
 // manifest drifts away from this list, one of the assertions below fails.
 var expectedMatrix = []struct{ runner, os, arch, goos, goarch string }{
-	{"macos-15", "mac", "arm64", "darwin", "arm64"},
-	{"macos-15", "mac", "x64", "darwin", "amd64"},
+	{"macos-26", "mac", "arm64", "darwin", "arm64"},
+	{"macos-26", "mac", "x64", "darwin", "amd64"},
 	{"windows-2025", "win", "x64", "windows", "amd64"},
 	{"ubuntu-24.04", "linux", "x64", "linux", "amd64"},
 	{"ubuntu-24.04", "linux", "arm64", "linux", "arm64"},
@@ -461,7 +461,7 @@ func TestDocumentationIsWrittenAndCurrent(t *testing.T) {
 	doc := readFile(t, "docs", "ci.md")
 	mustContain(t, "docs/ci.md", doc,
 		"ci.yml", "build.yml", "release.yml",
-		"ubuntu-24.04", "windows-2025", "macos-15",
+		"ubuntu-24.04", "windows-2025", "macos-26",
 		"-tags webui", "--publish never",
 		"SHA256SUMS", "草稿", "npmjs", "actionlint",
 	)
