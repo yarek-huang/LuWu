@@ -33,11 +33,29 @@ type ticketRequest struct {
 }
 
 type ticketView struct {
-	TicketID  string `json:"ticket_id"`
-	Ticket    string `json:"ticket"`
+	TicketID string `json:"ticket_id"`
+	// Ticket is the one time credential. It is present exactly once, in the
+	// answer that created it, and is omitted from a replayed answer.
+	Ticket    string `json:"ticket,omitempty"`
 	Kind      string `json:"kind"`
 	ExpiresAt int64  `json:"expires_at"`
 	Path      string `json:"path"`
+}
+
+// redacted drops the one time credential. It is the form the idempotency
+// record keeps, so the generic result store never holds a usable ticket.
+func (v ticketView) redacted() ticketView {
+	v.Ticket = ""
+	return v
+}
+
+// sessionScopedOperation narrows an idempotency record to one browser session.
+// The idempotency key namespace is per actor, and the personal installation
+// has a single actor, so without this scope a second session presenting the
+// same key would be served the first session's record — and, before the
+// credential was kept out of the result store, its ticket.
+func sessionScopedOperation(operation, sessionID string) string {
+	return operation + "|session=" + sessionID
 }
 
 // handleIssueTicket issues one single use WebSocket ticket bound to the
@@ -59,56 +77,66 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 		kind = StreamEvents
 	}
 
-	s.runIdempotent(w, r, sc, "stream.ticket_issue", body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
-		switch kind {
-		case StreamEvents:
-		case StreamTerminal:
-			// Terminal tickets bind to a Run; runs are not part of this slice.
-			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
-				"终端流转 ticket 需要 Run 对象，尚未提供").with("kind", kind)
-		default:
-			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
-				"不支持的流类型").with("kind", kind)
-		}
+	// The ticket is a session bound credential, so the idempotency record is
+	// scoped to this session: a retry from the same session replays, another
+	// session gets its own ticket.
+	s.runIdempotent(w, r, sc,
+		idemRequest{operation: sessionScopedOperation("stream.ticket_issue", sc.session.ID), target: kind},
+		body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+			switch kind {
+			case StreamEvents:
+			case StreamTerminal:
+				// Terminal tickets bind to a Run; runs are not part of this slice.
+				return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
+					"终端流转 ticket 需要 Run 对象，尚未提供").with("kind", kind)
+			default:
+				return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
+					"不支持的流类型").with("kind", kind)
+			}
 
-		plain, digest, err := newToken()
-		if err != nil {
-			return result{}, err
-		}
-		now := s.nowMS()
-		ticketID := uuid.NewString()
-		expiresAt := now + s.deps.TicketTTL.Milliseconds()
-		if err := s.deps.Store.InsertTicket(ctx, tx, sqlite.Ticket{
-			ID:               ticketID,
-			BrowserSessionID: sc.session.ID,
-			Kind:             kind,
-			Hash:             digest,
-			CreatedAt:        now,
-			ExpiresAt:        expiresAt,
-		}); err != nil {
-			return result{}, err
-		}
-		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: requestID(r),
-			ActorID:   sc.actorID,
-			ObjectID:  ticketID,
-			Action:    audit.ActionTicketIssue,
-			Result:    audit.ResultOK,
-			Summary:   "签发一次性 WS ticket，类型 " + kind,
-		}, now); err != nil {
-			return result{}, err
-		}
-		return result{
-			status: http.StatusCreated,
-			data: map[string]any{"ticket": ticketView{
+			plain, digest, err := newToken()
+			if err != nil {
+				return result{}, err
+			}
+			now := s.nowMS()
+			ticketID := uuid.NewString()
+			expiresAt := now + s.deps.TicketTTL.Milliseconds()
+			if err := s.deps.Store.InsertTicket(ctx, tx, sqlite.Ticket{
+				ID:               ticketID,
+				BrowserSessionID: sc.session.ID,
+				Kind:             kind,
+				Hash:             digest,
+				CreatedAt:        now,
+				ExpiresAt:        expiresAt,
+			}); err != nil {
+				return result{}, err
+			}
+			if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+				RequestID: requestID(r),
+				ActorID:   sc.actorID,
+				ObjectID:  ticketID,
+				Action:    audit.ActionTicketIssue,
+				Result:    audit.ResultOK,
+				Summary:   "签发一次性 WS ticket，类型 " + kind,
+			}, now); err != nil {
+				return result{}, err
+			}
+			view := ticketView{
 				TicketID:  ticketID,
 				Ticket:    plain,
 				Kind:      kind,
 				ExpiresAt: expiresAt,
 				Path:      EventsPath,
-			}},
-		}, nil
-	})
+			}
+			return result{
+				status: http.StatusCreated,
+				data:   map[string]any{"ticket": view},
+				// The plain ticket is handed to this caller once. A replay
+				// reports the same ticket_id and expiry without the credential,
+				// so the result store never holds a usable ticket.
+				storedData: map[string]any{"ticket": view.redacted()},
+			}, nil
+		})
 }
 
 // eventView is the API shape of a business event.
@@ -192,22 +220,55 @@ type streamMessage struct {
 	Detail string     `json:"detail,omitempty"`
 }
 
+// errStreamSessionEnded signals that an open stream lost the session it
+// belongs to and must stop delivering events.
+var errStreamSessionEnded = errors.New("httpapi: stream session ended")
+
+// handshakeError maps a store rejection onto the API contract. A ticket
+// problem and a session problem keep distinct codes, so a client knows whether
+// to ask for a fresh ticket or to authenticate again.
+func handshakeError(rejection sqlite.HandshakeRejection) *apiError {
+	switch rejection {
+	case sqlite.HandshakeSessionUnknown, sqlite.HandshakeSessionMismatch,
+		sqlite.HandshakeSessionRevoked, sqlite.HandshakeInstallationStale:
+		return newError(http.StatusUnauthorized, CodeSessionInvalid, "会话无效或不属于该 ticket").
+			with("reason", string(rejection))
+	case sqlite.HandshakeSessionExpired, sqlite.HandshakeSessionIdle:
+		return newError(http.StatusUnauthorized, CodeSessionExpired, "会话已过期或空闲过久").
+			with("reason", string(rejection))
+	default:
+		return newError(http.StatusUnauthorized, CodeTicketRejected, "ticket 无效、已使用或已过期").
+			with("reason", string(rejection))
+	}
+}
+
 // handleEventsWS upgrades to the business event stream.
 //
-// Handshake rules (§6.4): a same origin request, a single use ticket bound to a
-// still valid browser session. A missing Origin, a foreign Origin, an unknown
-// ticket, an expired ticket, a ticket whose session was revoked and a repeated
-// ticket are all refused before the upgrade.
+// Handshake rules (§6.4): a same origin request carrying exactly one Origin,
+// the session cookie, and a single use ticket bound to that very session. The
+// ticket alone is never enough: it travels in a URL and can outlive the page
+// that asked for it, so the handshake also has to prove the session with its
+// cookie. Missing cookie, a foreign session, a rotated or logged out session,
+// an idle session, an unknown ticket, an expired ticket and a repeated ticket
+// are all refused before the upgrade, and a refused handshake never burns a
+// ticket.
 func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	if apiErr := s.checkOrigin(r); apiErr != nil {
 		writeError(w, r, apiErr)
 		return
 	}
-	rejected := newError(http.StatusUnauthorized, CodeTicketRejected, "ticket 无效、已使用或已过期")
 
 	ticketPlain := r.URL.Query().Get("ticket")
 	if ticketPlain == "" {
-		writeError(w, r, rejected)
+		writeError(w, r, newError(http.StatusUnauthorized, CodeTicketRejected, "缺少 ticket"))
+		return
+	}
+	// Half of the handshake is the cookie: without it the ticket proves
+	// nothing about who is connecting.
+	cookie, err := r.Cookie(CookieName)
+	if err != nil || cookie.Value == "" {
+		writeError(w, r, newError(http.StatusUnauthorized, CodeUnauthenticated,
+			"WS 握手必须携带签发票据的会话 Cookie"))
 		return
 	}
 	after, _, apiErr := eventQuery(r)
@@ -218,73 +279,82 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	now := s.nowMS()
-	ticket, err := s.deps.Store.TicketByHash(ctx, s.deps.Store.Read(), hashCode(ticketPlain))
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			writeError(w, r, rejected)
-			return
-		}
-		writeError(w, r, storeError(err))
-		return
-	}
-	if ticket.Kind != StreamEvents || ticket.ConsumedAt != nil || now >= ticket.ExpiresAt {
-		writeError(w, r, rejected)
-		return
-	}
-	// The ticket is only as good as the session behind it.
-	sess, err := s.deps.Store.SessionByID(ctx, s.deps.Store.Read(), ticket.BrowserSessionID)
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			writeError(w, r, rejected)
-			return
-		}
-		writeError(w, r, storeError(err))
-		return
-	}
-	if sess.RevokedAt != nil || now >= sess.ExpiresAt {
-		writeError(w, r, rejected)
-		return
-	}
 
-	ticketID := ticket.ID
-	consumed := false
-	if err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		ok, err := s.deps.Store.ConsumeTicket(ctx, tx, ticketID, now)
-		if err != nil {
-			return err
-		}
-		consumed = ok
-		return nil
-	}); err != nil {
+	var handshake sqlite.TicketHandshake
+	err = s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		out, err := s.deps.Store.ConsumeTicketForSession(ctx, tx, sqlite.TicketHandshakeRequest{
+			TicketHash: hashCode(ticketPlain),
+			CookieHash: hashCode(cookie.Value),
+			Kind:       StreamEvents,
+			Now:        now,
+			IdleTTLMS:  s.idleTTLMS(),
+		})
+		handshake = out
+		return err
+	})
+	if err != nil {
 		writeError(w, r, storeError(err))
 		return
 	}
-	if !consumed {
-		// Another handshake won the single use race.
-		writeError(w, r, rejected)
+	if handshake.Rejection != sqlite.HandshakeAccepted || !handshake.Consumed {
+		// The refusal happened before the burn, so the ticket is still the
+		// owner's to use.
+		rejection := handshake.Rejection
+		if rejection == sqlite.HandshakeAccepted {
+			rejection = sqlite.HandshakeTicketSpent
+		}
+		writeError(w, r, handshakeError(rejection))
 		return
 	}
-	state(r).actorID = sess.ActorID
+	session := handshake.Session
+	state(r).actorID = session.ActorID
 
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		// The ticket is burnt on purpose: a failed upgrade must not leave a
-		// ticket that can be retried with another origin.
+		// ticket that can be retried.
 		s.deps.Logger.Warn("ws_upgrade_failed", "request_id", requestID(r))
 		return
 	}
 	defer conn.CloseNow()
 
 	streamCtx := conn.CloseRead(ctx)
-	if err := s.pumpEvents(streamCtx, conn, after); err != nil && !errors.Is(err, context.Canceled) {
-		s.deps.Logger.Info("ws_stream_ended", "request_id", requestID(r))
+	sessionID := session.ID
+	alive := func() bool {
+		ok, err := s.deps.Store.SessionAlive(streamCtx, s.deps.Store.Read(), sessionID, s.nowMS(), s.idleTTLMS())
+		if err != nil {
+			// An unverifiable stream is not allowed to keep delivering.
+			return false
+		}
+		return ok
 	}
-	_ = conn.Close(websocket.StatusNormalClosure, "stream closed")
+
+	switch err := s.pumpEvents(streamCtx, conn, after, alive); {
+	case errors.Is(err, errStreamSessionEnded):
+		// Logout, rotation or an idle timeout ends the stream instead of
+		// letting it outlive the session that opened it.
+		s.deps.Logger.Info("ws_stream_session_ended", "request_id", requestID(r))
+		_ = conn.Close(websocket.StatusPolicyViolation, "session_invalid")
+	case err != nil && !errors.Is(err, context.Canceled):
+		s.deps.Logger.Info("ws_stream_ended", "request_id", requestID(r))
+		_ = conn.Close(websocket.StatusNormalClosure, "stream closed")
+	default:
+		_ = conn.Close(websocket.StatusNormalClosure, "stream closed")
+	}
 }
 
+// idleTTLMS is the idle window of a session in milliseconds.
+func (s *Server) idleTTLMS() int64 { return s.deps.IdleTTL.Milliseconds() }
+
 // pumpEvents sends the backlog after the cursor and then follows new events
-// until the client goes away.
-func (s *Server) pumpEvents(ctx context.Context, conn *websocket.Conn, cursor int64) error {
+// until the client goes away or the session behind the stream dies. alive is
+// consulted before the handshake is announced and before every delivery, so a
+// dead session stops receiving events promptly instead of at the next
+// reconnect.
+func (s *Server) pumpEvents(ctx context.Context, conn *websocket.Conn, cursor int64, alive func() bool) error {
+	if !alive() {
+		return errStreamSessionEnded
+	}
 	if err := s.writeMessage(ctx, conn, streamMessage{Type: "ready", Cursor: cursor}); err != nil {
 		return err
 	}
@@ -292,6 +362,9 @@ func (s *Server) pumpEvents(ctx context.Context, conn *websocket.Conn, cursor in
 	defer ticker.Stop()
 
 	for {
+		if !alive() {
+			return errStreamSessionEnded
+		}
 		events, err := s.deps.Store.EventsAfter(ctx, s.deps.Store.Read(), cursor, 100)
 		if err != nil {
 			return err

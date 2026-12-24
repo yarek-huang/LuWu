@@ -1,8 +1,12 @@
 package httpapi_test
 
 import (
+	"bytes"
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -365,4 +369,312 @@ func (h *harness) patchHeaders(csrf, idemKey, ifMatch string) map[string]string 
 		headers["If-Match"] = ifMatch
 	}
 	return headers
+}
+
+// projectState reads one project back so a test can prove a conflicting key
+// reuse changed nothing.
+func projectState(t *testing.T, h *harness, id string) (name string, revision int64) {
+	t.Helper()
+	resp := h.do(http.MethodGet, "/api/v1/projects/"+id, nil, nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("read project %s: status=%d body=%s", id, resp.status, resp.body)
+	}
+	project, _ := resp.data()["project"].(map[string]any)
+	name, _ = project["name"].(string)
+	rev, _ := project["revision"].(float64)
+	return name, int64(rev)
+}
+
+// TestIdempotencyKeyIsBoundToTargetAndRevision is the counter example for the
+// digest rule: hashing the body alone made a key reuse look like a retry. The
+// same key aimed at another project, or at the same project under another
+// If-Match revision, must conflict instead of replaying the first result and
+// silently skipping the write the caller asked for.
+func TestIdempotencyKeyIsBoundToTargetAndRevision(t *testing.T) {
+	h := newHarness(t, nil)
+	csrf := h.mustBootstrap()
+
+	idA := projectID(t, h.createProject(csrf, "key-target-a", "alpha"))
+	idB := projectID(t, h.createProject(csrf, "key-target-b", "beta"))
+	const key = "key-target-rename"
+
+	first := h.do(http.MethodPatch, "/api/v1/projects/"+idA, map[string]string{"name": "gamma"},
+		h.patchHeaders(csrf, key, `"1"`))
+	if first.status != http.StatusOK {
+		t.Fatalf("first rename: status=%d body=%s", first.status, first.body)
+	}
+	if got := first.header.Get("ETag"); got != `"2"` {
+		t.Fatalf("first rename ETag = %q, want %q", got, `"2"`)
+	}
+
+	// Same key, same body, same revision — but the other project.
+	otherTarget := h.do(http.MethodPatch, "/api/v1/projects/"+idB, map[string]string{"name": "gamma"},
+		h.patchHeaders(csrf, key, `"1"`))
+	if otherTarget.status != http.StatusConflict {
+		t.Fatalf("same key on another project: status=%d want 409 body=%s", otherTarget.status, otherTarget.body)
+	}
+	if got := otherTarget.errorCode(); got != httpapi.CodeIdempotencyConflict {
+		t.Errorf("same key on another project: code=%q want %q", got, httpapi.CodeIdempotencyConflict)
+	}
+	if name, revision := projectState(t, h, idB); name != "beta" || revision != 1 {
+		t.Errorf("the conflicting request touched project B: name=%q revision=%d", name, revision)
+	}
+
+	// Same key, same project, but a newer If-Match: the caller is asking for a
+	// different write, so this is a conflict and not a replay.
+	newerRevision := h.do(http.MethodPatch, "/api/v1/projects/"+idA, map[string]string{"name": "gamma"},
+		h.patchHeaders(csrf, key, `"2"`))
+	if newerRevision.status != http.StatusConflict || newerRevision.errorCode() != httpapi.CodeIdempotencyConflict {
+		t.Fatalf("same key at a newer revision: status=%d code=%q body=%s",
+			newerRevision.status, newerRevision.errorCode(), newerRevision.body)
+	}
+	// An older, already stale revision with the same key is a conflict as well:
+	// a replay must never be a way around the precondition.
+	staleRevision := h.do(http.MethodPatch, "/api/v1/projects/"+idA, map[string]string{"name": "gamma"},
+		h.patchHeaders(csrf, key, `"7"`))
+	if staleRevision.status != http.StatusConflict || staleRevision.errorCode() != httpapi.CodeIdempotencyConflict {
+		t.Fatalf("same key at a stale revision: status=%d code=%q body=%s",
+			staleRevision.status, staleRevision.errorCode(), staleRevision.body)
+	}
+	if name, revision := projectState(t, h, idA); name != "gamma" || revision != 2 {
+		t.Errorf("project A changed: name=%q revision=%d, want gamma/2", name, revision)
+	}
+
+	// The identical old request still replays: a retry of the very same call
+	// keeps its idempotency guarantee.
+	again := h.do(http.MethodPatch, "/api/v1/projects/"+idA, map[string]string{"name": "gamma"},
+		h.patchHeaders(csrf, key, `"1"`))
+	if again.status != http.StatusOK {
+		t.Fatalf("replay of the identical request: status=%d body=%s", again.status, again.body)
+	}
+	if replayed, _ := again.json["replayed"].(bool); !replayed {
+		t.Error("replay of the identical request is not flagged with replayed=true")
+	}
+	if got := again.header.Get("ETag"); got != `"2"` {
+		t.Errorf("replay ETag = %q, want the original %q", got, `"2"`)
+	}
+	if again.requestID() != first.requestID() {
+		t.Errorf("replay request_id = %q, want the original %q", again.requestID(), first.requestID())
+	}
+
+	// The repository endpoint is bound to its project in the same way.
+	repoBody := map[string]string{"logical_key": "core"}
+	repoA := h.do(http.MethodPost, "/api/v1/projects/"+idA+"/repositories", repoBody,
+		h.writeHeaders(csrf, "key-repo-shared"))
+	if repoA.status != http.StatusCreated {
+		t.Fatalf("repository on A: status=%d body=%s", repoA.status, repoA.body)
+	}
+	repoB := h.do(http.MethodPost, "/api/v1/projects/"+idB+"/repositories", repoBody,
+		h.writeHeaders(csrf, "key-repo-shared"))
+	if repoB.status != http.StatusConflict || repoB.errorCode() != httpapi.CodeIdempotencyConflict {
+		t.Fatalf("same key on the other project's repositories: status=%d code=%q body=%s",
+			repoB.status, repoB.errorCode(), repoB.body)
+	}
+	listed := h.do(http.MethodGet, "/api/v1/projects/"+idB+"/repositories", nil, nil)
+	if repos, _ := listed.data()["repositories"].([]any); len(repos) != 0 {
+		t.Errorf("project B gained %d repositories from a conflicting request", len(repos))
+	}
+}
+
+// storedOperationResults returns every persisted idempotency result, so a test
+// can inspect what the generic result store keeps.
+func storedOperationResults(t *testing.T, h *harness) []string {
+	t.Helper()
+	rows, err := h.ctrl.Store().Read().QueryContext(context.Background(),
+		`SELECT result_json FROM operation_requests ORDER BY created_at ASC`)
+	if err != nil {
+		t.Fatalf("read operation_requests: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatalf("scan operation_requests: %v", err)
+		}
+		out = append(out, raw)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate operation_requests: %v", err)
+	}
+	return out
+}
+
+// assertNotOnDisk scans the data directory, database and write ahead log
+// included, for a secret. A one time credential may exist in the answer that
+// handed it out and in memory, but never on disk.
+func assertNotOnDisk(t *testing.T, h *harness, secret, what string) {
+	t.Helper()
+	if secret == "" {
+		t.Fatalf("%s is empty, the assertion would be blind", what)
+	}
+	entries, err := os.ReadDir(h.dataDir)
+	if err != nil {
+		t.Fatalf("list data dir: %v", err)
+	}
+	scanned := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(h.dataDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", entry.Name(), err)
+		}
+		scanned++
+		if bytes.Contains(data, []byte(secret)) {
+			t.Errorf("%s is stored in %s", what, entry.Name())
+		}
+	}
+	if scanned == 0 {
+		t.Fatal("no files scanned, the assertion would be blind")
+	}
+}
+
+// TestTicketIssueNeverStoresOrReplaysTheCredential covers the third finding:
+// the ticket is a credential, so the generic idempotency result store must not
+// keep the plain value. A same session retry still replays — the ticket id and
+// its expiry come back — but the credential itself is only ever handed out
+// once.
+func TestTicketIssueNeverStoresOrReplaysTheCredential(t *testing.T) {
+	h := newHarness(t, nil)
+	csrf := h.mustBootstrap()
+
+	const key = "key-ticket-once"
+	first := h.do(http.MethodPost, "/api/v1/streams/tickets", map[string]string{"kind": "events"},
+		h.writeHeaders(csrf, key))
+	if first.status != http.StatusCreated {
+		t.Fatalf("issue ticket: status=%d body=%s", first.status, first.body)
+	}
+	view, _ := first.data()["ticket"].(map[string]any)
+	plain, _ := view["ticket"].(string)
+	ticketID, _ := view["ticket_id"].(string)
+	if plain == "" || ticketID == "" {
+		t.Fatalf("ticket response is incomplete: %s", first.body)
+	}
+
+	// No persisted form may hold the credential: not the idempotency record,
+	// not the audit trail, not the database file or its write ahead log.
+	assertNotOnDisk(t, h, plain, "the plaintext WS ticket")
+	for _, stored := range storedOperationResults(t, h) {
+		if strings.Contains(stored, plain) {
+			t.Errorf("the generic result store holds the plaintext ticket: %s", stored)
+		}
+	}
+	records, err := h.ctrl.Store().AuditEvents(context.Background(), h.ctrl.Store().Read(), "", 200)
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	for _, rec := range records {
+		if strings.Contains(rec.Summary, plain) {
+			t.Errorf("audit summary %s leaks the ticket", rec.Action)
+		}
+	}
+	var ticketRows int
+	if err := h.ctrl.Store().Read().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM ws_tickets`).Scan(&ticketRows); err != nil {
+		t.Fatalf("count tickets: %v", err)
+	}
+	if ticketRows != 1 {
+		t.Fatalf("ticket rows = %d, want 1", ticketRows)
+	}
+
+	// A same session retry replays: same ticket id, same expiry, no second
+	// ticket row, and no credential in the answer.
+	replay := h.do(http.MethodPost, "/api/v1/streams/tickets", map[string]string{"kind": "events"},
+		h.writeHeaders(csrf, key))
+	if replay.status != http.StatusOK {
+		t.Fatalf("ticket replay: status=%d want 200 body=%s", replay.status, replay.body)
+	}
+	if replayed, _ := replay.json["replayed"].(bool); !replayed {
+		t.Error("ticket replay is not flagged with replayed=true")
+	}
+	replayView, _ := replay.data()["ticket"].(map[string]any)
+	if got, _ := replayView["ticket_id"].(string); got != ticketID {
+		t.Errorf("replay ticket_id = %q, want the original %q", got, ticketID)
+	}
+	if _, present := replayView["ticket"]; present {
+		t.Errorf("a replay handed the one time credential out again: %s", replay.body)
+	}
+	if err := h.ctrl.Store().Read().QueryRowContext(context.Background(),
+		`SELECT count(*) FROM ws_tickets`).Scan(&ticketRows); err != nil {
+		t.Fatalf("count tickets: %v", err)
+	}
+	if ticketRows != 1 {
+		t.Errorf("ticket rows after the replay = %d, want 1", ticketRows)
+	}
+	// The replayed answer carries no credential, so the original ticket is
+	// still the only one, and it is still good for exactly one handshake.
+	conn, resp, err := h.dialEvents(plain)
+	if err != nil {
+		t.Fatalf("handshake with the original ticket: %v (resp=%v)", err, resp)
+	}
+	conn.CloseNow()
+	if status, _ := h.dialEventsWS(plain); status != http.StatusUnauthorized {
+		t.Errorf("second handshake with the same ticket: status=%d want 401", status)
+	}
+}
+
+// TestTicketIssueIsScopedToTheSession covers the cross session half of the
+// same finding: the idempotency namespace is per actor and a personal
+// installation has one actor, so without a session scope a second session
+// reusing a key would be served the first session's ticket.
+func TestTicketIssueIsScopedToTheSession(t *testing.T) {
+	h := newHarness(t, nil)
+	csrf := h.mustBootstrap()
+	other := h.newSession(t)
+
+	const key = "key-ticket-shared"
+	first := h.issueTicketAs(h.client, csrf, key)
+	second := h.issueTicketAs(other.client, other.csrf, key)
+
+	firstPlain, _ := first["ticket"].(string)
+	secondPlain, _ := second["ticket"].(string)
+	if firstPlain == "" || secondPlain == "" {
+		t.Fatal("one of the sessions received no ticket")
+	}
+	if first["ticket_id"] == second["ticket_id"] {
+		t.Error("the second session replayed the first session's ticket record")
+	}
+	if firstPlain == secondPlain {
+		t.Error("the second session received the first session's ticket")
+	}
+
+	// Each ticket opens a stream for its own session only.
+	connA, respA, err := h.dialEvents(firstPlain)
+	if err != nil {
+		t.Fatalf("first session handshake: %v (resp=%v)", err, respA)
+	}
+	connA.CloseNow()
+	connB, respB, err := h.dialEventsRaw(secondPlain, other.cookie, []string{h.origin})
+	if err != nil {
+		t.Fatalf("second session handshake: %v (resp=%v)", err, respB)
+	}
+	connB.CloseNow()
+
+	// Retrying inside a session still replays its own record.
+	again := h.issueTicketAsRaw(t, h.client, csrf, key, http.StatusOK)
+	if got, _ := again["ticket_id"].(string); got != first["ticket_id"] {
+		t.Errorf("first session replay ticket_id = %q, want %q", got, first["ticket_id"])
+	}
+}
+
+// issueTicketAsRaw asks for a ticket with an explicit expected status, which is
+// how a plain replay (200) is told apart from a first issue (201).
+func (h *harness) issueTicketAsRaw(t *testing.T, client *http.Client, csrf, key string, want int) map[string]any {
+	t.Helper()
+	header := http.Header{}
+	header.Set("Origin", h.origin)
+	header.Set("Content-Type", "application/json")
+	header.Set(httpapi.CSRFHeader, csrf)
+	header.Set(httpapi.IdempotencyHeader, key)
+	resp := h.doHeaders(client, http.MethodPost, "/api/v1/streams/tickets", `{"kind":"events"}`, header)
+	if resp.status != want {
+		t.Fatalf("issue ticket: status=%d want %d body=%s", resp.status, want, resp.body)
+	}
+	view, _ := resp.data()["ticket"].(map[string]any)
+	if view == nil {
+		t.Fatalf("ticket response has no ticket view: %s", resp.body)
+	}
+	return view
 }

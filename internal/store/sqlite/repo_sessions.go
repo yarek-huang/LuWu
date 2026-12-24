@@ -248,6 +248,165 @@ func (s *Store) ConsumeTicket(ctx context.Context, q Querier, id string, now int
 	return n == 1, nil
 }
 
+// HandshakeRejection names why a WebSocket handshake was refused. The empty
+// value means the ticket was burned for a live session and the stream may
+// open.
+type HandshakeRejection string
+
+const (
+	HandshakeAccepted HandshakeRejection = ""
+	// The ticket itself is unusable.
+	HandshakeTicketUnknown HandshakeRejection = "ticket_unknown"
+	HandshakeTicketSpent   HandshakeRejection = "ticket_spent"
+	HandshakeTicketExpired HandshakeRejection = "ticket_expired"
+	HandshakeTicketKind    HandshakeRejection = "ticket_kind_mismatch"
+	// The cookie the handshake carried does not prove the session that owns
+	// the ticket.
+	HandshakeSessionUnknown    HandshakeRejection = "session_unknown"
+	HandshakeSessionMismatch   HandshakeRejection = "session_mismatch"
+	HandshakeSessionRevoked    HandshakeRejection = "session_revoked"
+	HandshakeSessionExpired    HandshakeRejection = "session_expired"
+	HandshakeSessionIdle       HandshakeRejection = "session_idle"
+	HandshakeInstallationStale HandshakeRejection = "installation_stale"
+)
+
+// TicketHandshakeRequest is the input of ConsumeTicketForSession: the ticket
+// and the session cookie the handshake presented, never a plain credential.
+type TicketHandshakeRequest struct {
+	TicketHash []byte
+	CookieHash []byte
+	// Kind is the stream the caller wants; a ticket for another stream is
+	// refused instead of being burned.
+	Kind string
+	Now  int64
+	// IdleTTLMS is the idle window of a session; 0 disables the idle check.
+	IdleTTLMS int64
+}
+
+// TicketHandshake is the outcome of one handshake attempt. Consumed is true
+// only when this call burned the ticket.
+type TicketHandshake struct {
+	Ticket    *Ticket
+	Session   *Session
+	Rejection HandshakeRejection
+	Consumed  bool
+}
+
+// ConsumeTicketForSession binds a stream handshake to the browser session that
+// owns it and burns the ticket, all inside the caller's write transaction.
+//
+// The ticket alone is never enough. It travels in a URL and can outlive the
+// page that asked for it, so the handshake must also present the session
+// cookie the ticket was issued to: the digest has to resolve to the very same
+// session, and that session has to be live — not revoked (logout, rotation,
+// restore), not past its expiry and not past its idle window.
+//
+// Because the whole decision runs on one committed snapshot, a rotation, a
+// logout or an idle timeout cannot slip between the checks and the burn: the
+// conditional UPDATE and the session read see the same state. A refusal never
+// consumes the ticket, so a hostile caller cannot spend somebody else's
+// ticket, and the ticket stays usable by its real owner.
+func (s *Store) ConsumeTicketForSession(ctx context.Context, q Querier, in TicketHandshakeRequest) (TicketHandshake, error) {
+	var out TicketHandshake
+
+	ticket, err := s.TicketByHash(ctx, q, in.TicketHash)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			out.Rejection = HandshakeTicketUnknown
+			return out, nil
+		}
+		return out, err
+	}
+	out.Ticket = ticket
+
+	sess, err := s.SessionByTokenHash(ctx, q, in.CookieHash)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			out.Rejection = HandshakeSessionUnknown
+			return out, nil
+		}
+		return out, err
+	}
+	out.Session = sess
+
+	switch {
+	case ticket.ConsumedAt != nil:
+		out.Rejection = HandshakeTicketSpent
+	case in.Now >= ticket.ExpiresAt:
+		out.Rejection = HandshakeTicketExpired
+	case in.Kind != "" && ticket.Kind != in.Kind:
+		out.Rejection = HandshakeTicketKind
+	case sess.ID != ticket.BrowserSessionID:
+		// A ticket is worthless to any other session, even a live one.
+		out.Rejection = HandshakeSessionMismatch
+	case sess.RevokedAt != nil:
+		out.Rejection = HandshakeSessionRevoked
+	case in.Now >= sess.ExpiresAt:
+		out.Rejection = HandshakeSessionExpired
+	case in.IdleTTLMS > 0 && in.Now-sess.LastSeenAt >= in.IdleTTLMS:
+		out.Rejection = HandshakeSessionIdle
+	}
+	if out.Rejection != HandshakeAccepted {
+		return out, nil
+	}
+
+	inst, err := s.Installation(ctx, q)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			out.Rejection = HandshakeInstallationStale
+			return out, nil
+		}
+		return out, err
+	}
+	if sess.InstallationID != inst.ID {
+		// A restored copy cancels the sessions of the previous installation
+		// even if a revocation did not reach this row.
+		out.Rejection = HandshakeInstallationStale
+		return out, nil
+	}
+
+	consumed, err := s.ConsumeTicket(ctx, q, ticket.ID, in.Now)
+	if err != nil {
+		return out, err
+	}
+	if !consumed {
+		// The conditional UPDATE is the single use gate; losing it means a
+		// concurrent handshake burned the ticket first.
+		out.Rejection = HandshakeTicketSpent
+		return out, nil
+	}
+	out.Consumed = true
+	return out, nil
+}
+
+// SessionAlive reports whether a session that was valid when a stream opened
+// is still valid: not revoked, not past its expiry, not idle and still bound
+// to this installation. An open stream polls it so a logout, a rotation or an
+// idle timeout ends the stream instead of letting it outlive its session.
+func (s *Store) SessionAlive(ctx context.Context, q Querier, sessionID string, now, idleTTLMS int64) (bool, error) {
+	sess, err := s.SessionByID(ctx, q, sessionID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if sess.RevokedAt != nil || now >= sess.ExpiresAt {
+		return false, nil
+	}
+	if idleTTLMS > 0 && now-sess.LastSeenAt >= idleTTLMS {
+		return false, nil
+	}
+	inst, err := s.Installation(ctx, q)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return sess.InstallationID == inst.ID, nil
+}
+
 // RevokeAllTickets invalidates every ticket, used or not.
 func (s *Store) RevokeAllTickets(ctx context.Context, q Querier, now int64) (int64, error) {
 	res, err := q.ExecContext(ctx,

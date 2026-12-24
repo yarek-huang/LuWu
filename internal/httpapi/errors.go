@@ -139,6 +139,12 @@ type result struct {
 	revision *int64
 	location string
 	headers  map[string]string
+	// storedData, when set, is what the idempotency record keeps instead of
+	// data. It exists for results that carry a one time credential: the plain
+	// value goes to the caller once and never into the generic result store,
+	// so a replay can report the object without handing the credential out
+	// again.
+	storedData any
 }
 
 // writeResult renders a success response.

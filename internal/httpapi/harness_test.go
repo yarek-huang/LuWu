@@ -341,6 +341,150 @@ func (h *harness) dialEventsWSOptions(ticket, origin string) (int, string) {
 	return resp.StatusCode, string(body)
 }
 
+// dialEventsRaw performs a WebSocket handshake with full control over the two
+// halves of the gate: the ticket in the URL, the session cookie and the Origin
+// headers. The client has no cookie jar, so the handshake carries exactly the
+// cookie the test names — including none at all.
+func (h *harness) dialEventsRaw(ticket, cookieValue string, origins []string) (*websocket.Conn, *http.Response, error) {
+	header := http.Header{}
+	for _, origin := range origins {
+		header.Add("Origin", origin)
+	}
+	if cookieValue != "" {
+		header.Set("Cookie", httpapi.CookieName+"="+cookieValue)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return websocket.Dial(ctx, h.wsURL(ticket), &websocket.DialOptions{
+		HTTPHeader: header,
+		HTTPClient: &http.Client{Timeout: 10 * time.Second},
+	})
+}
+
+// dialRawWS expects a raw handshake to fail and returns its status and body.
+func (h *harness) dialRawWS(ticket, cookieValue string, origins []string) (int, string) {
+	h.t.Helper()
+	conn, resp, err := h.dialEventsRaw(ticket, cookieValue, origins)
+	if err == nil {
+		conn.CloseNow()
+		h.t.Fatalf("handshake unexpectedly succeeded (cookie=%q origins=%v)", cookieValue, origins)
+	}
+	if resp == nil {
+		h.t.Fatalf("handshake failed without a response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+// doHeaders sends a request with a raw header set. Unlike do, a header may be
+// repeated, which is how the duplicate Origin rule is exercised.
+func (h *harness) doHeaders(client *http.Client, method, path, body string, header http.Header) response {
+	h.t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, h.baseURL+path, reader)
+	if err != nil {
+		h.t.Fatalf("build request: %v", err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for name, values := range header {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	if client == nil {
+		client = h.client
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		h.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		h.t.Fatalf("read body: %v", err)
+	}
+	out := response{status: resp.StatusCode, header: resp.Header, body: raw}
+	if len(raw) > 0 && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err == nil {
+			out.json = decoded
+		}
+	}
+	return out
+}
+
+// browserSession is an additional browser taking part in a test with its own
+// cookie jar, so a test can present a session that does not own a ticket.
+type browserSession struct {
+	client *http.Client
+	csrf   string
+	cookie string
+}
+
+// newSession opens a second browser session through the real bootstrap
+// endpoint. The personal installation has a single actor, so the two sessions
+// share an actor id and differ only in the session they prove.
+func (h *harness) newSession(t *testing.T) *browserSession {
+	t.Helper()
+	credential, err := h.ctrl.IssueBootstrapToken(context.Background())
+	if err != nil {
+		t.Fatalf("issue bootstrap credential: %v", err)
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookie jar: %v", err)
+	}
+	client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	header := http.Header{}
+	header.Set("Origin", h.origin)
+	header.Set("Content-Type", "application/json")
+	resp := h.doHeaders(client, http.MethodPost, "/api/v1/session/bootstrap",
+		`{"token":"`+credential+`"}`, header)
+	if resp.status != http.StatusOK {
+		t.Fatalf("second bootstrap: status=%d body=%s", resp.status, resp.body)
+	}
+	csrf, _ := resp.data()["csrf_token"].(string)
+	if csrf == "" {
+		t.Fatalf("second bootstrap returned no CSRF token: %s", resp.body)
+	}
+	u, err := url.Parse(h.baseURL)
+	if err != nil {
+		t.Fatalf("parse base url: %v", err)
+	}
+	var cookie string
+	for _, c := range jar.Cookies(u) {
+		if c.Name == httpapi.CookieName {
+			cookie = c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("second session has no cookie")
+	}
+	return &browserSession{client: client, csrf: csrf, cookie: cookie}
+}
+
+// issueTicketAs asks for a ticket with a specific idempotency key and client.
+func (h *harness) issueTicketAs(client *http.Client, csrf, key string) map[string]any {
+	h.t.Helper()
+	header := http.Header{}
+	header.Set("Origin", h.origin)
+	header.Set("Content-Type", "application/json")
+	header.Set(httpapi.CSRFHeader, csrf)
+	header.Set(httpapi.IdempotencyHeader, key)
+	resp := h.doHeaders(client, http.MethodPost, "/api/v1/streams/tickets", `{"kind":"events"}`, header)
+	ticket, _ := resp.data()["ticket"].(map[string]any)
+	if resp.status != http.StatusCreated || ticket == nil {
+		h.t.Fatalf("issue ticket: status=%d body=%s", resp.status, resp.body)
+	}
+	return ticket
+}
+
 func (h *harness) wsURL(ticket string) string {
 	return "ws" + strings.TrimPrefix(h.baseURL, "http") + httpapi.EventsPath + "?ticket=" + url.QueryEscape(ticket)
 }
