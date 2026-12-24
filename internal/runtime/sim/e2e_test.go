@@ -46,7 +46,8 @@ func (h *harness) ctx() context.Context {
 func (h *harness) claim(runID string, argv []string, cwd string) runtime.LaunchClaim {
 	return runtime.LaunchClaim{
 		RequestID: "req-" + runID, RunID: runID, Node: "node-a",
-		Phase: runtime.PhaseSendClaimed, SendClaimed: true,
+		RecordTrust: runtime.ClaimTrustLocalPersisted,
+		Phase:       runtime.PhaseSendClaimed, SendClaimed: true,
 		ClaimedAt:      time.Now().Add(-time.Second),
 		SentAt:         time.Now(),
 		Argv:           argv,
@@ -489,12 +490,26 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
 	}
 
+	// 标志与阶段自相矛盾的恢复记录同样不得发送：入口按“可能已发送”占住资格。
+	contradictory := h.claim("run-4b", []string{"codex"}, "/work/repo2")
+	contradictory.Phase = runtime.PhasePrepared
+	if err := restarted.Restore(contradictory); !runtime.IsKind(err, runtime.ErrLuwuNotClaimed) {
+		t.Fatalf("restore of a contradictory record err = %v, want not claimed", err)
+	}
+	if _, err := restarted.StartOnce(h.ctx(), contradictory, h.client.StartOnce); err == nil {
+		t.Fatal("contradictory record must not send")
+	}
+	if h.core.RunCount() != 1 {
+		t.Fatalf("run count = %d, want 1 after a refused send", h.core.RunCount())
+	}
+
 	// 未越过 claim 的执行在重启后才允许首次发送，且只发一次。
+	// 记录必须是可信完整的本地持久记录：零值或只剩 RunID 的恢复记录只能是 unknown。
 	fresh := runtime.LaunchClaim{
 		RequestID: "req-run-5", RunID: "run-5", Node: "node-a",
-		Phase: runtime.PhasePrepared, SendClaimed: false,
+		RecordTrust: runtime.ClaimTrustLocalPersisted,
+		Phase:       runtime.PhasePrepared, SendClaimed: false,
 		ClaimedAt: time.Now(),
-		SentAt:    time.Now(),
 		Argv:      []string{"codex"}, Cwd: "/work/repo2",
 		Labels: map[string]string{"luwu.run": "run-5"},
 	}
@@ -505,6 +520,9 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 		t.Fatalf("claim fresh: %v", err)
 	}
 	fresh.SendClaimed = true
+	// 与真实发送入口一致：越过 send claim 的同一次写入会推进阶段，
+	// 标志与阶段必须自洽，否则记录自相矛盾、入口拒绝发送。
+	fresh.Phase = runtime.PhaseSendClaimed
 	fresh.IdentityAtSend = h.core.ProcessIdentity()
 	if _, err := restarted.StartOnce(h.ctx(), fresh, h.client.StartOnce); err != nil {
 		t.Fatalf("first send after restart: %v", err)
