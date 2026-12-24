@@ -56,6 +56,18 @@ func (s *Server) handleBindTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The binding names a terminal record, so the record has to exist first. A
+	// session the source no longer offers stays unknown and is refused below.
+	if err := bridge.EnsureSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, terminal.ErrSessionNotFound) {
+			writeError(w, r, newError(http.StatusNotFound, CodeNotFound,
+				"终端会话不存在").with("session_id", sessionID))
+			return
+		}
+		writeError(w, r, storeError(err))
+		return
+	}
+
 	s.runIdempotent(w, r, sc, idemRequest{operation: "run.bind_terminal", target: runID}, body,
 		func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {

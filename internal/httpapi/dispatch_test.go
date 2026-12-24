@@ -68,10 +68,25 @@ type dispatchFixture struct {
 
 func newDispatchFixture(t *testing.T) *dispatchFixture {
 	t.Helper()
+	return newDispatchFixtureOn(t, nil)
+}
+
+// newDispatchFixtureOn builds the same fixture on a control service the caller
+// can still extend: the cross module tests of #18–20 wire a terminal source in
+// as well, so a dispatched run and the terminal that shows it live in one
+// control instance.
+func newDispatchFixtureOn(t *testing.T, tune func(*controlConfig)) *dispatchFixture {
+	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git is not available on this machine: %v", err)
 	}
-	h, probe := newProbeHarness(t, nil)
+	probe := nodeprobe.NewSim()
+	h := newHarness(t, func(cfg *controlConfig) {
+		cfg.NodeProbe = probe
+		if tune != nil {
+			tune(cfg)
+		}
+	})
 	f := &dispatchFixture{t: t, h: h, probe: probe}
 
 	f.root = t.TempDir()

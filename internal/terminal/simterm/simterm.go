@@ -236,6 +236,20 @@ func (t *Terminal) NewIncarnation(name string) {
 	t.mu.Unlock()
 }
 
+// SetIdentity moves the simulated terminal to another node or another process,
+// the way a source that rebinds an address does. It exists so a test can show
+// that a bound execution is not inherited by a record that merely reuses the
+// same address: each frame re-reads the identity the session reports.
+func (t *Terminal) SetIdentity(nodeID, address string, created, pid int64) {
+	t.mu.Lock()
+	t.nodeID = nodeID
+	t.procAddress = address
+	c, p := created, pid
+	t.procCreated = &c
+	t.procPid = &p
+	t.mu.Unlock()
+}
+
 // Finish ends the terminal record, the way a finished process does: the feed
 // closes with the given reason.
 func (t *Terminal) Finish(reason string) {

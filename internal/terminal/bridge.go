@@ -351,6 +351,19 @@ func (b *Bridge) sessionInfo(sessionID string) (SessionInfo, bool) {
 	return b.src.Session(sessionID)
 }
 
+// EnsureSession registers a session the source reports, so a server side
+// binding can name it as a terminal record. It is idempotent and opens its own
+// write transaction, so it must be called outside one. A session the source
+// does not offer is not invented: it stays unknown.
+func (b *Bridge) EnsureSession(ctx context.Context, sessionID string) error {
+	info, ok := b.sessionInfo(sessionID)
+	if !ok {
+		return ErrSessionNotFound
+	}
+	_, err := b.ensureSession(ctx, info)
+	return err
+}
+
 // viewOf assembles the read model of one session.
 func (b *Bridge) viewOf(ctx context.Context, ses *session) (SessionView, error) {
 	info, ok := b.sessionInfo(ses.id)
