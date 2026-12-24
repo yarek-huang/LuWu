@@ -1,16 +1,18 @@
 // 发布矩阵：一处定义。构建、打包与汇总校验都从这里读，工作流里的 matrix 只是它的影子
 // （静态校验 internal/ci 会逐条核对两边一致）。
 //
-// runner 只用 GitHub 公开的标准运行器：ubuntu-24.04 / windows-2025 / macos-26——不用
-// 大包自托管运行器，也不用预览版镜像。两个非本地组合都是交叉构建，不需要 arm64 专用运行器：
-//   - macOS x64：在 arm64 的 macos-26 上打包，electron-builder 自己去取 x64 的 Electron；
+// runner 只用 GitHub 公开的标准运行器：ubuntu-24.04 / windows-2025 / macos-26-intel——不用
+// 大包自托管运行器，也不用预览版镜像。两个架构共用一个运行器，非本地架构交叉打包：
+//   - macOS x64：在 Intel（x64）的 macos-26-intel 上原生打包；
+//   - macOS arm64：在同一个 macos-26-intel 上交叉打包，electron-builder 自己去取 arm64 的
+//     Electron；
 //   - Linux arm64：在 x64 的 ubuntu-24.04 上打包，Go 交叉编译 + electron-builder 交叉组装。
 //
 // os 同时就是 electron-builder 的平台开关（--mac / --win / --linux）。
 
 export const RELEASE_TARGETS = [
-  { runner: 'macos-26', os: 'mac', arch: 'arm64', goos: 'darwin', goarch: 'arm64', installers: ['dmg', 'zip'] },
-  { runner: 'macos-26', os: 'mac', arch: 'x64', goos: 'darwin', goarch: 'amd64', installers: ['dmg', 'zip'] },
+  { runner: 'macos-26-intel', os: 'mac', arch: 'arm64', goos: 'darwin', goarch: 'arm64', installers: ['dmg', 'zip'] },
+  { runner: 'macos-26-intel', os: 'mac', arch: 'x64', goos: 'darwin', goarch: 'amd64', installers: ['dmg', 'zip'] },
   { runner: 'windows-2025', os: 'win', arch: 'x64', goos: 'windows', goarch: 'amd64', installers: ['nsis', 'zip'] },
   { runner: 'ubuntu-24.04', os: 'linux', arch: 'x64', goos: 'linux', goarch: 'amd64', installers: ['AppImage', 'deb'] },
   { runner: 'ubuntu-24.04', os: 'linux', arch: 'arm64', goos: 'linux', goarch: 'arm64', installers: ['AppImage', 'deb'] },

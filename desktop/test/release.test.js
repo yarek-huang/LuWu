@@ -23,7 +23,7 @@ const desktopPkg = JSON.parse(fs.readFileSync(path.join(DESKTOP_DIR, 'package.js
 
 test('发布矩阵只有五个平台组合，全部是公开标准运行器', () => {
   const runners = new Set(manifest.RELEASE_TARGETS.map((target) => target.runner));
-  assert.deepEqual([...runners].sort(), ['macos-26', 'ubuntu-24.04', 'windows-2025'], '只用约定的三个运行器');
+  assert.deepEqual([...runners].sort(), ['macos-26-intel', 'ubuntu-24.04', 'windows-2025'], '只用约定的三个运行器');
   const combos = manifest.RELEASE_TARGETS.map((target) => `${target.os}-${target.arch}`);
   assert.deepEqual(combos, ['mac-arm64', 'mac-x64', 'win-x64', 'linux-x64', 'linux-arm64']);
   for (const target of manifest.RELEASE_TARGETS) {
