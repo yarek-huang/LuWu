@@ -21,6 +21,12 @@ import (
 	"time"
 )
 
+// WorktreeContainer 是允许根目录下承载各次尝试工作树的受管子目录。它必须在主副本
+// 之外：工作树建在主副本里面时，主副本的 git status 会多出服务自己造的目录，
+// 于是“主副本有没有被改动”这件事再也没法用原始 status 直接回答，只能靠过滤——
+// 而过滤会把真正的脏状态一起藏掉。
+const WorktreeContainer = ".luwu"
+
 // Errors returned by the operations. None of them is recoverable by guessing:
 // an unknown state keeps the scene as it is.
 var (
@@ -195,6 +201,9 @@ func InspectMain(ctx context.Context, r Runner, mainPath string) (RepositoryStat
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		// Every entry is reported, including anything the service itself put
+		// there: filtering an entry out of this list would make the answer to
+		// "did the main copy change?" depend on who is asking.
 		state.DirtyEntries = append(state.DirtyEntries, line)
 	}
 	state.Dirty = len(state.DirtyEntries) > 0
@@ -287,8 +296,9 @@ func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepare
 		return prepared, evidence, ErrBaselineMissing
 	}
 
-	// The directory must stay inside the allowed root after resolving links.
-	canonicalPath, pathKey, err := checkWorktreePath(req.AllowedRoot, req.WorktreePath, req.NodeOS)
+	// The directory must stay inside the allowed root after resolving links,
+	// and it must not overlap the main copy in either direction.
+	canonicalPath, pathKey, err := checkWorktreePath(req.AllowedRoot, req.MainPath, req.WorktreePath, req.NodeOS)
 	if err != nil {
 		return prepared, evidence, err
 	}
@@ -517,13 +527,18 @@ func isHex(s string) bool {
 
 // checkWorktreePath validates the target directory structurally: it must sit
 // inside the allowed root, its existing ancestor must resolve (through
-// symlinks) to a location still inside the root, and the directory itself must
-// be absent or empty. A plain string prefix comparison is not used: the
-// resolved path is compared, so a symlink pointing outside is refused.
+// symlinks) to a location still inside the root, it must not overlap the main
+// copy, and the directory itself must be absent or empty. A plain string prefix
+// comparison is not used: the resolved path is compared, so a symlink pointing
+// outside is refused.
+//
+// The main copy is checked in both directions: a worktree inside it would show
+// up in its status, and a main copy inside the worktree would make that
+// directory someone else's checkout. Overlap is refused rather than resolved.
 //
 // The returned canonical path is the resolved parent joined with the final
 // component, and the path key follows the node's case rule.
-func checkWorktreePath(allowedRoot, worktreePath, nodeOS string) (string, string, error) {
+func checkWorktreePath(allowedRoot, mainPath, worktreePath, nodeOS string) (string, string, error) {
 	root, err := resolveExisting(allowedRoot)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: allowed root %q cannot be resolved: %v", ErrPathRefused, allowedRoot, err)
@@ -542,12 +557,27 @@ func checkWorktreePath(allowedRoot, worktreePath, nodeOS string) (string, string
 		return "", "", fmt.Errorf("%w: parent of %q cannot be resolved: %v", ErrPathRefused, worktreePath, err)
 	}
 	canonical := filepath.Join(resolvedParent, base)
-	if !within(root, canonical) || !within(resolvedParent, root) {
+	if !within(root, canonical) {
 		return "", "", fmt.Errorf("%w: %q is outside the allowed root", ErrPathRefused, worktreePath)
 	}
 	if canonical == root {
 		return "", "", fmt.Errorf("%w: the allowed root itself is not a worktree", ErrPathRefused)
 	}
+
+	// The attempt's directory and the main copy may not overlap: neither a
+	// worktree inside the main copy nor a main copy inside the worktree. Both
+	// would make "did the main copy change?" unanswerable from its own status.
+	if strings.TrimSpace(mainPath) != "" {
+		resolvedMain, merr := resolveExisting(mainPath)
+		if merr != nil {
+			return "", "", fmt.Errorf("%w: main copy %q cannot be resolved: %v", ErrPathRefused, mainPath, merr)
+		}
+		if overlaps(resolvedMain, canonical) {
+			return "", "", fmt.Errorf("%w: %q overlaps the main copy %q",
+				ErrPathRefused, worktreePath, mainPath)
+		}
+	}
+
 	// The directory must be absent or empty; an existing directory is never
 	// taken over.
 	info, statErr := os.Lstat(canonical)
@@ -610,6 +640,15 @@ func within(root, path string) bool {
 		return false
 	}
 	return true
+}
+
+// overlaps reports whether two canonical paths share any part: one is the other,
+// or one contains the other.
+func overlaps(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return within(a, b) || within(b, a)
 }
 
 // pathKey folds the case of a path on nodes whose file system does not

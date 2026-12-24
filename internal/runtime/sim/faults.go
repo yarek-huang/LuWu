@@ -34,6 +34,15 @@ func (c *Core) SetSpawnPending(v bool) {
 	c.spawnPending = v
 }
 
+// SetRunErrorAfterStart 让接下来的 n 次 terminal.run 先真的启动程序，再回一个
+// RPC 错误。这是最危险的一种不明结果：调用方拿到了明确的错误，而程序已经跑起来。
+// 收到这种错误的执行只能记成 unknown，绝不能据此再发一次启动。
+func (c *Core) SetRunErrorAfterStart(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.runErrorAfterStart = n
+}
+
 // WipeRecords 丢弃全部终端记录，模拟记录丢失。
 // 之后 terminal.list 是空的，但原进程可能仍在运行。
 func (c *Core) WipeRecords() {

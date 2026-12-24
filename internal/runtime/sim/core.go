@@ -164,6 +164,8 @@ type Core struct {
 	dropResponse map[string]int
 	// spawnPending 使下一次 terminal.run 直接留下 spawn_pending 占位。
 	spawnPending bool
+	// runErrorAfterStart 使接下来的若干次 terminal.run 先启动程序再回错误。
+	runErrorAfterStart int
 	// runCount 记录实际创建过的终端数（含已删除），用于证明启动次数。
 	runCount int
 
@@ -481,9 +483,19 @@ func (c *Core) terminalRun(wc *wireConn, params map[string]any) (any, map[string
 	c.terminals[addr] = rec
 
 	payload := *rec
+	failAfterStart := false
+	if c.runErrorAfterStart > 0 {
+		c.runErrorAfterStart--
+		failAfterStart = true
+	}
 	c.mu.Unlock()
 
 	c.pushEvent("created", addr, payload)
+	if failAfterStart {
+		// 程序已经启动了，但调用方收到的是一个明确的错误：它不能据此认为
+		// 什么都没发生，更不能据此再启动一次。
+		return nil, rpcError("spawn_failed", "spawned, but the receipt could not be delivered"), false
+	}
 	return payload, nil, false
 }
 

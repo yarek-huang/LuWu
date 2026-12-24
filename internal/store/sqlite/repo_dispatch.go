@@ -46,11 +46,11 @@ const (
 	ReconcileConclusionAssociated = "associated"
 )
 
-// Task decision actions.
+// Dispatch task decision actions.
 const (
-	DecisionCancel  = "cancel"
-	DecisionReopen  = "reopen"
-	DecisionArchive = "archive"
+	DispatchDecisionCancel  = "cancel"
+	DispatchDecisionReopen  = "reopen"
+	DispatchDecisionArchive = "archive"
 )
 
 // Stop intent actions and states.
@@ -204,8 +204,10 @@ type StopIntent struct {
 	Detail      string
 }
 
-// TaskDecision is one recorded decision about a task (cancel, reopen, archive).
-type TaskDecision struct {
+// DispatchTaskDecision is one recorded dispatch-level decision about a task
+// (cancel, reopen, archive). It is not the acceptance decision history: that is
+// a different record with a different meaning, and it carries its own name.
+type DispatchTaskDecision struct {
 	ID             string
 	TaskID         string
 	Action         string
@@ -877,28 +879,29 @@ func (s *Store) SetStopIntentState(ctx context.Context, q Querier, id, state, de
 	return nil
 }
 
-// InsertTaskDecision records a cancel, reopen or archive decision.
-func (s *Store) InsertTaskDecision(ctx context.Context, q Querier, d TaskDecision) error {
+// InsertDispatchTaskDecision records a cancel, reopen or archive decision.
+func (s *Store) InsertDispatchTaskDecision(ctx context.Context, q Querier, d DispatchTaskDecision) error {
 	_, err := q.ExecContext(ctx,
-		`INSERT INTO task_decisions
+		`INSERT INTO dispatch_task_decisions
 		   (id, task_id, action, reason, revision_before, revision_after, actor_id, recorded_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.ID, d.TaskID, d.Action, d.Reason, d.RevisionBefore, d.RevisionAfter, d.ActorID, d.RecordedAt)
 	if err != nil {
 		if isConstraintError(err) {
-			return fmt.Errorf("%w: task decision rejected: %v", ErrConflict, err)
+			return fmt.Errorf("%w: dispatch task decision rejected: %v", ErrConflict, err)
 		}
-		return fmt.Errorf("sqlite: insert task decision: %w", err)
+		return fmt.Errorf("sqlite: insert dispatch task decision: %w", err)
 	}
 	return nil
 }
 
-// LatestTaskDecision returns the newest decision about a task.
-func (s *Store) LatestTaskDecision(ctx context.Context, q Querier, taskID string) (*TaskDecision, error) {
-	var d TaskDecision
+// LatestDispatchTaskDecision returns the newest dispatch-level decision about a
+// task.
+func (s *Store) LatestDispatchTaskDecision(ctx context.Context, q Querier, taskID string) (*DispatchTaskDecision, error) {
+	var d DispatchTaskDecision
 	err := q.QueryRowContext(ctx,
 		`SELECT id, task_id, action, reason, revision_before, revision_after, actor_id, recorded_at
-		   FROM task_decisions WHERE task_id = ?
+		   FROM dispatch_task_decisions WHERE task_id = ?
 		  ORDER BY recorded_at DESC, rowid DESC LIMIT 1`, taskID).
 		Scan(&d.ID, &d.TaskID, &d.Action, &d.Reason, &d.RevisionBefore, &d.RevisionAfter,
 			&d.ActorID, &d.RecordedAt)
@@ -906,7 +909,7 @@ func (s *Store) LatestTaskDecision(ctx context.Context, q Querier, taskID string
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("sqlite: read task decision: %w", err)
+		return nil, fmt.Errorf("sqlite: read dispatch task decision: %w", err)
 	}
 	return &d, nil
 }

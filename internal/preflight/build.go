@@ -7,7 +7,17 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/yarek-huang/LuWu/internal/gitops"
 )
+
+// allowedRootOf 给出节点允许根目录的可读副本；没有节点时为空。
+func allowedRootOf(node *NodeInput) string {
+	if node == nil {
+		return ""
+	}
+	return node.AllowedRoot
+}
 
 // Input is everything the assembly may look at. The caller resolves the
 // objects; nothing here reads storage, so the same assembly runs inside a
@@ -288,6 +298,28 @@ func Build(in Input) (Plan, Snapshot) {
 	plan.Node = buildNode(in.Node)
 	plan.Binding = buildBinding(in.Binding, in.Node)
 	plan.Worktree = buildWorktree(in)
+	if plan.Worktree != nil {
+		// The target worktree has to be inside the allowed root and outside the
+		// main copy. Both are refusals rather than repairs: a worktree inside
+		// the main copy shows up in its own `git status`, which is exactly the
+		// evidence that the main copy was left alone.
+		if !plan.Worktree.InsideRoot {
+			plan.addBlocker(BlockerWorktreeOutOfBounds,
+				"目标工作树不在节点允许的根目录内",
+				map[string]any{
+					"path_template": plan.Worktree.PathTemplate,
+					"allowed_root":  allowedRootOf(in.Node),
+				})
+		}
+		if !plan.Worktree.OutsideMain {
+			plan.addBlocker(BlockerWorktreeOverlapsMain,
+				"目标工作树与主副本重叠，无法用主副本自己的状态证明它没有被改动",
+				map[string]any{
+					"path_template": plan.Worktree.PathTemplate,
+					"repo_root":     plan.Worktree.RepoRoot,
+				})
+		}
+	}
 
 	needsCode := assignmentNeedsCode(in.Acceptance)
 	if in.Binding == nil {
@@ -504,17 +536,24 @@ func buildBinding(binding *BindingInput, node *NodeInput) *BindingSection {
 // buildWorktree shows where the run's own checkout would live. The run scoped
 // segment is resolved at dispatch, so the plan shows a template rather than a
 // path that does not exist yet.
+//
+// The template sits under the node's allowed root and outside the main copy.
+// Both conditions are structural, not cosmetic: a directory inside the main copy
+// appears in its own `git status`, so the main copy could no longer be read as
+// untouched without filtering out the service's own entries; and a directory
+// outside the allowed root is not the node's to write.
 func buildWorktree(in Input) *WorktreeSection {
 	if in.Binding == nil || in.Node == nil {
 		return nil
 	}
-	root := strings.TrimSuffix(in.Binding.CanonicalPath, "/")
-	template := root + "/.luwu/worktrees/{run_id}"
+	root := strings.TrimSuffix(in.Node.AllowedRoot, "/")
+	template := root + "/" + gitops.WorktreeContainer + "/worktrees/{run_id}"
 	return &WorktreeSection{
 		RepoRoot:       in.Binding.CanonicalPath,
 		PathTemplate:   template,
 		BranchTemplate: fmt.Sprintf("task/%s/%s/{run_id}", shortID(in.Task.ID), shortID(in.Assignment.ID)),
 		InsideRoot:     Within(in.Node.AllowedRoot, template, in.Node.OS),
+		OutsideMain:    !Overlaps(in.Binding.CanonicalPath, template, in.Node.OS),
 		PathKeyPrefix:  Key(template, in.Node.OS),
 		BaselineOID:    in.Baseline.Value,
 		BaselineAlgo:   in.Baseline.Algorithm,

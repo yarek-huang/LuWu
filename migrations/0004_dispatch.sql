@@ -413,7 +413,11 @@ END;
 
 -- Cancel, reopen, archive: each is a separate decision recorded with the task
 -- revision it moved. Cancel writes the stop intents of the active runs too.
-CREATE TABLE task_decisions (
+--
+-- Every name here carries the dispatch_ prefix: the acceptance decision history
+-- of a task is a different record with a different meaning, and two tables that
+-- both read as "the task's decisions" cannot share a name in one database.
+CREATE TABLE dispatch_task_decisions (
     id              TEXT    PRIMARY KEY,
     task_id         TEXT    NOT NULL REFERENCES tasks (id) ON DELETE RESTRICT,
     action          TEXT    NOT NULL CHECK (action IN ('cancel', 'reopen', 'archive')),
@@ -424,14 +428,14 @@ CREATE TABLE task_decisions (
     recorded_at     INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX task_decisions_by_task ON task_decisions (task_id, recorded_at);
+CREATE INDEX dispatch_task_decisions_by_task ON dispatch_task_decisions (task_id, recorded_at);
 
-CREATE TRIGGER task_decisions_no_update BEFORE UPDATE ON task_decisions
+CREATE TRIGGER dispatch_task_decisions_no_update BEFORE UPDATE ON dispatch_task_decisions
 BEGIN
-    SELECT RAISE(ABORT, 'task_decisions is append only');
+    SELECT RAISE(ABORT, 'dispatch_task_decisions is append only');
 END;
 
-CREATE TRIGGER task_decisions_no_delete BEFORE DELETE ON task_decisions
+CREATE TRIGGER dispatch_task_decisions_no_delete BEFORE DELETE ON dispatch_task_decisions
 BEGIN
-    SELECT RAISE(ABORT, 'task_decisions cannot be deleted');
+    SELECT RAISE(ABORT, 'dispatch_task_decisions cannot be deleted');
 END;

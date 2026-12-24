@@ -96,7 +96,16 @@ type Options struct {
 	Ports runtime.DispatchPorts
 	// Logger 记录脱敏的操作行；为空时丢弃。
 	Logger *slog.Logger
+	// SendTimeout 是一次节点调用的时限；为零时用 DefaultSendTimeout。
+	//
+	// 它必须存在：回执丢失时对端的响应永远不来，没有时限的调用会把整个派发
+	// 卡在“已经发出、结果不明”这一格上，既拿不到 unknown，也无法核对。
+	SendTimeout time.Duration
 }
+
+// DefaultSendTimeout 是一次节点调用的默认时限。取值偏长：超时只会得到 unknown，
+// 提前放弃不会让远端更安全，只会让用户更早需要人工核对。
+const DefaultSendTimeout = 30 * time.Second
 
 // Service 是派发用例的入口。
 type Service struct {
@@ -121,6 +130,9 @@ func New(deps Options) *Service {
 	}
 	if deps.Logger == nil {
 		deps.Logger = slog.New(slog.DiscardHandler)
+	}
+	if deps.SendTimeout <= 0 {
+		deps.SendTimeout = DefaultSendTimeout
 	}
 	return &Service{
 		deps:      deps,
@@ -240,6 +252,22 @@ func (s *Service) ReserveIn(ctx context.Context, tx *sql.Tx, in DispatchInput) (
 		return out, refuse(RefuseBotDisabled, "Bot 已停用，不能派发新执行").With("bot_id", bot.ID)
 	}
 
+	// Occupancy comes before the credential: a run of this assignment may still
+	// be active, and the qualification stays occupied until a release proof
+	// exists. Reading the scene first says what actually blocks the click; a
+	// second click would otherwise be told its preflight credential is used up,
+	// which hides the real answer and invites a new preflight that is refused
+	// for the same reason.
+	if active, err := s.deps.Store.ActiveRunForAssignment(ctx, tx, assignment.ID); err == nil {
+		return out, refuse(RefuseActiveRun, "这条分工还有未核清的执行，不能派发新执行").
+			With("assignment_id", assignment.ID).
+			With("active_run_id", active.ID).
+			With("phase", active.Phase).
+			With("isolated", active.Isolated)
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return out, err
+	}
+
 	pre, err := s.deps.Store.Preflight(ctx, tx, in.PreflightID)
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
@@ -249,18 +277,6 @@ func (s *Service) ReserveIn(ctx context.Context, tx *sql.Tx, in DispatchInput) (
 	}
 	if refusal := s.recheckPreflight(ctx, tx, pre, assignment, task, bot, in, now); refusal != nil {
 		return out, refusal
-	}
-
-	// A run of this assignment may still be active: the qualification stays
-	// occupied until a release proof exists.
-	if active, err := s.deps.Store.ActiveRunForAssignment(ctx, tx, assignment.ID); err == nil {
-		return out, refuse(RefuseActiveRun, "这条分工还有未核清的执行，不能派发新执行").
-			With("assignment_id", assignment.ID).
-			With("active_run_id", active.ID).
-			With("phase", active.Phase).
-			With("isolated", active.Isolated)
-	} else if !errors.Is(err, sqlite.ErrNotFound) {
-		return out, err
 	}
 
 	// Bot local scheduling slots: unknown, isolated and unconfirmed stops all
@@ -719,7 +735,9 @@ func (s *Service) claimAndSend(ctx context.Context, run *sqlite.Run) (sent bool,
 
 	// Observe the node process identity before the claim: reconciliation needs
 	// it, and it can only be recorded before the send.
-	identity, idErr := nodeRuntime.NodeIdentity(ctx)
+	identityCtx, cancelIdentity := context.WithTimeout(ctx, s.deps.SendTimeout)
+	identity, idErr := nodeRuntime.NodeIdentity(identityCtx)
+	cancelIdentity()
 	identityJSON := ""
 	if idErr == nil && identity.Complete() {
 		if raw, merr := json.Marshal(identity); merr == nil {
@@ -824,9 +842,16 @@ func (s *Service) claimAndSend(ctx context.Context, run *sqlite.Run) (sent bool,
 	claim.ClaimedAt = s.deps.Now().UTC()
 	claim.SentAt = s.deps.Now().UTC()
 
-	receipt, sendErr := s.gate.StartOnce(ctx, claim, func(ctx context.Context, req runtime.StartRequest) (runtime.StartReceipt, error) {
+	// One bounded call. A dropped receipt never answers, so without the deadline
+	// the caller would wait for as long as the connection lives, and the run
+	// would sit in send_claimed with no conclusion instead of being recorded as
+	// unknown for manual reconciliation. Timing out changes nothing about the
+	// remote side: it is reported as unknown, never as "did not start".
+	sendCtx, cancelSend := context.WithTimeout(ctx, s.deps.SendTimeout)
+	receipt, sendErr := s.gate.StartOnce(sendCtx, claim, func(ctx context.Context, req runtime.StartRequest) (runtime.StartReceipt, error) {
 		return nodeRuntime.StartOnce(ctx, req)
 	})
+	cancelSend()
 	sentAt := s.nowMS()
 	if err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		return s.deps.Store.RecordSendTime(ctx, tx, attemptID, sentAt)
@@ -1210,8 +1235,8 @@ func (s *Service) CancelTaskIn(ctx context.Context, tx *sql.Tx, in CancelInput) 
 		return out, err
 	}
 	before, after := task.Revision, task.Revision+1
-	if err := s.deps.Store.InsertTaskDecision(ctx, tx, sqlite.TaskDecision{
-		ID: uuid.NewString(), TaskID: task.ID, Action: sqlite.DecisionCancel,
+	if err := s.deps.Store.InsertDispatchTaskDecision(ctx, tx, sqlite.DispatchTaskDecision{
+		ID: uuid.NewString(), TaskID: task.ID, Action: sqlite.DispatchDecisionCancel,
 		Reason: in.Reason, RevisionBefore: before, RevisionAfter: after,
 		ActorID: in.ActorID, RecordedAt: now,
 	}); err != nil {
