@@ -68,18 +68,18 @@ const (
 // Reason a frame was refused. Each one names what was checked, so a refusal is
 // never a bare "denied" (§6.4).
 const (
-	DenySessionEnded         = "session_ended"
-	DenyNotOwner             = "not_owner"
-	DenyServiceReadOnly      = "service_read_only"
-	DenyNodeUntrusted        = "node_untrusted"
-	DenySessionIsolated      = "session_isolated"
-	DenyNotWriter            = "not_writer"
-	DenyEpochRevoked         = "control_epoch_revoked"
-	DenyControlExpired       = "control_expired"
-	DenySessionRebound       = "session_rebound"
+	DenySessionEnded    = "session_ended"
+	DenyNotOwner        = "not_owner"
+	DenyServiceReadOnly = "service_read_only"
+	DenyNodeUntrusted   = "node_untrusted"
+	DenySessionIsolated = "session_isolated"
+	DenyNotWriter       = "not_writer"
+	DenyEpochRevoked    = "control_epoch_revoked"
+	DenyControlExpired  = "control_expired"
+	DenySessionRebound  = "session_rebound"
 	// DenyExecutionStopped refuses input to a bound execution that was stopped
 	// or cancelled: the run is no longer accepting work whoever holds control.
-	DenyExecutionStopped = "execution_stopped"
+	DenyExecutionStopped     = "execution_stopped"
 	DenyProgramNotRunning    = "program_not_interactive"
 	DenyInputTooLarge        = "input_too_large"
 	DenyInputRateLimited     = "input_rate_limited"
