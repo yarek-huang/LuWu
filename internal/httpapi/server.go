@@ -55,6 +55,14 @@ type Deps struct {
 	SessionTTL time.Duration
 	IdleTTL    time.Duration
 	TicketTTL  time.Duration
+	// PairingTTL is how long a pairing credential issued by one logged in end
+	// for another stays usable; defaults to DefaultPairingTTL.
+	PairingTTL time.Duration
+	// Web serves the built React page and its static assets on this same
+	// origin. Left nil, no page is served at all and the service is API only.
+	// It is wired in by internal/app/control from the web package, so this
+	// package stays free of any build tag or embedded asset.
+	Web http.Handler
 	// NodeProbe observes a node through its runtime. It is the only source of
 	// trusted node facts: a build with no probe wired in can record client
 	// self-reports only, and those are never treated as evidence.
@@ -107,6 +115,9 @@ func New(deps Deps) (*Server, error) {
 	}
 	if deps.TicketTTL <= 0 {
 		deps.TicketTTL = DefaultTicketTTL
+	}
+	if deps.PairingTTL <= 0 {
+		deps.PairingTTL = DefaultPairingTTL
 	}
 	if deps.MaxBodyBytes <= 0 {
 		deps.MaxBodyBytes = defaultMaxBodyByte

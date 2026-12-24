@@ -26,6 +26,7 @@ import (
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 	"github.com/yarek-huang/LuWu/internal/terminal"
+	"github.com/yarek-huang/LuWu/web"
 )
 
 // Version identifies this build in health reports and backup manifests.
@@ -58,6 +59,15 @@ type Config struct {
 	IdleTTL      time.Duration
 	TicketTTL    time.Duration
 	BootstrapTTL time.Duration
+	// PairingTTL is how long a pairing credential issued by one logged in end
+	// for another stays usable. Zero falls back to the httpapi default.
+	PairingTTL time.Duration
+
+	// Web serves the built React page on the API's own origin. Left nil the
+	// build's own handler is used (embedded artifacts with `-tags webui`, a
+	// "not built" answer otherwise). It is a field so a test can serve a
+	// fixture tree without a Node toolchain.
+	Web http.Handler
 
 	// Store tunes the SQLite layer.
 	Store sqlite.Config
@@ -93,6 +103,9 @@ func (c Config) normalize() Config {
 	}
 	if c.CredentialSink == nil {
 		c.CredentialSink = io.Discard
+	}
+	if c.Web == nil {
+		c.Web = web.Handler()
 	}
 	c.Store.Path = filepath.Join(c.DataDir, DatabaseFileName)
 	if c.Store.Now == nil {
@@ -197,6 +210,8 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		SessionTTL:   cfg.SessionTTL,
 		IdleTTL:      cfg.IdleTTL,
 		TicketTTL:    cfg.TicketTTL,
+		PairingTTL:   cfg.PairingTTL,
+		Web:          cfg.Web,
 		AllowedHosts: cfg.AllowedHosts,
 		// The browser entry accepts the request's own origin, and the SSH
 		// tunnel case is an explicit opt-in here rather than a wildcard.

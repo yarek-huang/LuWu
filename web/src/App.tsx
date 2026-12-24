@@ -1,17 +1,25 @@
-// 应用外壳：先过一次性引导凭据换会话（沿用已有的 /session/bootstrap），
-// 再在两个页面之间切换：收件箱与任务详情。
+// 应用外壳：先看这台浏览器是不是已经有会话（GET /session，刷新即恢复，不必
+// 重新粘贴凭据）；没有才要求粘贴一次性凭据（引导凭据或另一端签发的配对凭据，
+// 两者都走 /session/bootstrap 的正文）。之后在两个页面之间切换：收件箱与任务详情。
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { LuWuClient } from "./api/client";
 import { InboxPage } from "./features/inbox/InboxPage";
+import { SessionControls } from "./features/session/SessionControls";
 import { TaskDetailPage } from "./features/tasks/TaskDetailPage";
 
 type Route = { name: "inbox" } | { name: "task"; taskId: string; sessionId?: string };
 
-export function App(props: { client?: LuWuClient }): JSX.Element {
+/** 页面处在哪个阶段：正在问服务端、未登录、已就绪。 */
+type Auth = "checking" | "anonymous" | "ready";
+
+export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.Element {
   const client = useMemo(() => props.client ?? new LuWuClient(), [props.client]);
-  const [ready, setReady] = useState(() => props.client !== undefined);
+  // 注入 client 的用例默认直接进入已就绪状态；autoRestore 显式打开时才去问
+  // GET /session，用来验证刷新恢复这条路径。
+  const autoRestore = props.autoRestore ?? props.client === undefined;
+  const [auth, setAuth] = useState<Auth>(() => (props.client !== undefined && !props.autoRestore ? "ready" : "checking"));
   const [credential, setCredential] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [route, setRoute] = useState<Route>({ name: "inbox" });
@@ -20,7 +28,8 @@ export function App(props: { client?: LuWuClient }): JSX.Element {
     async (token: string) => {
       try {
         await client.bootstrap(token);
-        setReady(true);
+        setCredential("");
+        setAuth("ready");
         setError(null);
       } catch (err) {
         const failure = err as { error?: { message?: string } };
@@ -29,6 +38,24 @@ export function App(props: { client?: LuWuClient }): JSX.Element {
     },
     [client],
   );
+
+  // 刷新恢复：Cookie 是 HttpOnly，服务端认它；页面只把 CSRF 令牌取回来。
+  // 401 说明没有会话（或会话已失效），回到粘贴凭据的入口。
+  useEffect(() => {
+    if (!autoRestore) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        await client.session();
+        if (!cancelled) setAuth("ready");
+      } catch {
+        if (!cancelled) setAuth("anonymous");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [autoRestore, client]);
 
   // 地址栏带 ?task=… 时直接进任务详情；带 ?session=… 时定位到对应终端。
   useEffect(() => {
@@ -40,13 +67,25 @@ export function App(props: { client?: LuWuClient }): JSX.Element {
     }
   }, []);
 
-  if (!ready) {
+  if (auth === "checking") {
+    return (
+      <main className="shell">
+        <header className="masthead">
+          <h1 className="masthead__title">LuWu 值班台</h1>
+          <p className="masthead__hint">正在确认本端会话…</p>
+        </header>
+      </main>
+    );
+  }
+
+  if (auth !== "ready") {
     return (
       <main className="shell">
         <header className="masthead">
           <h1 className="masthead__title">LuWu 值班台</h1>
           <p className="masthead__hint">
-            在可信终端里取得一次性引导凭据，粘贴到下面换取本机会话。
+            在可信终端里取得一次性引导凭据，或从已登录的另一端生成一次性配对凭据，
+            粘贴到下面换取本机会话。凭据只能使用一次。
           </p>
         </header>
         <form
@@ -94,6 +133,13 @@ export function App(props: { client?: LuWuClient }): JSX.Element {
         <p className="masthead__hint">
           阻塞、四类状态与终端都来自本机控制服务；终端默认只读，接管输入才可写。
         </p>
+        <SessionControls
+          client={client}
+          onLogout={() => {
+            setAuth("anonymous");
+            setRoute({ name: "inbox" });
+          }}
+        />
       </header>
 
       <nav className="tabs">

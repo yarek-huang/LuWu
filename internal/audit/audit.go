@@ -33,11 +33,14 @@ const (
 	ActionSessionBootstrap = "session.bootstrap"
 	ActionSessionRotate    = "session.rotate"
 	ActionSessionRevoke    = "session.revoke"
-	ActionProjectCreate    = "project.create"
-	ActionProjectUpdate    = "project.update"
-	ActionRepoCreate       = "repository.create"
-	ActionRepoAliasCreate  = "repository.alias_create"
-	ActionTicketIssue      = "stream.ticket_issue"
+	// A pairing credential is issued by one logged in end for another; the
+	// summary names the credential row, never the credential.
+	ActionPairingIssue    = "session.pairing_issue"
+	ActionProjectCreate   = "project.create"
+	ActionProjectUpdate   = "project.update"
+	ActionRepoCreate      = "repository.create"
+	ActionRepoAliasCreate = "repository.alias_create"
+	ActionTicketIssue     = "stream.ticket_issue"
 
 	// Manual configuration of nodes, bindings, materials, bots and work.
 	ActionNodeCreate        = "node.create"
