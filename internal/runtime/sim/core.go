@@ -164,8 +164,17 @@ type Core struct {
 	dropResponse map[string]int
 	// spawnPending 使下一次 terminal.run 直接留下 spawn_pending 占位。
 	spawnPending bool
+	// runErrorAfterStart 使接下来的若干次 terminal.run 先启动程序再回错误。
+	runErrorAfterStart int
 	// runCount 记录实际创建过的终端数（含已删除），用于证明启动次数。
 	runCount int
+	// instructionTexts 记录每个终端实际收到的输入正文。它是“接收端收到几次”
+	// 的证据，与控制服务调用了多少次是两回事。
+	instructionTexts map[string][]string
+	// instructionTotal 是全部终端收到的输入总次数。
+	instructionTotal int
+	// sendStarted 是 terminal.send 回执里 started 的取值；为 nil 表示运行时未上报。
+	sendStarted *bool
 
 	clock func() time.Time
 }
@@ -247,6 +256,29 @@ func (c *Core) RunCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.runCount
+}
+
+// InstructionCount 返回某个终端实际收到的输入次数。它是“接收端收到几次”的证据。
+func (c *Core) InstructionCount(addr string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.instructionTexts[addr])
+}
+
+// InstructionTotal 返回全部终端实际收到的输入总次数。
+func (c *Core) InstructionTotal() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.instructionTotal
+}
+
+// InstructionTexts 返回某个终端按顺序收到的输入正文，用于核对内容完整送达。
+func (c *Core) InstructionTexts(addr string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.instructionTexts[addr]))
+	out = append(out, c.instructionTexts[addr]...)
+	return out
 }
 
 // Serve 在一个内存连接上接受一个控制端。返回的连接可在测试中直接关闭以模拟断链。
@@ -481,9 +513,19 @@ func (c *Core) terminalRun(wc *wireConn, params map[string]any) (any, map[string
 	c.terminals[addr] = rec
 
 	payload := *rec
+	failAfterStart := false
+	if c.runErrorAfterStart > 0 {
+		c.runErrorAfterStart--
+		failAfterStart = true
+	}
 	c.mu.Unlock()
 
 	c.pushEvent("created", addr, payload)
+	if failAfterStart {
+		// 程序已经启动了，但调用方收到的是一个明确的错误：它不能据此认为
+		// 什么都没发生，更不能据此再启动一次。
+		return nil, rpcError("spawn_failed", "spawned, but the receipt could not be delivered"), false
+	}
 	return payload, nil, false
 }
 
@@ -607,14 +649,49 @@ func (c *Core) terminalKeep(params map[string]any) (any, map[string]any, bool) {
 	return payload, nil, false
 }
 
+// terminalSend 把输入写进终端，并如实回报运行时自己知道的那一点事。
+//
+// 回执里的 started 与 status 来自运行时的观测，不是控制服务的推断：夹具默认
+// started 为空（未上报），需要时由 SetSendStarted 明确设置。收到输入的终端会
+// 记录一条收到的事实，测试用它证明“接收端至多收到一次”，而不是证明控制服务
+// 调用了几次。
 func (c *Core) terminalSend(params map[string]any) (any, map[string]any, bool) {
 	addr, _ := params["terminal"].(string)
+	text, _ := params["text"].(string)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.terminals[addr]; !ok {
+	rec, ok := c.terminals[addr]
+	if !ok {
 		return nil, rpcError("not_found", "no terminal "+addr), false
 	}
-	return map[string]any{"turn": 1, "started": true, "status": "working"}, nil, false
+	if rec.State != "live" {
+		// 已经结束的终端不接受输入：写入会落到一个不存在的程序上。
+		return nil, rpcError("finished", "terminal "+addr+" is not live"), false
+	}
+	if c.instructionTexts == nil {
+		c.instructionTexts = map[string][]string{}
+	}
+	c.instructionTexts[addr] = append(c.instructionTexts[addr], text)
+	c.instructionTotal++
+
+	rec.Turn++
+	result := map[string]any{"turn": rec.Turn, "status": nil, "started": nil}
+	if rec.Status != nil {
+		result["status"] = rec.Status.State
+	}
+	if c.sendStarted != nil {
+		result["started"] = *c.sendStarted
+		// 运行时报了 started=true，就说明它自己认为工作已经开始：
+		// 这与“输入已写入”是两件事，但对下一次就绪判断同样有意义。
+		if *c.sendStarted {
+			now := c.clock().UnixMilli()
+			rec.Status = &Status{State: "working", Msg: "turn " + fmt.Sprint(rec.Turn)}
+			rec.StatusMs = &now
+			rec.Reported = true
+			result["status"] = "working"
+		}
+	}
+	return result, nil, false
 }
 
 func (c *Core) eventsSubscribe(wc *wireConn, params map[string]any) (any, map[string]any, bool) {

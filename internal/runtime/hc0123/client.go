@@ -752,6 +752,47 @@ func (c *Client) Send(ctx context.Context, ref runtime.TerminalRef, text string,
 	return nil
 }
 
+// DeliverInstructionOnce 向已核实的会话投递一次首条任务指令。
+//
+// 它走 terminal.send，只发一次、不重试：调用方在调用前已经写下了唯一的投递 claim。
+// 回执里的 started 与 turn 是运行时的观测，可能为空；空值表示没有依据说 Agent 已经
+// 开始工作，而不是“没有开始”。写入成功也不等于 Agent 收到。
+func (c *Client) DeliverInstructionOnce(ctx context.Context, req runtime.InstructionRequest) (runtime.InstructionReceipt, error) {
+	if req.Target.Address == "" || !req.Target.Complete() {
+		return runtime.InstructionReceipt{}, &runtime.Error{
+			Kind: runtime.ErrLuwuNotDelivered, Message: "instruction target is not a verified session",
+		}
+	}
+	raw, err := c.call(ctx, methodTerminalSend, map[string]any{
+		"terminal": string(req.Target.Address),
+		"text":     req.Text,
+		// force=false：不强制投递。运行时不接受时，控制服务要如实记录结果，
+		// 而不是绕过它的判断再来一次。
+		"force": false,
+	})
+	if err != nil {
+		return runtime.InstructionReceipt{}, err
+	}
+	var res struct {
+		Turn    uint64  `json:"turn"`
+		Started *bool   `json:"started"`
+		Status  *string `json:"status"`
+		Reason  *string `json:"reason"`
+	}
+	if err := unmarshalResult(raw, &res); err != nil {
+		return runtime.InstructionReceipt{}, err
+	}
+	receipt := runtime.InstructionReceipt{Sent: true, Started: res.Started, Received: c.now()}
+	if res.Turn > 0 {
+		turn := res.Turn
+		receipt.Turn = &turn
+	}
+	if res.Reason != nil {
+		receipt.Reason = *res.Reason
+	}
+	return receipt, nil
+}
+
 func terminalRefString(ref runtime.TerminalRef) string {
 	if ref.Address != "" {
 		return string(ref.Address)

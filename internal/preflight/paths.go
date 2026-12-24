@@ -117,3 +117,10 @@ func Within(root, path, nodeOS string) bool {
 	}
 	return strings.HasPrefix(p, r)
 }
+
+// Overlaps reports whether two paths share any part: one is the other, or one
+// lives inside the other. A worktree that overlaps the main copy is refused in
+// both directions, so neither can be mistaken for the other's content.
+func Overlaps(a, b, nodeOS string) bool {
+	return Within(a, b, nodeOS) || Within(b, a, nodeOS)
+}

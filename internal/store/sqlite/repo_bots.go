@@ -193,6 +193,29 @@ func (s *Store) SetBotEnabled(ctx context.Context, q Querier, botID string, enab
 	return nil
 }
 
+// SetBotMaxConcurrency changes the local scheduling ceiling of a bot. Like the
+// enabled flag it only affects future dispatches: runs that already hold a slot
+// keep it, and a run that is unknown or isolated still counts (§3.4).
+func (s *Store) SetBotMaxConcurrency(ctx context.Context, q Querier, botID string, maxConcurrency, expectRevision, now int64) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE bots SET max_concurrency = ?, revision = revision + 1, updated_at = ?
+		  WHERE id = ? AND revision = ?`, maxConcurrency, now, botID, expectRevision)
+	if err != nil {
+		if isConstraintError(err) {
+			return fmt.Errorf("%w: max_concurrency must be greater than zero: %v", ErrConflict, err)
+		}
+		return fmt.Errorf("sqlite: set bot max concurrency: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrStaleRevision
+	}
+	return nil
+}
+
 // BotVersion loads one version of a bot.
 func (s *Store) BotVersion(ctx context.Context, q Querier, id string) (*BotVersion, error) {
 	var v BotVersion

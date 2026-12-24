@@ -635,10 +635,13 @@ func (s *Server) handleCreateBotVersion(w http.ResponseWriter, r *http.Request) 
 
 type updateBotRequest struct {
 	Enabled *bool `json:"enabled"`
+	// MaxConcurrency 是 Bot 的本地调度名额上限。它和 enabled 一样只影响未来派发：
+	// 已经占住名额的执行（含未知结果与被隔离的）继续占用。
+	MaxConcurrency *int64 `json:"max_concurrency"`
 }
 
-// handleUpdateBot enables or disables a bot. It affects future dispatches only
-// (§4.2 "PATCH enabled 仅影响未来派发").
+// handleUpdateBot changes the enabled flag and/or the local scheduling ceiling
+// of a bot. It affects future dispatches only (§4.2 "PATCH enabled 仅影响未来派发").
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	r, sc, ok := s.guard(w, r)
 	if !ok {
@@ -651,9 +654,14 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, apiErr)
 		return
 	}
-	if req.Enabled == nil {
+	if req.Enabled == nil && req.MaxConcurrency == nil {
 		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
-			"必须提供 enabled").with("field", "enabled"))
+			"必须提供 enabled 或 max_concurrency").with("field", "enabled"))
+		return
+	}
+	if req.MaxConcurrency != nil && *req.MaxConcurrency <= 0 {
+		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
+			"max_concurrency 必须大于 0").with("field", "max_concurrency"))
 		return
 	}
 
@@ -675,12 +683,32 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 				with("current_revision", bot.Revision).with("provided_revision", *in.ifMatch)
 		}
 		now := s.nowMS()
-		if err := s.deps.Store.SetBotEnabled(ctx, tx, bot.ID, *req.Enabled, bot.Revision, now); err != nil {
-			if errors.Is(err, sqlite.ErrStaleRevision) {
-				return result{}, newError(http.StatusPreconditionFailed, CodeRevisionMismatch,
-					"Bot 修订已变化，请重新读取后重试")
+		// Every field is written with its own conditional update on the revision
+		// the previous one produced, so a concurrent change still fails the
+		// revision check instead of being overwritten.
+		revision := bot.Revision
+		summary := "Bot " + bot.Name
+		if req.Enabled != nil {
+			if err := s.deps.Store.SetBotEnabled(ctx, tx, bot.ID, *req.Enabled, revision, now); err != nil {
+				if errors.Is(err, sqlite.ErrStaleRevision) {
+					return result{}, newError(http.StatusPreconditionFailed, CodeRevisionMismatch,
+						"Bot 修订已变化，请重新读取后重试")
+				}
+				return result{}, err
 			}
-			return result{}, err
+			revision++
+			summary += " enabled=" + strconv.FormatBool(*req.Enabled)
+		}
+		if req.MaxConcurrency != nil {
+			if err := s.deps.Store.SetBotMaxConcurrency(ctx, tx, bot.ID, *req.MaxConcurrency, revision, now); err != nil {
+				if errors.Is(err, sqlite.ErrStaleRevision) {
+					return result{}, newError(http.StatusPreconditionFailed, CodeRevisionMismatch,
+						"Bot 修订已变化，请重新读取后重试")
+				}
+				return result{}, err
+			}
+			revision++
+			summary += " max_concurrency=" + strconv.FormatInt(*req.MaxConcurrency, 10)
 		}
 		updated, err := s.deps.Store.Bot(ctx, tx, bot.ID)
 		if err != nil {
@@ -689,11 +717,11 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
 			RequestID: requestID(r), ActorID: sc.actorID, ObjectID: bot.ID,
 			Action: audit.ActionBotEnable, Result: audit.ResultOK,
-			Summary: "Bot " + bot.Name + " enabled=" + strconv.FormatBool(*req.Enabled),
+			Summary: summary,
 		}, now); err != nil {
 			return result{}, err
 		}
-		revision := updated.Revision
+		revision = updated.Revision
 		return result{
 			status:   http.StatusOK,
 			data:     map[string]any{"bot": botViewOf(*updated, nil)},

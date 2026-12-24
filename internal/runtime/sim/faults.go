@@ -34,6 +34,23 @@ func (c *Core) SetSpawnPending(v bool) {
 	c.spawnPending = v
 }
 
+// SetRunErrorAfterStart 让接下来的 n 次 terminal.run 先真的启动程序，再回一个
+// RPC 错误。这是最危险的一种不明结果：调用方拿到了明确的错误，而程序已经跑起来。
+// 收到这种错误的执行只能记成 unknown，绝不能据此再发一次启动。
+func (c *Core) SetRunErrorAfterStart(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.runErrorAfterStart = n
+}
+
+// SetSendStarted 设置 terminal.send 回执里 started 的取值：true / false 是运行时的
+// 明确上报，nil 表示没有上报。nil 与 false 都不是“Agent 没开始工作”，只是没依据。
+func (c *Core) SetSendStarted(started *bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sendStarted = started
+}
+
 // WipeRecords 丢弃全部终端记录，模拟记录丢失。
 // 之后 terminal.list 是空的，但原进程可能仍在运行。
 func (c *Core) WipeRecords() {
@@ -357,4 +374,22 @@ func (c *Core) AdvanceClock(d time.Duration) {
 		c.clock = func() time.Time { return orig.Add(d) }
 		c.mu.Unlock()
 	}
+}
+
+// ReportFirstMessage 模拟模板启动的首条消息结果：sent 表示模板说它已经发出。
+// 模板已经带走首条消息时，普通输入路径不得再发一份。
+func (c *Core) ReportFirstMessage(addr string, sent bool, reason string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec, ok := c.terminals[addr]
+	if !ok {
+		return false
+	}
+	fm := &FirstMessage{Sent: sent}
+	if reason != "" {
+		r := reason
+		fm.Reason = &r
+	}
+	rec.FirstMessage = fm
+	return true
 }

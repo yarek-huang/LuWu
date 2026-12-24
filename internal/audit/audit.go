@@ -69,6 +69,13 @@ const (
 	ActionTaskAccept         = "task.accept"
 	ActionTaskReject         = "task.reject"
 	ActionTaskReopen         = "task.reopen"
+
+	// Dispatch, reconciliation, isolation and the separately confirmed release
+	// of a bot slot (§5). None of them stores a credential or terminal output.
+	ActionDispatchReserve = "run.reserve"
+	ActionTaskCancel      = "task.cancel"
+	ActionRunIsolate      = "run.isolate"
+	ActionBotSlotRelease  = "run.bot_slot_release"
 )
 
 // Event is one sanitized audit record. It never holds a credential.

@@ -39,9 +39,14 @@ const (
 	BlockerNodeIdentityUnknown = "NODE_IDENTITY_UNVERIFIED"
 	BlockerCapabilityRejected  = "NODE_CAPABILITY_REJECTED"
 	BlockerPathOccupied        = "WORKTREE_PATH_OCCUPIED"
-	BlockerPrerequisiteUnmet   = "PREREQUISITE_UNSATISFIED"
-	BlockerDependencyCycle     = "DEPENDENCY_CYCLE"
-	BlockerSensitiveMaterial   = "SENSITIVE_MATERIAL_UNAUTHORIZED"
+	BlockerWorktreeOutOfBounds = "WORKTREE_PATH_OUT_OF_BOUNDS"
+	// BlockerWorktreeOverlapsMain is the target worktree sharing any part of the
+	// main copy. A directory inside the main copy shows up in its own status, so
+	// the main copy could no longer be read as untouched.
+	BlockerWorktreeOverlapsMain = "WORKTREE_OVERLAPS_MAIN_COPY"
+	BlockerPrerequisiteUnmet    = "PREREQUISITE_UNSATISFIED"
+	BlockerDependencyCycle      = "DEPENDENCY_CYCLE"
+	BlockerSensitiveMaterial    = "SENSITIVE_MATERIAL_UNAUTHORIZED"
 	// BlockerMaterialNotAuthorized is a material the caller may not read at
 	// all. A sensitive material carries its own code; this one is the same
 	// refusal for a material that is not marked sensitive but was still not
@@ -300,10 +305,13 @@ type WorktreeSection struct {
 	PathTemplate   string `json:"path_template"`
 	BranchTemplate string `json:"branch_template"`
 	InsideRoot     bool   `json:"inside_allowed_root"`
-	PathKeyPrefix  string `json:"path_key_prefix"`
-	BaselineOID    string `json:"baseline_oid"`
-	BaselineAlgo   string `json:"baseline_algorithm"`
-	Note           string `json:"note,omitempty"`
+	// OutsideMain 为假表示目标工作树与主副本重叠：它在主副本里面，或主副本在它
+	// 里面。两种情况下主副本的 status 都无法再自证没有被改动，因此不能派发。
+	OutsideMain   bool   `json:"outside_main_copy"`
+	PathKeyPrefix string `json:"path_key_prefix"`
+	BaselineOID   string `json:"baseline_oid"`
+	BaselineAlgo  string `json:"baseline_algorithm"`
+	Note          string `json:"note,omitempty"`
 }
 
 // ActivityRow is another assignment working on the same repository or node.
