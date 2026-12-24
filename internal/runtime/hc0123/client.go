@@ -46,6 +46,9 @@ type Client struct {
 	capability runtime.CapabilitySnapshot
 	coreID     string
 	helloInfo  runtime.HelloInfo
+	// identity 是最近一次 server.status 观测到的节点进程级身份证据。
+	// 未观测时为不全的结构，调用方必须按 unknown 处理。
+	identity runtime.NodeProcessIdentity
 
 	// clock 是观测时间来源，测试可覆盖。
 	clock func() time.Time
@@ -90,11 +93,58 @@ func firstReason(reasons []string) string {
 // Node 返回连接所属节点。
 func (c *Client) Node() runtime.NodeID { return c.node }
 
-// CoreID 返回最近一次握手观测到的运行时实例 id。
+// CoreID 返回最近一次握手观测到的 CoreInfo.id。
+// 固定发行版语义是“永久随机 id，只在状态被清空时重置”：它相同不代表同一个 core 进程。
 func (c *Client) CoreID() string {
 	c.capMu.Lock()
 	defer c.capMu.Unlock()
 	return c.coreID
+}
+
+// NodeIdentity 读取一次 server.status，折成节点进程级身份证据。
+//
+// 这是核对“发送时与取证时是不是同一对 core/holder 进程”的唯一来源：
+// hello 只给 CoreInfo（永久 id，不随重启变化），进程事实在 server.status 里。
+// holder 优先取 server.status.holder（新终端去的那一个）；没有单值 holder 时，
+// 只有恰好一个 holder 才能确定，否则留空——留空会让核对按 unknown 处理。
+func (c *Client) NodeIdentity(ctx context.Context) (runtime.NodeProcessIdentity, error) {
+	raw, err := c.call(ctx, methodServerStatus, map[string]any{})
+	if err != nil {
+		return runtime.NodeProcessIdentity{}, err
+	}
+	var res serverStatusResult
+	if err := unmarshalResult(raw, &res); err != nil {
+		return runtime.NodeProcessIdentity{}, err
+	}
+	id := runtime.NodeProcessIdentity{
+		CoreID:       res.Core.ID,
+		CorePid:      res.Pid,
+		CoreUptimeMs: res.UptimeMs,
+	}
+	switch {
+	case res.Holder != nil:
+		id.HolderInstance = res.Holder.Instance
+		id.HolderPid = res.Holder.Pid
+	case len(res.Holders) == 1:
+		id.HolderInstance = res.Holders[0].Instance
+		id.HolderPid = res.Holders[0].Pid
+	}
+	c.capMu.Lock()
+	c.identity = id
+	c.capMu.Unlock()
+	return id, nil
+}
+
+// Identity 返回最近一次 NodeIdentity 观测到的进程级身份证据。
+// 未观测过时返回不全的结构，调用方必须按 unknown 处理。
+func (c *Client) Identity() runtime.NodeProcessIdentity {
+	c.capMu.Lock()
+	defer c.capMu.Unlock()
+	id := c.identity
+	if id.CoreID == "" {
+		id.CoreID = c.coreID
+	}
+	return id
 }
 
 // Capability 返回最近一次能力快照。
@@ -581,7 +631,7 @@ func (c *Client) StartOnce(ctx context.Context, req runtime.StartRequest) (runti
 	return runtime.StartReceipt{
 		Address:      rec.Address,
 		Record:       rec,
-		CoreID:       c.CoreID(),
+		Identity:     c.Identity(),
 		Received:     c.now(),
 		FirstMessage: rec.FirstMsg,
 	}, nil

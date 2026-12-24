@@ -47,11 +47,12 @@ func (h *harness) claim(runID string, argv []string, cwd string) runtime.LaunchC
 	return runtime.LaunchClaim{
 		RequestID: "req-" + runID, RunID: runID, Node: "node-a",
 		Phase: runtime.PhaseSendClaimed, SendClaimed: true,
-		ClaimedAt:    time.Now().Add(-time.Second),
-		Argv:         argv,
-		Cwd:          cwd,
-		Labels:       map[string]string{"luwu.run": runID},
-		CoreIDAtSend: h.core.ID(),
+		ClaimedAt:      time.Now().Add(-time.Second),
+		SentAt:         time.Now(),
+		Argv:           argv,
+		Cwd:            cwd,
+		Labels:         map[string]string{"luwu.run": runID},
+		IdentityAtSend: h.core.ProcessIdentity(),
 	}
 }
 
@@ -61,7 +62,14 @@ func (h *harness) observe(reachable bool) runtime.NodeObservation {
 	if !reachable {
 		return obs
 	}
-	obs.CoreID = h.core.ID()
+	id, err := h.client.NodeIdentity(h.ctx())
+	if err != nil {
+		obs.Reachable = false
+		return obs
+	}
+	obs.Identity = id
+	// 残余写入由 gitops 核对（#18/#19）；模拟端把它记为已核对干净。
+	obs.ResidualWrites = &runtime.ResidualWrites{Checked: true, ObservedAt: obs.ObservedAt}
 	recs, err := h.client.ListIncludingFinished(h.ctx(), runtime.ListRequest{Node: "node-a"})
 	if err != nil {
 		obs.Reachable = false
@@ -305,11 +313,28 @@ func TestLostReceiptAssociatesInsteadOfResending(t *testing.T) {
 		t.Fatalf("run count = %d, want 1 (core did start the program)", h.core.RunCount())
 	}
 
-	// 恢复流程只有查询权限：列表里找到原终端后关联同一个 Run。
+	// 恢复流程只有查询权限。回执已丢失，又没有人工核查记录：
+	// 即使 argv、目录、时间窗与标签全部吻合，也不能关联原 Run。
 	obs := h.observe(true)
 	dec := runtime.Reconcile(claim, obs)
+	if dec.Action != runtime.ReconcileKeepUnknown {
+		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+	if !slices.Contains(dec.Reasons, "no_binding_evidence") {
+		t.Fatalf("reasons = %v", dec.Reasons)
+	}
+	if dec.MayResend() {
+		t.Fatal("reconcile must never permit a resend")
+	}
+
+	// 按受控核对流程补上节点核查记录（独立证据）后，才关联原 Run，不新建执行。
+	obs.Attestation = attestFromHarness(obs, claim)
+	dec = runtime.Reconcile(claim, obs)
 	if dec.Action != runtime.ReconcileAssociate {
 		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+	if dec.Evidence != runtime.EvidenceAttestation {
+		t.Fatalf("evidence = %s", dec.Evidence)
 	}
 	if dec.Address != "t1" {
 		t.Fatalf("address = %s", dec.Address)
@@ -362,7 +387,8 @@ func TestRecordLossKeepsUnknown(t *testing.T) {
 		t.Fatalf("run count = %d, want 1", h.core.RunCount())
 	}
 
-	// 运行时实例变化（core 重启并保留记录）：地址可能被复用，同样不能关联。
+	// core 重启并保留记录：按固定发行版 CoreInfo 语义，core.id 是“永久随机 id，
+	// 只在状态被清空时重置”，所以重启不改变它；但 core 进程 pid 换过，同样不能关联。
 	h2 := newHarness(t)
 	claim2 := h2.claim("run-3", []string{"claude"}, "/work/repo")
 	if err := h2.gate.Claim(claim2); err != nil {
@@ -376,15 +402,52 @@ func TestRecordLossKeepsUnknown(t *testing.T) {
 	}
 	h2.core.RestartCore(true)
 	obs2 := h2.observe(true)
-	if obs2.CoreID == claim2.CoreIDAtSend {
-		t.Fatal("core id should have changed")
+	if obs2.Identity.CoreID != claim2.IdentityAtSend.CoreID {
+		t.Fatal("CoreInfo.id must survive a core restart; only wiping state resets it")
+	}
+	if obs2.Identity.CorePid == claim2.IdentityAtSend.CorePid {
+		t.Fatal("core pid must change after a core restart")
 	}
 	dec2 := runtime.Reconcile(claim2, obs2)
 	if dec2.Action != runtime.ReconcileKeepUnknown {
 		t.Fatalf("action = %s, reasons = %v", dec2.Action, dec2.Reasons)
 	}
+	if !slices.Contains(dec2.Reasons, "core_process_changed") {
+		t.Fatalf("reasons = %v", dec2.Reasons)
+	}
 	if dec2.MayResend() {
 		t.Fatal("instance change must never permit a resend")
+	}
+
+	// 状态被清空：core.id 换新，旧地址与旧记录都不可信。
+	h3 := newHarness(t)
+	claim3 := h3.claim("run-3b", []string{"claude"}, "/work/repo")
+	if err := h3.gate.Claim(claim3); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	h3.core.WipeState()
+	obs3 := h3.observe(true)
+	dec3 := runtime.Reconcile(claim3, obs3)
+	if dec3.Action != runtime.ReconcileKeepUnknown {
+		t.Fatalf("action = %s, reasons = %v", dec3.Action, dec3.Reasons)
+	}
+	if !slices.Contains(dec3.Reasons, "state_wiped_core_id_changed") {
+		t.Fatalf("reasons = %v", dec3.Reasons)
+	}
+}
+
+// attestFromHarness 模拟人工按受控核对流程写下的节点核查记录（独立证据）。
+func attestFromHarness(obs runtime.NodeObservation, claim runtime.LaunchClaim) *runtime.Attestation {
+	rec := obs.Terminals[0]
+	pid := 0
+	if rec.Pid != nil {
+		pid = *rec.Pid
+	}
+	return &runtime.Attestation{
+		Kind: runtime.AttestRunBoundToTerminal, Node: claim.Node, RunID: claim.RunID,
+		Identity: obs.Identity,
+		Address:  rec.Address, CreatedMs: rec.CreatedMs, Pid: pid,
+		VerifiedAt: time.Now(), VerifiedBy: "operator", Note: "holder 现场核对",
 	}
 }
 
@@ -415,8 +478,12 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 		t.Fatalf("run count = %d, want 1 after control restart", h.core.RunCount())
 	}
 
-	// 重启后仍可按现场核对原 Run。
+	// 重启后仍可按现场核对原 Run：先因缺独立证据保留 unknown，补上核查记录后关联。
 	obs := h.observe(true)
+	if dec := runtime.Reconcile(claim, obs); dec.Action != runtime.ReconcileKeepUnknown {
+		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+	obs.Attestation = attestFromHarness(obs, claim)
 	dec := runtime.Reconcile(claim, obs)
 	if dec.Action != runtime.ReconcileAssociate {
 		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
@@ -427,6 +494,7 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 		RequestID: "req-run-5", RunID: "run-5", Node: "node-a",
 		Phase: runtime.PhasePrepared, SendClaimed: false,
 		ClaimedAt: time.Now(),
+		SentAt:    time.Now(),
 		Argv:      []string{"codex"}, Cwd: "/work/repo2",
 		Labels: map[string]string{"luwu.run": "run-5"},
 	}
@@ -437,7 +505,7 @@ func TestControlServiceRestartNeverResends(t *testing.T) {
 		t.Fatalf("claim fresh: %v", err)
 	}
 	fresh.SendClaimed = true
-	fresh.CoreIDAtSend = h.core.ID()
+	fresh.IdentityAtSend = h.core.ProcessIdentity()
 	if _, err := restarted.StartOnce(h.ctx(), fresh, h.client.StartOnce); err != nil {
 		t.Fatalf("first send after restart: %v", err)
 	}
@@ -458,20 +526,20 @@ func TestKeepNewShellIsNotTheOriginalProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	coreID := h.core.ID()
-	before := rec.Record
+	before := runtime.ObservedTerminal{Record: rec.Record, Identity: h.core.ProcessIdentity()}
 
-	// 1) 原进程仍在：重新附加回到同一实例。
-	after, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
+	// 1) 原进程仍在，节点进程身份连续：附加回到同一实例。
+	cur, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	out := runtime.ClassifyReattach(before, coreID, after, h.core.ID(), nil)
+	out := runtime.ClassifyReattach(before,
+		runtime.ObservedTerminal{Record: cur, Identity: h.core.ProcessIdentity()}, nil)
 	if out.Kind != runtime.ReattachOriginalProcess || !out.AgentSurvived {
 		t.Fatalf("outcome = %+v", out)
 	}
 
-	// 2) keep 丢失原程序：记录仍 live，但程序已不在。
+	// 2) keep 丢失原程序：记录仍 live，但程序已不在；此时只算等待新 shell。
 	h.core.LoseProgram("t1")
 	lost, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
 	if err != nil {
@@ -480,8 +548,9 @@ func TestKeepNewShellIsNotTheOriginalProcess(t *testing.T) {
 	if lost.State != runtime.TerminalLive {
 		t.Fatalf("lost record state = %s, want live", lost.State)
 	}
-	out = runtime.ClassifyReattach(before, coreID, lost, h.core.ID(), nil)
-	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
+	out = runtime.ClassifyReattach(before,
+		runtime.ObservedTerminal{Record: lost, Identity: h.core.ProcessIdentity()}, nil)
+	if out.Kind != runtime.ReattachAwaitingShell || out.AgentSurvived {
 		t.Fatalf("after loss outcome = %+v", out)
 	}
 
@@ -491,30 +560,38 @@ func TestKeepNewShellIsNotTheOriginalProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get after restart: %v", err)
 	}
-	out = runtime.ClassifyReattach(before, coreID, shell, h.core.ID(), nil)
+	out = runtime.ClassifyReattach(before,
+		runtime.ObservedTerminal{Record: shell, Identity: h.core.ProcessIdentity()}, nil)
 	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
 		t.Fatalf("after replacement outcome = %+v", out)
 	}
-	if shell.CreatedMs == before.CreatedMs {
+	if shell.CreatedMs == before.Record.CreatedMs {
 		t.Fatal("new shell must have a different creation time in the fixture")
 	}
-	if shell.Address != before.Address {
+	if shell.Address != before.Record.Address {
 		t.Fatal("address is reused for the new shell")
 	}
 
-	// 4) 事件法：即使记录要素缺失，lost/restarted 也足以判定不是原进程。
-	evs := []runtime.Event{
+	// 4) 事件法：lost+restarted 判定新 shell；只 lost 只能算等待，不得说成已换壳。
+	id := h.core.ProcessIdentity()
+	blind := runtime.TerminalRecord{Address: "t1", State: runtime.TerminalLive}
+	blindObs := runtime.ObservedTerminal{Record: blind, Identity: id}
+	out = runtime.ClassifyReattach(blindObs, blindObs, []runtime.Event{
 		{Seq: 1, Type: runtime.EventLost, Terminal: "t1"},
 		{Seq: 2, Type: runtime.EventRestarted, Terminal: "t1"},
-	}
-	blind := runtime.TerminalRecord{Address: "t1", State: runtime.TerminalLive}
-	out = runtime.ClassifyReattach(blind, "core-1", blind, "core-1", evs)
+	})
 	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
 		t.Fatalf("event based outcome = %+v", out)
 	}
+	out = runtime.ClassifyReattach(blindObs, blindObs, []runtime.Event{
+		{Seq: 1, Type: runtime.EventLost, Terminal: "t1"},
+	})
+	if out.Kind != runtime.ReattachAwaitingShell || out.AgentSurvived {
+		t.Fatalf("lost only outcome = %+v", out)
+	}
 }
 
-// 验收 3：core 重启但 holder 仍拥有终端时，原进程仍在，只是历史可能不全。
+// 验收 3：core 重启保留程序，但 core.id 不变而 core 进程换过，因此只能按 unknown 处理。
 func TestCoreCrashKeepsProcessButMarksHistory(t *testing.T) {
 	h := newHarness(t)
 	ctx := h.ctx()
@@ -525,10 +602,8 @@ func TestCoreCrashKeepsProcessButMarksHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	coreID := h.core.ID()
-	before := rec.Record
+	before := runtime.ObservedTerminal{Record: rec.Record, Identity: h.core.ProcessIdentity()}
 
-	// core 重启并保留记录：同一 holder 仍在跑原程序。
 	h.core.RestartCore(true)
 	after, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
 	if err != nil {
@@ -537,11 +612,22 @@ func TestCoreCrashKeepsProcessButMarksHistory(t *testing.T) {
 	if after.Screen != runtime.ScreenInexact {
 		t.Fatalf("screen = %s, want inexact", after.Screen)
 	}
-	out := runtime.ClassifyReattach(before, coreID, after, h.core.ID(), nil)
+	identityAfter := h.core.ProcessIdentity()
+	if identityAfter.CoreID != before.Identity.CoreID {
+		t.Fatal("CoreInfo.id must survive a core restart")
+	}
+	if identityAfter.CorePid == before.Identity.CorePid {
+		t.Fatal("core pid must change after the restart")
+	}
+	out := runtime.ClassifyReattach(before,
+		runtime.ObservedTerminal{Record: after, Identity: identityAfter}, nil)
 	if out.Kind != runtime.ReattachUnknown {
 		t.Fatalf("outcome = %+v", out)
 	}
 	if out.AgentSurvived {
-		t.Fatal("a changed runtime instance cannot prove the agent survived")
+		t.Fatal("a changed core process cannot prove the agent survived")
+	}
+	if !out.ScreenMayBeIncomplete {
+		t.Fatal("inexact screen must be reported")
 	}
 }
