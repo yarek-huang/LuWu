@@ -221,6 +221,21 @@ func blockerCodes(review map[string]any) []string {
 	return out
 }
 
+// responseBlockerCodes lists the blocker codes carried by a refused request.
+func responseBlockerCodes(resp response) []string {
+	var out []string
+	raw, ok := resp.errorField("blockers").([]any)
+	if !ok {
+		return out
+	}
+	for _, item := range raw {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, fmt.Sprint(m["code"]))
+		}
+	}
+	return out
+}
+
 func hasBlocker(review map[string]any, code string) bool {
 	for _, got := range blockerCodes(review) {
 		if got == code {

@@ -324,11 +324,15 @@ func TestFrontendChangeInvalidatesOnlyTheReportsThatDependOnIt(t *testing.T) {
 	frontendEvidenceID := frontendEvidence.data()["evidence"].(map[string]any)["id"].(string)
 	jointEvidenceID := jointEvidence.data()["evidence"].(map[string]any)["id"].(string)
 
+	// okToken is the review token of the page a human is looking at while the
+	// frontend is still F1: it stays useful as an old page after the change.
+	var okToken string
 	h.runSub(t, "the joint verification of B1+F1 satisfies all three items", func(t *testing.T, h *harness) {
 		review := h.reviewOf(csrf, taskID)
 		if review["acceptable"] != true {
 			t.Fatalf("candidates and evidence are in place: %v", blockerCodes(review))
 		}
+		okToken = fmt.Sprint(review["review_token"])
 	})
 
 	// The frontend is reworked to F2. Registering the new frontend delivery does
@@ -391,6 +395,26 @@ func TestFrontendChangeInvalidatesOnlyTheReportsThatDependOnIt(t *testing.T) {
 		details := blockerDetails(t, review, "EVIDENCE_STALE", items["joint"])
 		if got := stringList(details["evidence_ids"]); !containsAll(got, jointEvidenceID) {
 			t.Fatalf("evidence_ids = %v", got)
+		}
+		// A page read before the change, and one read after it, are both refused
+		// at the door: staleness is a blocker, not a page state.
+		stalePage := h.submitAcceptance(csrf, taskID, h.taskRevisionOf(csrf, taskID),
+			h.reviewTokenOf(csrf, taskID), "pass", "带着过期证据通过")
+		if stalePage.status != http.StatusUnprocessableEntity {
+			t.Fatalf("stale evidence must refuse acceptance: status=%d body=%s",
+				stalePage.status, stalePage.body)
+		}
+		if stalePage.errorCode() != "EVIDENCE_STALE" {
+			t.Fatalf("error code = %s", stalePage.errorCode())
+		}
+		oldPage := h.submitAcceptance(csrf, taskID, h.taskRevisionOf(csrf, taskID),
+			okToken, "pass", "旧页面带着过期证据通过")
+		if oldPage.status != http.StatusConflict || oldPage.errorCode() != "REVIEW_STALE" {
+			t.Fatalf("an old page must be refused as stale: status=%d body=%s",
+				oldPage.status, oldPage.body)
+		}
+		if !containsAll(responseBlockerCodes(oldPage), "EVIDENCE_STALE") {
+			t.Fatalf("the refusal must name the stale evidence: %s", oldPage.body)
 		}
 		// The old report keeps its original content: only validity moved.
 		stale, err := h.rawEvidence(taskID, jointEvidenceID)
