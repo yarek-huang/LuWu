@@ -21,7 +21,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/httpapi"
+	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -62,6 +64,11 @@ type Config struct {
 	// CredentialSink receives the one time bootstrap credential. It is the
 	// trusted local terminal (stdout); it is never the log sink.
 	CredentialSink io.Writer
+
+	// NodeProbe observes a node through its runtime. Left nil, the service can
+	// only record client self-reports and says so when a probe is requested:
+	// this build has no real node transport.
+	NodeProbe nodeprobe.Probe
 }
 
 func (c Config) normalize() Config {
@@ -142,8 +149,17 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		return nil, err
 	}
 
+	blobs, err := blob.New(cfg.DataDir)
+	if err != nil {
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
 	c.api, err = httpapi.New(httpapi.Deps{
 		Store:        store,
+		NodeProbe:    cfg.NodeProbe,
+		Blobs:        blobs,
 		Logger:       cfg.Logger,
 		Now:          cfg.Now,
 		SessionTTL:   cfg.SessionTTL,

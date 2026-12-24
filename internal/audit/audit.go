@@ -36,7 +36,31 @@ const (
 	ActionProjectCreate    = "project.create"
 	ActionProjectUpdate    = "project.update"
 	ActionRepoCreate       = "repository.create"
+	ActionRepoAliasCreate  = "repository.alias_create"
 	ActionTicketIssue      = "stream.ticket_issue"
+
+	// Manual configuration of nodes, bindings, materials, bots and work.
+	ActionNodeCreate        = "node.create"
+	ActionNodeUpdate        = "node.update"
+	ActionNodeEndpointAdd   = "node.endpoint_add"
+	ActionNodeCheck         = "node.check"
+	ActionBindingCreate     = "binding.create"
+	ActionBindingConfirm    = "binding.confirm"
+	ActionMaterialCreate    = "material.create"
+	ActionMaterialVersion   = "material.version"
+	ActionMaterialAuthorize = "material.authorize"
+	ActionMaterialRevoke    = "material.revoke"
+	ActionBotCreate         = "bot.create"
+	ActionBotVersion        = "bot.version"
+	ActionBotEnable         = "bot.enable"
+	ActionTaskCreate        = "task.create"
+	ActionTaskUpdate        = "task.update"
+	ActionAssignmentCreate  = "assignment.create"
+	ActionAssignmentUpdate  = "assignment.update"
+	ActionPreflightCreate   = "preflight.create"
+	ActionDeliveryCreate    = "delivery.create"
+	ActionDeliveryReview    = "delivery.review"
+	ActionAvailabilityCheck = "availability.check"
 )
 
 // Event is one sanitized audit record. It never holds a credential.

@@ -18,6 +18,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/yarek-huang/LuWu/internal/blob"
+	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -52,6 +54,12 @@ type Deps struct {
 	SessionTTL time.Duration
 	IdleTTL    time.Duration
 	TicketTTL  time.Duration
+	// NodeProbe observes a node through its runtime. It is the only source of
+	// trusted node facts: a build with no probe wired in can record client
+	// self-reports only, and those are never treated as evidence.
+	NodeProbe nodeprobe.Probe
+	// Blobs stores material content and rendered context snapshots locally.
+	Blobs *blob.Store
 	// AllowedHosts are extra Host values accepted besides loopback names.
 	AllowedHosts []string
 	// AllowedOrigins are extra exact Origin values accepted besides the

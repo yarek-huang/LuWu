@@ -22,6 +22,50 @@ func (s *Server) routes(rt *router) {
 	rt.handle("PATCH /api/v1/projects/{id}", s.handleRenameProject)
 	rt.handle("GET /api/v1/projects/{id}/repositories", s.handleListRepositories)
 	rt.handle("POST /api/v1/projects/{id}/repositories", s.handleCreateRepository)
+	rt.handle("POST /api/v1/projects/{id}/repositories/{repoID}/aliases", s.handleCreateRepositoryAlias)
+
+	// Nodes and their entry points. A node check either observes the node
+	// (trusted) or records a client self report (never proof).
+	rt.handle("GET /api/v1/nodes", s.handleListNode)
+	rt.handle("POST /api/v1/nodes", s.handleCreateNode)
+	rt.handle("GET /api/v1/nodes/{id}", s.handleGetNode)
+	rt.handle("PATCH /api/v1/nodes/{id}", s.handleUpdateNode)
+	rt.handle("POST /api/v1/nodes/{id}/endpoints", s.handleAddNodeEndpoint)
+	rt.handle("POST /api/v1/nodes/{id}/checks", s.handleNodeCheck)
+	rt.handle("GET /api/v1/nodes/{id}/capabilities", s.handleListNodeCapabilities)
+
+	// Manual project configuration: bindings, materials, bots.
+	rt.handle("GET /api/v1/projects/{id}/bindings", s.handleListBindings)
+	rt.handle("POST /api/v1/projects/{id}/bindings", s.handleCreateBinding)
+	rt.handle("POST /api/v1/bindings/{id}/confirmation", s.handleConfirmBinding)
+	rt.handle("GET /api/v1/projects/{id}/materials", s.handleListMaterials)
+	rt.handle("POST /api/v1/projects/{id}/materials", s.handleCreateMaterial)
+	rt.handle("POST /api/v1/materials/{id}/versions", s.handleCreateMaterialVersion)
+	rt.handle("POST /api/v1/materials/{id}/versions/{revision}/authorization", s.handleMaterialAuthorization)
+	rt.handle("GET /api/v1/projects/{id}/bots", s.handleListBots)
+	rt.handle("POST /api/v1/projects/{id}/bots", s.handleCreateBot)
+	rt.handle("GET /api/v1/bots/{id}", s.handleGetBot)
+	rt.handle("PATCH /api/v1/bots/{id}", s.handleUpdateBot)
+	rt.handle("POST /api/v1/bots/{id}/versions", s.handleCreateBotVersion)
+
+	// Tasks, assignments and the deliveries a prerequisite depends on.
+	rt.handle("GET /api/v1/projects/{id}/tasks", s.handleListTasks)
+	rt.handle("POST /api/v1/projects/{id}/tasks", s.handleCreateTask)
+	rt.handle("GET /api/v1/tasks/{id}", s.handleGetTask)
+	rt.handle("PATCH /api/v1/tasks/{id}", s.handleUpdateTask)
+	rt.handle("POST /api/v1/tasks/{id}/assignments", s.handleCreateAssignment)
+	rt.handle("GET /api/v1/assignments/{id}", s.handleGetAssignment)
+	rt.handle("PATCH /api/v1/assignments/{id}", s.handleUpdateAssignment)
+	rt.handle("POST /api/v1/assignments/{id}/deliveries", s.handleCreateDelivery)
+	rt.handle("POST /api/v1/deliveries/{id}/reviews", s.handleDeliveryReview)
+	rt.handle("POST /api/v1/deliveries/{id}/availability-checks", s.handleAvailabilityCheck)
+
+	// Context preflight: a preview and a confirmation credential. There is
+	// deliberately no dispatch endpoint here: readiness only reminds the user
+	// and starting always needs an explicit confirmation.
+	rt.handle("POST /api/v1/assignments/{id}/preflights", s.handleCreatePreflight)
+	rt.handle("GET /api/v1/assignments/{id}/readiness", s.handleAssignmentReadiness)
+	rt.handle("GET /api/v1/preflights/{id}", s.handleGetPreflight)
 
 	// Event stream and its single use WebSocket ticket.
 	rt.handle("GET /api/v1/events", s.handleEvents)
