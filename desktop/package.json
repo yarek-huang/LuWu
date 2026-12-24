@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "LuWu 桌面端：只承载同源 Go 控制服务的根页面，不启动服务、不暴露 Node 与 IPC",
+  "homepage": "https://github.com/yarek-huang/LuWu",
   "main": "src/main.js",
   "license": "MIT",
   "scripts": {
@@ -58,6 +59,7 @@
     },
     "linux": {
       "category": "Development",
+      "maintainer": "LuWu contributors <yarek-huang@users.noreply.github.com>",
       "target": [
         {
           "target": "dir",

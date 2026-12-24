@@ -44,6 +44,12 @@
 工具链：Node 22（`22` → 取最新的 22.x）、Go 1.26.x。`GOTOOLCHAIN=local` 写死，不允许
 `go` 命令自行去下载别的工具链——装了哪个版本就用哪个版本，缺版本直接失败。
 
+`actions/*` 一律**钉到精确版本**（`actions/checkout@v7.0.1`、`actions/setup-node@v7.2.0`、
+`actions/setup-go@v7.1.0`、`actions/upload-artifact@v7.0.2`、`actions/download-artifact@v8.0.2`），
+不跟浮动大版本：旧大版本的 `checkout` 会把 `github.sha` 原样丢给 `git fetch`，在 SHA-256
+对象格式的仓库上直接报 `couldn't find remote ref`，所有作业第一步就全挂。大版本不是稳定
+契约，改动集中在三处 `uses:`，升级就是各改一行。
+
 ## 4. 锁文件与 npm 源
 
 `web/package-lock.json` 与 `desktop/package-lock.json` 的 `resolved` 都指向
@@ -160,11 +166,13 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 
 ```bash
 gh release view "$TAG" --repo "$GITHUB_REPOSITORY"   # 已存在（含草稿）→ 直接失败
-gh release create "$TAG" --draft --title ... --notes-file notes.md release/*
+gh release create "$TAG" --draft --verify-tag --title ... --notes-file notes.md release/*
 ```
 
 - **永远草稿**：`--draft` 写死，脚本里没有 `gh release edit`、没有 `--latest`，全仓也没有
   任何把草稿改成公开的命令。是否公开由人决定。
+- **只认已有标签**：`--verify-tag` 写死，标签不存在时 `gh` 自己就失败，不会顺手造一个标签
+  出来；标签只由人推。
 - **绝不覆盖**：先 `gh release view` 查同名 Release，存在就 `exit 1`；没有 `--clobber`、
   没有 `gh release delete`，不会删了重来，也不会改已有草稿的内容。
 - 只有 `verify`、`build` 都成功才会跑到这一步（`needs: [verify, build]`）。
@@ -192,8 +200,8 @@ go run github.com/rhysd/actionlint/cmd/actionlint@latest
 ```
 
 `internal/ci` 里断言的是本文档写下的每一条硬约束：触发条件不双跑、顶层只读、只有发布
-作业能写、`--publish never` 与签名变量清空、`run` 步骤里没有表达式插值、只钉官方 action
-与三个标准运行器、矩阵与产物清单一致、文档在位。
+作业能写、`--publish never` 与签名变量清空、`run` 步骤里没有表达式插值、只钉官方 action 到精确版本、
+只用三个标准运行器、矩阵与产物清单一致、文档在位。
 
 ## 11. 未在本轮验证的部分
 

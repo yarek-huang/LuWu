@@ -11,6 +11,7 @@ package ci
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -329,6 +330,7 @@ func TestReleaseWorkflowOnlyCreatesADraft(t *testing.T) {
 	mustContain(t, "release.yml 的 release 作业", release,
 		"contents: write",
 		"--draft",
+		"--verify-tag",
 		"needs:",
 		"sha256sum -c --strict SHA256SUMS",
 	)
@@ -400,9 +402,16 @@ func TestNoEventInputIsInterpolatedIntoAShell(t *testing.T) {
 	}
 }
 
-// Only first-party actions, pinned to a major version; plus this repository's
+// Only first-party actions, pinned to an exact version; plus this repository's
 // own reusable workflows. No third-party action may enter the pipeline.
-func TestOnlyFirstPartyActionsPinnedToAMajor(t *testing.T) {
+//
+// The pin is exact (vX.Y.Z), not a floating major: the old major line of
+// actions/checkout handed `github.sha` to `git fetch` verbatim, which a
+// SHA-256 object-format repository rejects with "couldn't find remote ref" —
+// every job failed on its first step. A major tag is not a stable contract, so
+// each action names the exact version that is known to work.
+func TestOnlyFirstPartyActionsPinnedToAnExactVersion(t *testing.T) {
+	exactVersion := regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
 	for _, name := range []string{"ci", "build", "release"} {
 		for _, line := range strings.Split(workflow(t, name), "\n") {
 			trimmed := strings.TrimSpace(line)
@@ -421,8 +430,8 @@ func TestOnlyFirstPartyActionsPinnedToAMajor(t *testing.T) {
 				t.Errorf("%s.yml 使用了非官方 action：%s", name, ref)
 				continue
 			}
-			if !strings.HasPrefix(version, "v") || strings.Contains(version, ".") {
-				t.Errorf("%s.yml 的 %s 没有钉在大版本上：%s", name, action, ref)
+			if !exactVersion.MatchString(version) {
+				t.Errorf("%s.yml 的 %s 没有钉到精确版本（应为 vMAJOR.MINOR.PATCH）：%s", name, action, ref)
 			}
 		}
 	}

@@ -82,6 +82,11 @@ test('打包配置只产未签名的目录产物，不发布', () => {
   assert.equal(build.mac.hardenedRuntime, false);
   assert.equal(build.mac.gatekeeperAssess, false);
   assert.equal(build.win.signAndEditExecutable, false);
+
+  // Linux deb 的必需元数据：homepage 指向仓库，maintainer 用贡献者名义加 noreply 邮箱，
+  // 不放任何个人真实邮箱——缺这两项 electron-builder 直接拒绝出 deb。
+  assert.equal(pkg.homepage, 'https://github.com/yarek-huang/LuWu');
+  assert.equal(build.linux.maintainer, 'LuWu contributors <yarek-huang@users.noreply.github.com>');
   for (const key of ['certificateFile', 'certificateSubjectName', 'signingHashAlgorithms', 'notarize']) {
     assert.equal(build.mac[key], undefined, `不应配置签名相关字段 ${key}`);
   }
