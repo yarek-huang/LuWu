@@ -42,9 +42,14 @@ const (
 	BlockerPrerequisiteUnmet   = "PREREQUISITE_UNSATISFIED"
 	BlockerDependencyCycle     = "DEPENDENCY_CYCLE"
 	BlockerSensitiveMaterial   = "SENSITIVE_MATERIAL_UNAUTHORIZED"
-	BlockerRequiredOverBudget  = "REQUIRED_INPUT_OVER_BUDGET"
-	BlockerMaterialUnreadable  = "MATERIAL_CONTENT_UNREADABLE"
-	BlockerBaselineInvalid     = "BASELINE_INVALID"
+	// BlockerMaterialNotAuthorized is a material the caller may not read at
+	// all. A sensitive material carries its own code; this one is the same
+	// refusal for a material that is not marked sensitive but was still not
+	// authorised, so the renderer never has a reason to include a body.
+	BlockerMaterialNotAuthorized = "MATERIAL_NOT_AUTHORIZED"
+	BlockerRequiredOverBudget    = "REQUIRED_INPUT_OVER_BUDGET"
+	BlockerMaterialUnreadable    = "MATERIAL_CONTENT_UNREADABLE"
+	BlockerBaselineInvalid       = "BASELINE_INVALID"
 )
 
 // Warning codes. A warning is displayed and recorded, it does not block.

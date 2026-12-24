@@ -613,20 +613,35 @@ func assembleMaterials(in Input, plan *Plan, cfg BudgetConfig) (
 				budget.OverByBytes = shortfall
 			}
 		}
-		if m.Sensitivity == "sensitive" && !m.Authorized {
+		if !m.Authorized {
+			// Authorisation is the gate, and it is structural: the flag is
+			// read, no body is compared with anything. Bytes that reached this
+			// input without an authorisation are dropped here, so the renderer
+			// cannot put them in the document either, and the omission and the
+			// blocker say so.
+			m.Content = nil
+			m.ContentErr = ""
 			sec.OmissionReason = OmitUnauthorized
+			code, message, impact := BlockerMaterialNotAuthorized,
+				"材料未获授权读入，内容未进入上下文", "材料未获授权，内容未读入上下文"
+			if m.Sensitivity == "sensitive" {
+				code, message, impact = BlockerSensitiveMaterial,
+					"敏感材料需要用户明确授权才能读入", "敏感材料未获授权，内容未读入上下文"
+			}
 			omissions = append(omissions, Omission{
 				MaterialID: m.MaterialID, Name: m.Name, Revision: m.Revision,
 				Required: m.Required, Reason: OmitUnauthorized, ByteSize: m.ByteSize,
-				Impact: "敏感材料未获授权，内容未读入上下文",
+				Impact: impact,
 			})
-			plan.addBlocker(BlockerSensitiveMaterial, "敏感材料需要用户明确授权才能读入",
+			plan.addBlocker(code, message,
 				map[string]any{
 					"material_id": m.MaterialID, "revision": m.Revision,
 					"name": m.Name, "required": m.Required,
 				})
 			materials = append(materials, sec)
-			sensitive = append(sensitive, sec)
+			if m.Sensitivity == "sensitive" {
+				sensitive = append(sensitive, sec)
+			}
 			continue
 		}
 		if len(m.Content) == 0 && m.ByteSize > 0 || m.ContentErr != "" {

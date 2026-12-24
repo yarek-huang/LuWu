@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -334,6 +333,13 @@ func blockerCodes(blockers []preflight.Blocker) []string {
 // any mismatch aborts the surrounding transaction, so a snapshot that does not
 // describe what the user was shown is not persisted. A failed store is an
 // error, not a silently missing context (§7.1).
+//
+// Nothing here reads a material body back. Whether an unauthorised material
+// stayed out of the document is decided where it is decided in the first
+// place: the authorisation flag at the entry (resolveMaterials never opens an
+// unauthorised object) and the same flag at assembly (preflight.Build skips
+// it). Only the recorded decisions are cross-checked, so a document that
+// legitimately repeats the words of a secret is not mistaken for a leak.
 func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.Snapshot, rows []sqlite.SnapshotMaterial) *apiError {
 	record := sqlite.InputSnapshot{
 		ID: snap.ID, ProjectID: snap.ProjectID, TaskID: snap.TaskID,
@@ -355,7 +361,7 @@ func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.S
 			"渲染上下文摘要与快照不一致，预检未记录").
 			with("expected_digest", snap.RenderedDigest).with("actual_digest", digest)
 	}
-	if apiErr := s.refuseUnauthorizedLeak(rendered, rows); apiErr != nil {
+	if apiErr := refuseContradictoryRows(rows); apiErr != nil {
 		return apiErr
 	}
 	if s.deps.Blobs == nil {
@@ -387,33 +393,26 @@ func (s *Server) storeSnapshot(ctx context.Context, tx *sql.Tx, snap preflight.S
 	return nil
 }
 
-// refuseUnauthorizedLeak reads back every material the snapshot records as
-// unauthorised and refuses the write if its content appears in the rendered
-// document. The renderer already skips those materials; this is the check
-// right before the context is archived, so a regression cannot produce a
-// snapshot that carries a secret nobody authorised.
-func (s *Server) refuseUnauthorizedLeak(rendered []byte, rows []sqlite.SnapshotMaterial) *apiError {
-	if s.deps.Blobs == nil {
-		return nil
-	}
+// refuseContradictoryRows checks the recorded material decisions for
+// contradictions instead of comparing text.
+//
+// The renderer decides by the structured authorisation flag: an unauthorised
+// material is never read in (resolveMaterials does not call the blob store for
+// it) and never rendered (preflight.Build skips it). There is no need to read a
+// material back to look for its body inside the document — a body that happens
+// to read like a legitimate line of the plan is not evidence of a leak, and an
+// unreadable object is not evidence of anything either. What is worth refusing
+// is a snapshot whose own rows say a material was rendered although it was
+// never authorised: that is a decision contradicting itself, and it is visible
+// without touching any content.
+func refuseContradictoryRows(rows []sqlite.SnapshotMaterial) *apiError {
 	for _, row := range rows {
-		if row.Authorized || row.BlobRef == "" {
+		if !row.Included || row.Authorized {
 			continue
 		}
-		content, err := s.deps.Blobs.GetByRef(row.BlobRef)
-		if err != nil {
-			if errors.Is(err, blob.ErrNotFound) || errors.Is(err, blob.ErrBadReference) {
-				// Nothing readable to compare against, so nothing can leak.
-				continue
-			}
-			return newError(http.StatusServiceUnavailable, CodeMaterialUnavailable,
-				"无法核对未授权材料的内容，预检未记录")
-		}
-		if len(content) > 0 && bytes.Contains(rendered, content) {
-			return newError(http.StatusInternalServerError, CodeInternal,
-				"未授权材料的内容出现在渲染上下文中，预检未记录").
-				with("material_id", row.MaterialID).with("revision", row.MaterialRevision)
-		}
+		return newError(http.StatusInternalServerError, CodeInternal,
+			"快照记入了一份未获授权材料的正文，预检未记录").
+			with("material_id", row.MaterialID).with("revision", row.MaterialRevision)
 	}
 	return nil
 }
@@ -688,8 +687,15 @@ func (s *Server) resolveBaseline(req *baselineRequest, binding *preflight.Bindin
 }
 
 // resolveMaterials collects the material selection of a bot version plus the
-// materials a required acceptance item names. Sensitive content is only read
-// when the exact version has a live authorisation.
+// materials a required acceptance item names.
+//
+// This is the one place where a material body is read in, and it reads one
+// only when the authorisation the store records for that exact version is
+// live: an unauthorised material reaches the plan as a name, a revision and a
+// digest, and the blob store is not asked for it at all. Because of that, an
+// unauthorised body that happens to be missing or unreadable cannot change the
+// verdict — it is neither a read error nor a reason to block, it is simply not
+// opened.
 func (s *Server) resolveMaterials(ctx context.Context, q sqlite.Querier, projectID string, version *sqlite.BotVersion, config preflight.BotConfig, items []preflight.AcceptanceInput) ([]preflight.MaterialInput, *apiError) {
 	type selection struct {
 		required bool
@@ -765,6 +771,8 @@ func (s *Server) resolveMaterials(ctx context.Context, q sqlite.Querier, project
 				input.Content = content
 			}
 		}
+		// Not authorised: no body is fetched, so no body can travel on from
+		// here. The input keeps the id, the revision, the size and the digest.
 		out = append(out, input)
 	}
 	return out, nil
