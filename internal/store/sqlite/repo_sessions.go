@@ -207,6 +207,17 @@ func (s *Store) InsertTicket(ctx context.Context, q Querier, t Ticket) error {
 
 // TicketByHash resolves a presented ticket.
 func (s *Store) TicketByHash(ctx context.Context, q Querier, hash []byte) (*Ticket, error) {
+	return s.ticketWhere(ctx, q, "ticket_hash = ?", hash)
+}
+
+// TicketByID loads one ticket row. A replay of a ticket request reads it to
+// tell a still live ticket from one that was consumed or has expired.
+func (s *Store) TicketByID(ctx context.Context, q Querier, id string) (*Ticket, error) {
+	return s.ticketWhere(ctx, q, "id = ?", id)
+}
+
+// ticketWhere is the shared single row read of ws_tickets.
+func (s *Store) ticketWhere(ctx context.Context, q Querier, where string, arg any) (*Ticket, error) {
 	var (
 		t        Ticket
 		target   sql.NullString
@@ -214,7 +225,7 @@ func (s *Store) TicketByHash(ctx context.Context, q Querier, hash []byte) (*Tick
 	)
 	err := q.QueryRowContext(ctx,
 		`SELECT id, browser_session_id, kind, target_id, ticket_hash, created_at, expires_at, consumed_at
-		   FROM ws_tickets WHERE ticket_hash = ?`, hash).
+		   FROM ws_tickets WHERE `+where, arg).
 		Scan(&t.ID, &t.BrowserSessionID, &t.Kind, &target, &t.Hash, &t.CreatedAt, &t.ExpiresAt, &consumed)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

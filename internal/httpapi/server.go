@@ -69,10 +69,18 @@ type Deps struct {
 type Server struct {
 	deps Deps
 	h    http.Handler
+	// key binds the credentials of this instance; it never leaves memory.
+	key instanceKey
 }
 
-// New builds the HTTP entry.
-func New(deps Deps) *Server {
+// New builds the HTTP entry. Every instance gets its own credential key, so a
+// restarted service does not accept the sessions or tickets of the previous
+// one (see instanceKey).
+func New(deps Deps) (*Server, error) {
+	key, err := newInstanceKey()
+	if err != nil {
+		return nil, err
+	}
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
@@ -94,9 +102,9 @@ func New(deps Deps) *Server {
 	if deps.StreamPoll <= 0 {
 		deps.StreamPoll = defaultStreamPoll
 	}
-	s := &Server{deps: deps}
+	s := &Server{deps: deps, key: key}
 	s.h = s.buildHandler()
-	return s
+	return s, nil
 }
 
 // Handler returns the composed handler.

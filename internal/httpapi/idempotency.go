@@ -19,6 +19,9 @@ import (
 // idemConflict is the internal signal for "same key, different request".
 var idemConflict = errors.New("httpapi: idempotency key reused with a different request")
 
+// errStoredResultCorrupt means an idempotency record could not be decoded.
+var errStoredResultCorrupt = errors.New("httpapi: stored idempotency result cannot be decoded")
+
 // idemRequest describes the identity of one idempotent operation.
 type idemRequest struct {
 	// operation names the action. It is stored as is, so an operation whose
@@ -29,6 +32,12 @@ type idemRequest struct {
 	// segment), empty for collection level actions. It is part of the request
 	// digest: the same key aimed at another object is another request.
 	target string
+	// reissue, when set, lets an operation whose result carries a one time
+	// credential rebuild that credential on a replay. It runs inside the same
+	// write transaction as the record lookup, so what it observes about the
+	// credential (still live, not spent) and what the record holds agree. It
+	// reports ok=false to fall back to the stored, credential free form.
+	reissue func(ctx context.Context, tx *sql.Tx, saved storedResult) (data any, ok bool, err error)
 }
 
 // idemInput is what the operation body receives about the request envelope.
@@ -87,9 +96,10 @@ func (s *Server) runIdempotent(
 	now := s.nowMS()
 
 	var (
-		stored     sqlite.OperationRequest
 		outcome    result
 		replayOnly bool
+		replay     result
+		replayID   string
 	)
 
 	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -98,8 +108,22 @@ func (s *Server) runIdempotent(
 			if existing.PayloadDigest != digest {
 				return idemConflict
 			}
-			stored = *existing
+			var saved storedResult
+			if uerr := json.Unmarshal([]byte(existing.ResultJSON), &saved); uerr != nil {
+				return errStoredResultCorrupt
+			}
 			replayOnly = true
+			replay = result{status: int(existing.Status), data: saved.Data, revision: saved.Revision}
+			replayID = saved.RequestID
+			if req.reissue != nil {
+				data, ok, rerr := req.reissue(ctx, tx, saved)
+				if rerr != nil {
+					return rerr
+				}
+				if ok {
+					replay.data = data
+				}
+			}
 			return nil
 		}
 		if !errors.Is(err, sqlite.ErrNotFound) {
@@ -147,11 +171,13 @@ func (s *Server) runIdempotent(
 		if err := s.deps.Store.InsertOperationRequest(ctx, tx, record); err != nil {
 			return err
 		}
-		stored = record
 		return nil
 	})
 
 	switch {
+	case errors.Is(err, errStoredResultCorrupt):
+		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "幂等记录无法解码"))
+		return
 	case errors.Is(err, idemConflict):
 		writeError(w, r, newError(http.StatusConflict, CodeIdempotencyConflict,
 			"同一 Idempotency-Key 被用于不同的目标、版本或参数").
@@ -171,20 +197,9 @@ func (s *Server) runIdempotent(
 		s.writeResult(w, r, outcome, false)
 		return
 	}
-
-	var saved storedResult
-	if err := json.Unmarshal([]byte(stored.ResultJSON), &saved); err != nil {
-		writeError(w, r, newError(http.StatusInternalServerError, CodeInternal, "幂等记录无法解码"))
-		return
-	}
-	replay := result{
-		status:   int(stored.Status),
-		data:     saved.Data,
-		revision: saved.Revision,
-	}
 	// The replayed body keeps the original request id so a retry really returns
 	// the first result; the transport status becomes 200 plus the replay flag.
-	s.writeReplay(w, r, replay, saved.RequestID)
+	s.writeReplay(w, r, replay, replayID)
 }
 
 // writeReplay renders a stored result. The body keeps the original request_id.

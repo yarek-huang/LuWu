@@ -579,8 +579,10 @@ func TestTicketIssueNeverStoresOrReplaysTheCredential(t *testing.T) {
 		t.Fatalf("ticket rows = %d, want 1", ticketRows)
 	}
 
-	// A same session retry replays: same ticket id, same expiry, no second
-	// ticket row, and no credential in the answer.
+	// A same session retry replays the same live ticket: same ticket id, same
+	// expiry and the same credential, because the credential is derived from
+	// the instance key instead of being read back from a stored copy. No second
+	// ticket row appears.
 	replay := h.do(http.MethodPost, "/api/v1/streams/tickets", map[string]string{"kind": "events"},
 		h.writeHeaders(csrf, key))
 	if replay.status != http.StatusOK {
@@ -593,9 +595,11 @@ func TestTicketIssueNeverStoresOrReplaysTheCredential(t *testing.T) {
 	if got, _ := replayView["ticket_id"].(string); got != ticketID {
 		t.Errorf("replay ticket_id = %q, want the original %q", got, ticketID)
 	}
-	if _, present := replayView["ticket"]; present {
-		t.Errorf("a replay handed the one time credential out again: %s", replay.body)
+	if got, _ := replayView["ticket"].(string); got != plain {
+		t.Errorf("replay ticket = %q, want the same live ticket %q", got, plain)
 	}
+	// The reissued value is still not stored anywhere.
+	assertNotOnDisk(t, h, plain, "the plaintext WS ticket after a replay")
 	if err := h.ctrl.Store().Read().QueryRowContext(context.Background(),
 		`SELECT count(*) FROM ws_tickets`).Scan(&ticketRows); err != nil {
 		t.Fatalf("count tickets: %v", err)

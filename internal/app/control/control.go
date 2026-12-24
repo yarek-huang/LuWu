@@ -142,7 +142,7 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		return nil, err
 	}
 
-	c.api = httpapi.New(httpapi.Deps{
+	c.api, err = httpapi.New(httpapi.Deps{
 		Store:        store,
 		Logger:       cfg.Logger,
 		Now:          cfg.Now,
@@ -155,6 +155,11 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		AllowedOrigins: cfg.AllowedOrigins,
 		Version:        Version,
 	})
+	if err != nil {
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
 	// The credential goes to the trusted terminal, never to the log.
 	fmt.Fprintf(cfg.CredentialSink, "LuWu 控制服务已就绪 数据目录=%s 模式=%s 安装=%s\n",
 		cfg.DataDir, c.installation.Mode, c.installation.ID)
