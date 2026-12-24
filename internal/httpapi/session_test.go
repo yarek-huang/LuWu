@@ -483,10 +483,14 @@ func TestWSTicketIsSingleUse(t *testing.T) {
 	}
 	conn2.CloseNow()
 
-	// Terminal tickets need a Run, which is out of scope here.
+	// A terminal ticket is bound to a session of a terminal source. This build
+	// wires no source, so the request is refused outright rather than handing
+	// out a ticket for a terminal that does not exist (#20 changed this from
+	// "needs a Run" to "no terminal runtime wired", which is the same refusal
+	// seen from the ticket endpoint).
 	ticketResp := h.do(http.MethodPost, "/api/v1/streams/tickets", map[string]string{"kind": "terminal"},
 		h.writeHeaders(csrf, "key-ws-terminal"))
-	if ticketResp.status != http.StatusUnprocessableEntity || ticketResp.errorCode() != httpapi.CodeUnsupportedStreamTarget {
+	if ticketResp.status != http.StatusServiceUnavailable || ticketResp.errorCode() != httpapi.CodeTerminalUnavailable {
 		t.Errorf("terminal ticket: status=%d code=%q", ticketResp.status, ticketResp.errorCode())
 	}
 }

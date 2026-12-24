@@ -56,6 +56,7 @@ const (
 	MsgAutoInput = "automatic_input"
 	MsgResize    = "resize"
 	MsgFocus     = "focus"
+	MsgInterrupt = "interrupt"
 )
 
 // Attachment modes.

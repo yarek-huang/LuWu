@@ -72,6 +72,21 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/streams/tickets", s.handleIssueTicket)
 	rt.handle("GET /api/v1/events/ws", s.handleEventsWS)
 
+	// Terminal stream. Registered after the event stream: the browser
+	// attaches over a ticket gated WebSocket, starts read-only, and needs an
+	// explicit control grant to write. The inbox reads the pending blockers
+	// and the four kinds of fact of the sessions they sit on.
+	rt.handle("GET /api/v1/terminals/ws", s.handleTerminalWS)
+	rt.handle("GET /api/v1/terminal-sessions", s.handleListTerminalSessions)
+	rt.handle("GET /api/v1/terminal-sessions/{id}", s.handleGetTerminalSession)
+	rt.handle("GET /api/v1/terminal-sessions/{id}/facts", s.handleTerminalFacts)
+	rt.handle("GET /api/v1/terminal-sessions/{id}/blocks", s.handleTerminalBlocks)
+	rt.handle("POST /api/v1/terminal-sessions/{id}/blocks/{blockID}/read", s.handleReadBlock)
+	rt.handle("POST /api/v1/terminal-sessions/{id}/blocks/{blockID}/resolve", s.handleResolveBlock)
+	rt.handle("POST /api/v1/terminal-sessions/{id}/control", s.handleTakeControl)
+	rt.handle("DELETE /api/v1/terminal-sessions/{id}/control", s.handleReleaseControl)
+	rt.handle("GET /api/v1/inbox", s.handleInbox)
+
 	// Recovery mode exit.
 	rt.handle("POST /api/v1/control/activation", s.handleActivate)
 

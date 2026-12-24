@@ -218,6 +218,32 @@ func (b *Bridge) Close() {
 // nowMS is the bridge clock in UTC milliseconds.
 func (b *Bridge) nowMS() int64 { return b.opt.Now().UTC().UnixMilli() }
 
+// AttachmentByConnection finds a live attachment by its connection id. The
+// control endpoints address a connection, and a connection that just died is
+// simply not found: authority never outlives the connection that held it.
+func (b *Bridge) AttachmentByConnection(connectionID string) (*Attachment, bool) {
+	if !b.SourceWired() || connectionID == "" {
+		return nil, false
+	}
+	b.mu.Lock()
+	sessions := make([]*session, 0, len(b.sessions))
+	for _, s := range b.sessions {
+		sessions = append(sessions, s)
+	}
+	b.mu.Unlock()
+	for _, s := range sessions {
+		s.mu.Lock()
+		for a := range s.subs {
+			if a.id == connectionID {
+				s.mu.Unlock()
+				return a, true
+			}
+		}
+		s.mu.Unlock()
+	}
+	return nil, false
+}
+
 // SessionView is the API shape of one terminal session: what the source offers,
 // the four kinds of facts and the pending blocks.
 type SessionView struct {

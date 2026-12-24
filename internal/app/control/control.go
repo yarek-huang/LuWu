@@ -25,6 +25,7 @@ import (
 	"github.com/yarek-huang/LuWu/internal/httpapi"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
+	"github.com/yarek-huang/LuWu/internal/terminal"
 )
 
 // Version identifies this build in health reports and backup manifests.
@@ -69,6 +70,15 @@ type Config struct {
 	// only record client self-reports and says so when a probe is requested:
 	// this build has no real node transport.
 	NodeProbe nodeprobe.Probe
+
+	// TerminalSource is the node side of the browser terminal stream. Left nil
+	// (the default in this build) every terminal endpoint is refused instead of
+	// fabricating a terminal: only a simulated source is ever wired in for L1,
+	// never a real hc runtime or a coding CLI.
+	TerminalSource terminal.Source
+	// TerminalOptions tunes the terminal bridge (flow control bounds, control
+	// TTL). Zero values fall back to the §6.2 defaults.
+	TerminalOptions terminal.Options
 }
 
 func (c Config) normalize() Config {
@@ -95,6 +105,7 @@ func (c Config) normalize() Config {
 type Control struct {
 	cfg             Config
 	store           *sqlite.Store
+	terminals       *terminal.Bridge
 	lock            *sqlite.DirLock
 	api             *httpapi.Server
 	installation    sqlite.Installation
@@ -156,9 +167,30 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		return nil, err
 	}
 
+	if cfg.TerminalSource != nil {
+		termOpts := cfg.TerminalOptions
+		termOpts.Logger = cfg.Logger
+		if termOpts.Now == nil {
+			termOpts.Now = cfg.Now
+		}
+		if termOpts.Writable == nil {
+			// The control service itself must be writable: a copy running in
+			// read-only recovery mode grants no input authority.
+			termOpts.Writable = func() bool {
+				inst, err := store.Installation(context.Background(), store.Read())
+				if err != nil {
+					return false
+				}
+				return inst.Mode == sqlite.ModeActive
+			}
+		}
+		c.terminals = terminal.NewBridge(store, cfg.TerminalSource, termOpts)
+	}
+
 	c.api, err = httpapi.New(httpapi.Deps{
 		Store:        store,
 		NodeProbe:    cfg.NodeProbe,
+		Terminals:    c.terminals,
 		Blobs:        blobs,
 		Logger:       cfg.Logger,
 		Now:          cfg.Now,
@@ -254,6 +286,11 @@ func (c *Control) Close() error {
 	}
 	c.closed = true
 	var first error
+	if c.terminals != nil {
+		// Detaching every terminal connection comes first: no input frame may
+		// outlive the store it would be recorded in.
+		c.terminals.Close()
+	}
 	if c.store != nil {
 		if err := c.store.Close(); err != nil {
 			first = err

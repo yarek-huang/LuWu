@@ -87,8 +87,14 @@ const (
 	EndBridgeClosed   = "bridge_closed"
 )
 
-// AttachmentID returns the connection id of this attachment.
+// ID returns the connection id of this attachment.
 func (a *Attachment) ID() string { return a.id }
+
+// SessionID returns the terminal session this connection is attached to.
+func (a *Attachment) SessionID() string { return a.ses.id }
+
+// BrowserSessionID returns the browser session that opened this connection.
+func (a *Attachment) BrowserSessionID() string { return a.bsec }
 
 // StreamEpoch returns the terminal incarnation this attachment is bound to.
 func (a *Attachment) StreamEpoch() uint64 { return a.streamEpoch }

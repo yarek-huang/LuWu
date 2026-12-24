@@ -21,6 +21,7 @@ import (
 	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
+	"github.com/yarek-huang/LuWu/internal/terminal"
 )
 
 // Header and cookie names used by the browser contract.
@@ -60,6 +61,9 @@ type Deps struct {
 	NodeProbe nodeprobe.Probe
 	// Blobs stores material content and rendered context snapshots locally.
 	Blobs *blob.Store
+	// Terminals is the browser terminal bridge. Left nil, every terminal
+	// endpoint is refused: this build has no terminal source wired in.
+	Terminals *terminal.Bridge
 	// AllowedHosts are extra Host values accepted besides loopback names.
 	AllowedHosts []string
 	// AllowedOrigins are extra exact Origin values accepted besides the

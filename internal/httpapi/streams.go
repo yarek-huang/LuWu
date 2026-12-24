@@ -30,6 +30,10 @@ const EventsPath = "/api/v1/events/ws"
 
 type ticketRequest struct {
 	Kind string `json:"kind"`
+	// SessionID is the terminal session a terminal stream ticket is bound to.
+	// Its presence is checked again in the handshake, so a ticket for one
+	// session cannot open another.
+	SessionID string `json:"session_id"`
 }
 
 type ticketView struct {
@@ -97,12 +101,30 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 		// but only while that ticket is still live for this very session.
 		reissue: s.reissueTicket(sc.session.ID),
 	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+		var target *string
+		path := EventsPath
 		switch kind {
 		case StreamEvents:
 		case StreamTerminal:
-			// Terminal tickets bind to a Run; runs are not part of this slice.
-			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
-				"终端流转 ticket 需要 Run 对象，尚未提供").with("kind", kind)
+			// A terminal ticket is bound to one session of the wired terminal
+			// source. With no source wired the request is refused before the
+			// body is even looked at: this build has no terminal runtime, and it
+			// says so instead of handing out a ticket for a terminal that does
+			// not exist.
+			bridge, apiErr := s.terminalBridgeOrError()
+			if apiErr != nil {
+				return result{}, apiErr
+			}
+			sessionID := strings.TrimSpace(req.SessionID)
+			if sessionID == "" {
+				return result{}, newError(http.StatusUnprocessableEntity, CodeInvalidRequest,
+					"终端流 ticket 必须指定 session_id").with("kind", kind)
+			}
+			if _, err := bridge.SessionViewOf(ctx, sessionID); err != nil {
+				return result{}, terminalError(err)
+			}
+			target = &sessionID
+			path = TerminalPath + "?session_id=" + sessionID
 		default:
 			return result{}, newError(http.StatusUnprocessableEntity, CodeUnsupportedStreamTarget,
 				"不支持的流类型").with("kind", kind)
@@ -118,6 +140,7 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 			ID:               ticketID,
 			BrowserSessionID: sc.session.ID,
 			Kind:             kind,
+			TargetID:         target,
 			Hash:             s.ticketDigest(plain),
 			CreatedAt:        now,
 			ExpiresAt:        expiresAt,
@@ -139,7 +162,7 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 			Ticket:    plain,
 			Kind:      kind,
 			ExpiresAt: expiresAt,
-			Path:      EventsPath,
+			Path:      path,
 		}
 		return result{
 			status: http.StatusCreated,
