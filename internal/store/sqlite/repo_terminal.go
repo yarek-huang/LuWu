@@ -230,7 +230,7 @@ func (s *Store) TerminalFactHistory(ctx context.Context, q Querier, sessionID st
 // a repeated report of the same episode returns the existing row with
 // created=false, so no second reminder is raised and nothing is overwritten.
 func (s *Store) OpenTerminalBlock(ctx context.Context, q Querier, b TerminalBlock) (TerminalBlock, bool, error) {
-	existing, err := s.terminalBlockByOccurrence(ctx, q, b.SessionID, b.Kind, b.Occurrence)
+	existing, err := s.TerminalBlockByOccurrence(ctx, q, b.SessionID, b.Kind, b.Occurrence)
 	if err == nil {
 		return *existing, false, nil
 	}
@@ -256,8 +256,9 @@ func (s *Store) OpenTerminalBlock(ctx context.Context, q Querier, b TerminalBloc
 	return b, true, nil
 }
 
-// terminalBlockByOccurrence looks up the row a repeated report collapses onto.
-func (s *Store) terminalBlockByOccurrence(ctx context.Context, q Querier, sessionID, kind, occurrence string) (*TerminalBlock, error) {
+// TerminalBlockByOccurrence looks up the row a repeated report collapses onto:
+// one blocking episode is one row, keyed by (session, kind, occurrence).
+func (s *Store) TerminalBlockByOccurrence(ctx context.Context, q Querier, sessionID, kind, occurrence string) (*TerminalBlock, error) {
 	row := q.QueryRowContext(ctx,
 		`SELECT id, session_id, kind, occurrence, detail, state, occurrence_no,
 		        opened_at, read_at, resolved_at, resolved_by

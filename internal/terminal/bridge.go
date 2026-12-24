@@ -664,6 +664,22 @@ func (b *Bridge) applyBlock(rep BlockReport) {
 	var created bool
 	var block sqlite.TerminalBlock
 	err := b.store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if rep.Resolved {
+			// A resolution only ever lifts an episode that was recorded: an
+			// unknown occurrence does not get a row invented for it.
+			existing, err := b.store.TerminalBlockByOccurrence(ctx, tx, rep.SessionID, rep.Kind, rep.Occurrence)
+			if err != nil {
+				if errors.Is(err, sqlite.ErrNotFound) {
+					return nil
+				}
+				return err
+			}
+			block = *existing
+			if _, err := b.store.ResolveTerminalBlock(ctx, tx, block.ID, "", now); err != nil {
+				return err
+			}
+			return nil
+		}
 		var err error
 		block, created, err = b.store.OpenTerminalBlock(ctx, tx, sqlite.TerminalBlock{
 			ID:         "blk-" + uuid.NewString(),
@@ -675,12 +691,6 @@ func (b *Bridge) applyBlock(rep BlockReport) {
 		})
 		if err != nil {
 			return err
-		}
-		if rep.Resolved {
-			if _, err := b.store.ResolveTerminalBlock(ctx, tx, block.ID, "", now); err != nil {
-				return err
-			}
-			return nil
 		}
 		if !created {
 			return nil

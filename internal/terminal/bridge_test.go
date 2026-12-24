@@ -815,6 +815,14 @@ func TestBlockingDedupReadAndRecurrence(t *testing.T) {
 		t.Fatalf("a resolved block is still pending: %+v", pending)
 	}
 
+	// Resolving an episode that was never recorded does not invent a row for it.
+	h.term.ResolveBlock("agent", "occ-never-seen")
+	time.Sleep(120 * time.Millisecond)
+	blocks = waitForBlocks(t, h, 1)
+	if len(blocks) != 1 {
+		t.Fatalf("resolving an unknown occurrence created a row: %+v", blocks)
+	}
+
 	// A recurrence is a new occurrence: it reminds again and keeps the history.
 	h.term.Block("agent", "occ-2", "等待权限确认（复发）")
 	blocks = waitForBlocks(t, h, 2)
