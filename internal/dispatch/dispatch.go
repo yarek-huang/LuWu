@@ -192,6 +192,21 @@ type Reservation struct {
 // 事务只做本地校验与更新：Git 和运行时 IO 都在事务之外由 Drive 完成。
 func (s *Service) Reserve(ctx context.Context, in DispatchInput) (Reservation, error) {
 	var out Reservation
+	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var rerr error
+		out, rerr = s.ReserveIn(ctx, tx, in)
+		return rerr
+	})
+	if err != nil {
+		return Reservation{}, err
+	}
+	return out, nil
+}
+
+// ReserveIn 与 Reserve 相同，但在调用方已经打开的写事务里执行。它只做本地校验与更新：
+// Git 与运行时 IO 由调用方在事务之外完成，绝不会出现在事务里。
+func (s *Service) ReserveIn(ctx context.Context, tx *sql.Tx, in DispatchInput) (Reservation, error) {
+	var out Reservation
 	if !in.Confirmed {
 		return out, refuse(RefuseConfirmation, "派发必须由用户确认")
 	}
@@ -203,203 +218,197 @@ func (s *Service) Reserve(ctx context.Context, in DispatchInput) (Reservation, e
 	}
 	now := s.nowMS()
 
-	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		assignment, err := s.deps.Store.Assignment(ctx, tx, in.AssignmentID)
-		if err != nil {
-			return err
-		}
-		if assignment.RetiredAt != nil {
-			return refuse(RefuseActiveRun, "这条分工已经停用，不能派发").With("assignment_id", assignment.ID)
-		}
-		task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
-		if err != nil {
-			return err
-		}
-		if refusal := taskStartable(task); refusal != nil {
-			return refusal
-		}
-		bot, err := s.deps.Store.Bot(ctx, tx, assignment.BotID)
-		if err != nil {
-			return err
-		}
-		if !bot.Enabled {
-			return refuse(RefuseBotDisabled, "Bot 已停用，不能派发新执行").With("bot_id", bot.ID)
-		}
+	assignment, err := s.deps.Store.Assignment(ctx, tx, in.AssignmentID)
+	if err != nil {
+		return out, err
+	}
+	if assignment.RetiredAt != nil {
+		return out, refuse(RefuseActiveRun, "这条分工已经停用，不能派发").With("assignment_id", assignment.ID)
+	}
+	task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
+	if err != nil {
+		return out, err
+	}
+	if refusal := taskStartable(task); refusal != nil {
+		return out, refusal
+	}
+	bot, err := s.deps.Store.Bot(ctx, tx, assignment.BotID)
+	if err != nil {
+		return out, err
+	}
+	if !bot.Enabled {
+		return out, refuse(RefuseBotDisabled, "Bot 已停用，不能派发新执行").With("bot_id", bot.ID)
+	}
 
-		pre, err := s.deps.Store.Preflight(ctx, tx, in.PreflightID)
-		if err != nil {
-			if errors.Is(err, sqlite.ErrNotFound) {
-				return refuse(RefusePreflightUnusable, "预检凭据不存在").With("preflight_id", in.PreflightID)
-			}
-			return err
+	pre, err := s.deps.Store.Preflight(ctx, tx, in.PreflightID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return out, refuse(RefusePreflightUnusable, "预检凭据不存在").With("preflight_id", in.PreflightID)
 		}
-		if refusal := s.recheckPreflight(ctx, tx, pre, assignment, task, bot, in, now); refusal != nil {
-			return refusal
-		}
+		return out, err
+	}
+	if refusal := s.recheckPreflight(ctx, tx, pre, assignment, task, bot, in, now); refusal != nil {
+		return out, refusal
+	}
 
-		// A run of this assignment may still be active: the qualification stays
-		// occupied until a release proof exists.
-		if active, err := s.deps.Store.ActiveRunForAssignment(ctx, tx, assignment.ID); err == nil {
-			return refuse(RefuseActiveRun, "这条分工还有未核清的执行，不能派发新执行").
-				With("assignment_id", assignment.ID).
-				With("active_run_id", active.ID).
-				With("phase", active.Phase).
-				With("isolated", active.Isolated)
-		} else if !errors.Is(err, sqlite.ErrNotFound) {
-			return err
-		}
+	// A run of this assignment may still be active: the qualification stays
+	// occupied until a release proof exists.
+	if active, err := s.deps.Store.ActiveRunForAssignment(ctx, tx, assignment.ID); err == nil {
+		return out, refuse(RefuseActiveRun, "这条分工还有未核清的执行，不能派发新执行").
+			With("assignment_id", assignment.ID).
+			With("active_run_id", active.ID).
+			With("phase", active.Phase).
+			With("isolated", active.Isolated)
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return out, err
+	}
 
-		// Bot local scheduling slots: unknown, isolated and unconfirmed stops all
-		// still count (§3.4).
-		slots, err := s.deps.Store.CountBotSlots(ctx, tx, bot.ID)
-		if err != nil {
-			return err
+	// Bot local scheduling slots: unknown, isolated and unconfirmed stops all
+	// still count (§3.4).
+	slots, err := s.deps.Store.CountBotSlots(ctx, tx, bot.ID)
+	if err != nil {
+		return out, err
+	}
+	if slots >= bot.MaxConcurrency {
+		holders, herr := s.deps.Store.ListRunsHoldingBotSlot(ctx, tx, bot.ID)
+		if herr != nil {
+			return out, herr
 		}
-		if slots >= bot.MaxConcurrency {
-			holders, herr := s.deps.Store.ListRunsHoldingBotSlot(ctx, tx, bot.ID)
-			if herr != nil {
-				return herr
-			}
-			ids := make([]string, 0, len(holders))
-			for _, h := range holders {
-				ids = append(ids, h.ID)
-			}
-			return refuse(RefuseBotConcurrency, "Bot 的本地调度名额已占满").
-				With("bot_id", bot.ID).
-				With("max_concurrency", bot.MaxConcurrency).
-				With("active_slots", slots).
-				With("occupying_run_ids", ids)
+		ids := make([]string, 0, len(holders))
+		for _, h := range holders {
+			ids = append(ids, h.ID)
 		}
+		return out, refuse(RefuseBotConcurrency, "Bot 的本地调度名额已占满").
+			With("bot_id", bot.ID).
+			With("max_concurrency", bot.MaxConcurrency).
+			With("active_slots", slots).
+			With("occupying_run_ids", ids)
+	}
 
-		binding, refusal, err := s.bindingOf(ctx, tx, pre)
-		if err != nil || refusal != nil {
-			return firstErr(err, refusal)
+	binding, refusal, err := s.bindingOf(ctx, tx, pre)
+	if err != nil || refusal != nil {
+		return out, firstErr(err, refusal)
+	}
+	node, err := s.deps.Store.Node(ctx, tx, binding.NodeID)
+	if err != nil {
+		return out, err
+	}
+	plan, err := decodePlan(pre.PlanJSON)
+	if err != nil {
+		return out, refuse(RefusePreflightUnusable, "预检记录无法解码").With("preflight_id", pre.ID)
+	}
+	if plan.Worktree == nil {
+		return out, refuse(RefusePreflightUnusable, "预检没有给出工作树模板，不能派发").
+			With("preflight_id", pre.ID)
+	}
+
+	runID := uuid.NewString()
+	attemptNo, err := s.nextAttemptNo(ctx, tx, assignment.ID)
+	if err != nil {
+		return out, err
+	}
+	resources := normalizeResources(in.Resources)
+	if refusal, err := s.checkResources(ctx, tx, binding.NodeID, resources); err != nil || refusal != nil {
+		return out, firstErr(err, refusal)
+	}
+
+	branch := resolveTemplate(plan.Worktree.BranchTemplate, runID)
+	worktreePath := resolveTemplate(plan.Worktree.PathTemplate, runID)
+	argv := launchArgv(plan)
+
+	run := sqlite.Run{
+		ID: runID, ProjectID: assignment.ProjectID, TaskID: assignment.TaskID,
+		AssignmentID: assignment.ID, AttemptNo: attemptNo,
+		DispatchRequestID: in.RequestID, InitiatorActorID: in.ActorID,
+		BotID: bot.ID, BotVersionID: pre.BotVersionID, BindingID: &binding.ID,
+		NodeID: &node.ID, RepoID: &binding.RepoID,
+		BaselineAlgorithm: pre.BaselineAlgorithm, BaselineOID: pre.BaselineOID,
+		SnapshotID: pre.SnapshotID, Active: true, Phase: sqlite.RunPhaseReserved,
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.deps.Store.InsertRun(ctx, tx, run); err != nil {
+		if errors.Is(err, sqlite.ErrConflict) {
+			// The one_active_run index refused: another run got there first.
+			return out, refuse(RefuseActiveRun, "这条分工已有活动执行，不能重复派发").
+				With("assignment_id", assignment.ID)
 		}
-		node, err := s.deps.Store.Node(ctx, tx, binding.NodeID)
-		if err != nil {
-			return err
+		return out, err
+	}
+
+	snap, err := s.deps.Store.InputSnapshot(ctx, tx, pre.SnapshotID)
+	if err != nil {
+		return out, err
+	}
+	if err := s.deps.Store.InsertRunSnapshot(ctx, tx, sqlite.RunSnapshot{
+		ID: uuid.NewString(), RunID: runID, SnapshotID: pre.SnapshotID,
+		ConfigJSON: snap.ConfigJSON, ManifestJSON: snap.ManifestJSON,
+		RenderedDigest: snap.RenderedDigest, BudgetJSON: snap.BudgetJSON,
+		OmissionsJSON: snap.OmissionsJSON, CreatedAt: now,
+	}); err != nil {
+		return out, err
+	}
+
+	argvJSON, _ := json.Marshal(argv)
+	labelsJSON, _ := json.Marshal(map[string]string{correlationLabel: runID})
+	if err := s.deps.Store.InsertLaunchIntent(ctx, tx, sqlite.LaunchIntent{
+		ID: uuid.NewString(), RunID: runID, NodeID: node.ID, ArgvJSON: string(argvJSON),
+		Cwd: worktreePath, LabelsJSON: string(labelsJSON), Keep: false, CreatedAt: now,
+	}); err != nil {
+		return out, err
+	}
+
+	pathKey := preflight.Key(worktreePath, node.OS)
+	if err := s.deps.Store.InsertWorktree(ctx, tx, sqlite.Worktree{
+		ID: uuid.NewString(), RunID: runID, NodeID: node.ID, ProjectID: assignment.ProjectID,
+		RepoID: binding.RepoID, Branch: branch, CanonicalPath: worktreePath, PathKey: pathKey,
+		BaselineAlgorithm: pre.BaselineAlgorithm, BaselineOID: pre.BaselineOID,
+		State: sqlite.WorktreePreparing, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		if errors.Is(err, sqlite.ErrConflict) {
+			return out, refuse(RefuseResourceConflict, "目标工作树目录已被另一个执行占用").
+				With("canonical_path", worktreePath)
 		}
-		plan, err := decodePlan(pre.PlanJSON)
-		if err != nil {
-			return refuse(RefusePreflightUnusable, "预检记录无法解码").With("preflight_id", pre.ID)
+		return out, err
+	}
+
+	for _, key := range resources {
+		if err := s.deps.Store.InsertResourceClaim(ctx, tx, runID, node.ID, key, now); err != nil {
+			return out, err
 		}
-		if plan.Worktree == nil {
-			return refuse(RefusePreflightUnusable, "预检没有给出工作树模板，不能派发").
+	}
+
+	// Consuming the preflight is the conditional update that makes a second
+	// start with the same credential impossible.
+	if err := s.deps.Store.ConsumePreflight(ctx, tx, pre.ID, in.RequestID, now); err != nil {
+		if errors.Is(err, sqlite.ErrConflict) {
+			return out, refuse(RefusePreflightUnusable, "预检凭据已被使用、已过期或不适用于派发").
 				With("preflight_id", pre.ID)
 		}
+		return out, err
+	}
 
-		runID := uuid.NewString()
-		attemptNo, err := s.nextAttemptNo(ctx, tx, assignment.ID)
-		if err != nil {
-			return err
-		}
-		resources := normalizeResources(in.Resources)
-		if refusal, err := s.checkResources(ctx, tx, binding.NodeID, resources); err != nil || refusal != nil {
-			return firstErr(err, refusal)
-		}
+	if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+		RequestID: in.RequestID, ActorID: in.ActorID, ObjectID: runID,
+		Action: audit.ActionDispatchReserve, Result: audit.ResultOK,
+		Summary: "派发占位 attempt " + strconv.FormatInt(attemptNo, 10) + " for 分工 " + assignment.ID,
+	}, now); err != nil {
+		return out, err
+	}
+	if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.reserved", runID, map[string]any{
+		"run_id": runID, "assignment_id": assignment.ID, "attempt_no": attemptNo,
+		"phase": sqlite.RunPhaseReserved, "active": true, "bot_id": bot.ID,
+	}, now); err != nil {
+		return out, err
+	}
 
-		branch := resolveTemplate(plan.Worktree.BranchTemplate, runID)
-		worktreePath := resolveTemplate(plan.Worktree.PathTemplate, runID)
-		argv := launchArgv(plan)
-
-		run := sqlite.Run{
-			ID: runID, ProjectID: assignment.ProjectID, TaskID: assignment.TaskID,
-			AssignmentID: assignment.ID, AttemptNo: attemptNo,
-			DispatchRequestID: in.RequestID, InitiatorActorID: in.ActorID,
-			BotID: bot.ID, BotVersionID: pre.BotVersionID, BindingID: &binding.ID,
-			NodeID: &node.ID, RepoID: &binding.RepoID,
-			BaselineAlgorithm: pre.BaselineAlgorithm, BaselineOID: pre.BaselineOID,
-			SnapshotID: pre.SnapshotID, Active: true, Phase: sqlite.RunPhaseReserved,
-			Revision: 1, CreatedAt: now, UpdatedAt: now,
-		}
-		if err := s.deps.Store.InsertRun(ctx, tx, run); err != nil {
-			if errors.Is(err, sqlite.ErrConflict) {
-				// The one_active_run index refused: another run got there first.
-				return refuse(RefuseActiveRun, "这条分工已有活动执行，不能重复派发").
-					With("assignment_id", assignment.ID)
-			}
-			return err
-		}
-
-		snap, err := s.deps.Store.InputSnapshot(ctx, tx, pre.SnapshotID)
-		if err != nil {
-			return err
-		}
-		if err := s.deps.Store.InsertRunSnapshot(ctx, tx, sqlite.RunSnapshot{
-			ID: uuid.NewString(), RunID: runID, SnapshotID: pre.SnapshotID,
-			ConfigJSON: snap.ConfigJSON, ManifestJSON: snap.ManifestJSON,
-			RenderedDigest: snap.RenderedDigest, BudgetJSON: snap.BudgetJSON,
-			OmissionsJSON: snap.OmissionsJSON, CreatedAt: now,
-		}); err != nil {
-			return err
-		}
-
-		argvJSON, _ := json.Marshal(argv)
-		labelsJSON, _ := json.Marshal(map[string]string{correlationLabel: runID})
-		if err := s.deps.Store.InsertLaunchIntent(ctx, tx, sqlite.LaunchIntent{
-			ID: uuid.NewString(), RunID: runID, NodeID: node.ID, ArgvJSON: string(argvJSON),
-			Cwd: worktreePath, LabelsJSON: string(labelsJSON), Keep: false, CreatedAt: now,
-		}); err != nil {
-			return err
-		}
-
-		pathKey := preflight.Key(worktreePath, node.OS)
-		if err := s.deps.Store.InsertWorktree(ctx, tx, sqlite.Worktree{
-			ID: uuid.NewString(), RunID: runID, NodeID: node.ID, ProjectID: assignment.ProjectID,
-			RepoID: binding.RepoID, Branch: branch, CanonicalPath: worktreePath, PathKey: pathKey,
-			BaselineAlgorithm: pre.BaselineAlgorithm, BaselineOID: pre.BaselineOID,
-			State: sqlite.WorktreePreparing, CreatedAt: now, UpdatedAt: now,
-		}); err != nil {
-			if errors.Is(err, sqlite.ErrConflict) {
-				return refuse(RefuseResourceConflict, "目标工作树目录已被另一个执行占用").
-					With("canonical_path", worktreePath)
-			}
-			return err
-		}
-
-		for _, key := range resources {
-			if err := s.deps.Store.InsertResourceClaim(ctx, tx, runID, node.ID, key, now); err != nil {
-				return err
-			}
-		}
-
-		// Consuming the preflight is the conditional update that makes a second
-		// start with the same credential impossible.
-		if err := s.deps.Store.ConsumePreflight(ctx, tx, pre.ID, in.RequestID, now); err != nil {
-			if errors.Is(err, sqlite.ErrConflict) {
-				return refuse(RefusePreflightUnusable, "预检凭据已被使用、已过期或不适用于派发").
-					With("preflight_id", pre.ID)
-			}
-			return err
-		}
-
-		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: in.RequestID, ActorID: in.ActorID, ObjectID: runID,
-			Action: audit.ActionDispatchReserve, Result: audit.ResultOK,
-			Summary: "派发占位 attempt " + strconv.FormatInt(attemptNo, 10) + " for 分工 " + assignment.ID,
-		}, now); err != nil {
-			return err
-		}
-		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.reserved", runID, map[string]any{
-			"run_id": runID, "assignment_id": assignment.ID, "attempt_no": attemptNo,
-			"phase": sqlite.RunPhaseReserved, "active": true, "bot_id": bot.ID,
-		}, now); err != nil {
-			return err
-		}
-
-		out = Reservation{
-			RunID: runID, RequestID: in.RequestID, AssignmentID: assignment.ID,
-			TaskID: assignment.TaskID, AttemptNo: attemptNo, Active: true,
-			Phase: sqlite.RunPhaseReserved, BotID: bot.ID, NodeID: node.ID,
-			RepoID: binding.RepoID, BindingID: binding.ID, Branch: branch,
-			WorktreePath: worktreePath, BaselineAlgorithm: pre.BaselineAlgorithm,
-			BaselineOID: pre.BaselineOID, SnapshotID: pre.SnapshotID, Resources: resources,
-			TaskRevision: task.Revision, AssignmentRevision: assignment.Revision,
-		}
-		return nil
-	})
-	if err != nil {
-		return Reservation{}, err
+	out = Reservation{
+		RunID: runID, RequestID: in.RequestID, AssignmentID: assignment.ID,
+		TaskID: assignment.TaskID, AttemptNo: attemptNo, Active: true,
+		Phase: sqlite.RunPhaseReserved, BotID: bot.ID, NodeID: node.ID,
+		RepoID: binding.RepoID, BindingID: binding.ID, Branch: branch,
+		WorktreePath: worktreePath, BaselineAlgorithm: pre.BaselineAlgorithm,
+		BaselineOID: pre.BaselineOID, SnapshotID: pre.SnapshotID, Resources: resources,
+		TaskRevision: task.Revision, AssignmentRevision: assignment.Revision,
 	}
 	return out, nil
 }
@@ -892,7 +901,7 @@ func (s *Service) restoreGate(ctx context.Context, run sqlite.Run) error {
 	s.restored[run.ID] = true
 	s.restoredMu.Unlock()
 
-	claim, err := s.claimOf(ctx, run)
+	claim, err := s.claimOf(ctx, s.deps.Store.Read(), run)
 	if err != nil {
 		return err
 	}
@@ -909,7 +918,7 @@ func (s *Service) restoreGate(ctx context.Context, run sqlite.Run) error {
 //
 // 记录缺失、字段不全或自相矛盾时返回的记录自身就不可信（RecordTrust 为空），
 // 于是核对只会给出 unknown，而不会给出“未启动”。
-func (s *Service) claimOf(ctx context.Context, run sqlite.Run) (runtime.LaunchClaim, error) {
+func (s *Service) claimOf(ctx context.Context, q sqlite.Querier, run sqlite.Run) (runtime.LaunchClaim, error) {
 	claim := runtime.LaunchClaim{
 		RequestID: run.DispatchRequestID, RunID: run.ID,
 		RecordTrust: runtime.ClaimTrustLocalPersisted, Phase: runtime.LaunchPhase(run.Phase),
@@ -918,7 +927,7 @@ func (s *Service) claimOf(ctx context.Context, run sqlite.Run) (runtime.LaunchCl
 	if run.NodeID != nil {
 		claim.Node = runtime.NodeID(*run.NodeID)
 	}
-	intent, err := s.deps.Store.LaunchIntentForRun(ctx, s.deps.Store.Read(), run.ID)
+	intent, err := s.deps.Store.LaunchIntentForRun(ctx, q, run.ID)
 	if err != nil {
 		claim.RecordTrust = runtime.ClaimTrustUnspecified
 		return claim, nil
@@ -927,7 +936,7 @@ func (s *Service) claimOf(ctx context.Context, run sqlite.Run) (runtime.LaunchCl
 	_ = json.Unmarshal([]byte(intent.LabelsJSON), &claim.Labels)
 	claim.Cwd = intent.Cwd
 
-	attempt, err := s.deps.Store.LaunchAttemptForRun(ctx, s.deps.Store.Read(), run.ID)
+	attempt, err := s.deps.Store.LaunchAttemptForRun(ctx, q, run.ID)
 	if err != nil {
 		if errors.Is(err, sqlite.ErrNotFound) {
 			return claim, nil
@@ -984,7 +993,43 @@ type ReconcileResult struct {
 // 一律保持占用，并且从不包含“再发一次启动”。
 func (s *Service) Reconcile(ctx context.Context, in ReconcileInput) (ReconcileResult, error) {
 	var out ReconcileResult
-	run, err := s.deps.Store.Run(ctx, s.deps.Store.Read(), in.RunID)
+	obs, err := s.Observe(ctx, in.RunID, in.Attestation)
+	if err != nil {
+		return out, err
+	}
+	err = s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var rerr error
+		out, rerr = s.ReconcileIn(ctx, tx, in, obs, uuid.NewString())
+		return rerr
+	})
+	if err != nil {
+		return ReconcileResult{}, err
+	}
+	return out, nil
+}
+
+// Observe 取证：节点可达性、进程身份、含结束记录的完整列表、残余写入与人工核对。
+// 它只读，不会创建或释放任何东西，因此在事务之外运行。
+func (s *Service) Observe(ctx context.Context, runID string, attestation *runtime.Attestation) (runtime.NodeObservation, error) {
+	run, err := s.deps.Store.Run(ctx, s.deps.Store.Read(), runID)
+	if err != nil {
+		return runtime.NodeObservation{}, err
+	}
+	if !run.Active {
+		return runtime.NodeObservation{}, refuse(RefuseNotActive, "这次执行已经结束，无需再核对").
+			With("run_id", run.ID)
+	}
+	return s.observe(ctx, s.deps.Store.Read(), run, attestation), nil
+}
+
+// ReconcileIn 在调用方的写事务里记录核对结论 (§5.2)。
+//
+// 只有 proven_not_started 和 proven_ended 能形成释放证明；unknown、关联和人工
+// 核对一律保持分工占用，并且从不包含“再发一次启动”。
+func (s *Service) ReconcileIn(ctx context.Context, tx *sql.Tx, in ReconcileInput,
+	obs runtime.NodeObservation, recordID string) (ReconcileResult, error) {
+	var out ReconcileResult
+	run, err := s.deps.Store.Run(ctx, tx, in.RunID)
 	if err != nil {
 		return out, err
 	}
@@ -992,58 +1037,48 @@ func (s *Service) Reconcile(ctx context.Context, in ReconcileInput) (ReconcileRe
 		return out, refuse(RefuseNotActive, "这次执行已经结束，无需再核对").
 			With("run_id", run.ID)
 	}
-
-	claim, err := s.claimOf(ctx, *run)
+	claim, err := s.claimOf(ctx, tx, *run)
 	if err != nil {
 		return out, err
 	}
-	obs := s.observe(ctx, run, in.Attestation)
 	decision := runtime.Reconcile(claim, obs)
 
 	now := s.nowMS()
-	recordID := uuid.NewString()
 	conclusion := conclusionOf(decision.Action)
 	reasonsJSON, _ := json.Marshal(decision.Reasons)
-
-	var released bool
-	if err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		if err := s.deps.Store.InsertReconciliation(ctx, tx, sqlite.ReconciliationRecord{
-			ID: recordID, RunID: run.ID, Action: string(decision.Action),
-			Conclusion: &conclusion, EvidenceSource: string(decision.Evidence),
-			TerminalAddress: string(decision.Address), Incarnation: decision.Incarnation.String(),
-			Candidates: int64(decision.Candidates), ReasonsJSON: string(reasonsJSON),
-			ObservedAt: obs.ObservedAt.UTC().UnixMilli(), RecordedBy: &in.ActorID, RecordedAt: now,
-		}); err != nil {
-			return err
-		}
-		switch decision.Action {
-		case runtime.ReconcileProvenNotStarted, runtime.ReconcileProvenEnded:
-			if err := s.deps.Store.ReleaseRun(ctx, tx, run.ID, recordID, now); err != nil {
-				return err
-			}
-			released = true
-		default:
-			// Still unknown: keep the qualification, record that a check ran,
-			// and hand the question to a person.
-			if run.Phase == sqlite.RunPhaseLaunchUnknown {
-				if _, err := s.deps.Store.SetRunPhase(ctx, tx, run.ID,
-					sqlite.RunPhaseLaunchUnknown, sqlite.RunPhaseReconciling, now); err != nil {
-					return err
-				}
-			}
-		}
-		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.reconciled", run.ID, map[string]any{
-			"run_id": run.ID, "action": string(decision.Action), "conclusion": conclusion,
-			"released": released, "reasons": decision.Reasons,
-		}, now); err != nil {
-			return err
-		}
-		return nil
+	if err := s.deps.Store.InsertReconciliation(ctx, tx, sqlite.ReconciliationRecord{
+		ID: recordID, RunID: run.ID, Action: string(decision.Action),
+		Conclusion: &conclusion, EvidenceSource: string(decision.Evidence),
+		TerminalAddress: string(decision.Address), Incarnation: decision.Incarnation.String(),
+		Candidates: int64(decision.Candidates), ReasonsJSON: string(reasonsJSON),
+		ObservedAt: obs.ObservedAt.UTC().UnixMilli(), RecordedBy: &in.ActorID, RecordedAt: now,
 	}); err != nil {
 		return out, err
 	}
-
-	updated, err := s.deps.Store.Run(ctx, s.deps.Store.Read(), run.ID)
+	var released bool
+	switch decision.Action {
+	case runtime.ReconcileProvenNotStarted, runtime.ReconcileProvenEnded:
+		if err := s.deps.Store.ReleaseRun(ctx, tx, run.ID, recordID, now); err != nil {
+			return out, err
+		}
+		released = true
+	default:
+		// Still unknown: keep the qualification, record that a check ran, and
+		// hand the question to a person.
+		if run.Phase == sqlite.RunPhaseLaunchUnknown {
+			if _, perr := s.deps.Store.SetRunPhase(ctx, tx, run.ID,
+				sqlite.RunPhaseLaunchUnknown, sqlite.RunPhaseReconciling, now); perr != nil {
+				return out, perr
+			}
+		}
+	}
+	if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.reconciled", run.ID, map[string]any{
+		"run_id": run.ID, "action": string(decision.Action), "conclusion": conclusion,
+		"released": released, "reasons": decision.Reasons,
+	}, now); err != nil {
+		return out, err
+	}
+	updated, err := s.deps.Store.Run(ctx, tx, run.ID)
 	if err != nil {
 		return out, err
 	}
@@ -1059,7 +1094,7 @@ func (s *Service) Reconcile(ctx context.Context, in ReconcileInput) (ReconcileRe
 
 // observe 取证：节点可达性、进程身份、含结束记录的完整列表、残余写入与人工核对。
 // 它只记录事实，判决留给 runtime.Reconcile。
-func (s *Service) observe(ctx context.Context, run *sqlite.Run, attestation *runtime.Attestation) runtime.NodeObservation {
+func (s *Service) observe(ctx context.Context, q sqlite.Querier, run *sqlite.Run, attestation *runtime.Attestation) runtime.NodeObservation {
 	obs := runtime.NodeObservation{
 		Reachable: false, Attestation: attestation, ObservedAt: s.deps.Now().UTC(),
 	}
@@ -1088,7 +1123,7 @@ func (s *Service) observe(ctx context.Context, run *sqlite.Run, attestation *run
 
 	// Residual writes are checked in this attempt's own worktree. A failure to
 	// check leaves the answer unset, and unset is never clean.
-	if worktree, werr := s.deps.Store.WorktreeForRun(ctx, s.deps.Store.Read(), run.ID); werr == nil {
+	if worktree, werr := s.deps.Store.WorktreeForRun(ctx, q, run.ID); werr == nil {
 		status, serr := gitops.CheckResidualWrites(ctx, s.deps.Git, worktree.CanonicalPath, obs.ObservedAt)
 		if serr == nil && status.Checked {
 			obs.ResidualWrites = &runtime.ResidualWrites{
@@ -1136,74 +1171,83 @@ type CancelResult struct {
 // 核对，unknown 的执行继续占用分工。
 func (s *Service) CancelTask(ctx context.Context, in CancelInput) (CancelResult, error) {
 	var out CancelResult
-	if strings.TrimSpace(in.Reason) == "" {
-		return out, refuse(RefuseConfirmation, "取消必须记录原因")
-	}
-	now := s.nowMS()
 	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		task, err := s.deps.Store.Task(ctx, tx, in.TaskID)
-		if err != nil {
-			return err
-		}
-		if task.State == "cancelled" {
-			return refuse(RefuseAlreadyCancelled, "任务已经取消").
-				With("task_id", task.ID).With("revision", task.Revision)
-		}
-		if in.ExpectRevision != nil && *in.ExpectRevision != task.Revision {
-			return refuse(RefuseRevisionMismatch, "任务修订已变化，请重新读取后确认").
-				With("current_revision", task.Revision).
-				With("provided_revision", *in.ExpectRevision)
-		}
-		if err := s.deps.Store.SetTaskState(ctx, tx, task.ID, "cancelled", task.Revision, now); err != nil {
-			if errors.Is(err, sqlite.ErrStaleRevision) {
-				return refuse(RefuseRevisionMismatch, "任务修订已变化，请重新读取后确认")
-			}
-			return err
-		}
-		before, after := task.Revision, task.Revision+1
-		if err := s.deps.Store.InsertTaskDecision(ctx, tx, sqlite.TaskDecision{
-			ID: uuid.NewString(), TaskID: task.ID, Action: sqlite.DecisionCancel,
-			Reason: in.Reason, RevisionBefore: before, RevisionAfter: after,
-			ActorID: in.ActorID, RecordedAt: now,
-		}); err != nil {
-			return err
-		}
-		runs, err := s.deps.Store.ListActiveRunsByTask(ctx, tx, task.ID)
-		if err != nil {
-			return err
-		}
-		for _, run := range runs {
-			intent := sqlite.StopIntent{
-				ID: uuid.NewString(), RunID: run.ID, Action: sqlite.StopTerminate,
-				Reason: "task_cancelled", State: sqlite.StopStateRequested,
-				RequestedBy: in.ActorID, RequestedAt: now,
-				Detail: "取消任务时写入的停止意图；远端是否已停止需要另行核对",
-			}
-			if err := s.deps.Store.InsertStopIntent(ctx, tx, intent); err != nil {
-				return err
-			}
-			out.StopIntents = append(out.StopIntents, intent)
-			out.ActiveRunIDs = append(out.ActiveRunIDs, run.ID)
-		}
-		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: task.ID,
-			Action: audit.ActionTaskCancel, Result: audit.ResultOK,
-			Summary: "取消任务，写入 " + strconv.Itoa(len(runs)) + " 条停止意图",
-		}, now); err != nil {
-			return err
-		}
-		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "task.cancelled", task.ID, map[string]any{
-			"task_id": task.ID, "revision": after, "active_run_ids": out.ActiveRunIDs,
-			"stop_intents": len(out.StopIntents),
-		}, now); err != nil {
-			return err
-		}
-		out.TaskID, out.RevisionBefore, out.RevisionAfter = task.ID, before, after
-		return nil
+		var rerr error
+		out, rerr = s.CancelTaskIn(ctx, tx, in)
+		return rerr
 	})
 	if err != nil {
 		return CancelResult{}, err
 	}
+	return out, nil
+}
+
+// CancelTaskIn 与 CancelTask 相同，但在调用方已经打开的写事务里执行。它只做本地校验与更新：
+// Git 与运行时 IO 由调用方在事务之外完成，绝不会出现在事务里。
+func (s *Service) CancelTaskIn(ctx context.Context, tx *sql.Tx, in CancelInput) (CancelResult, error) {
+	var out CancelResult
+	if strings.TrimSpace(in.Reason) == "" {
+		return out, refuse(RefuseConfirmation, "取消必须记录原因")
+	}
+	now := s.nowMS()
+	task, err := s.deps.Store.Task(ctx, tx, in.TaskID)
+	if err != nil {
+		return out, err
+	}
+	if task.State == "cancelled" {
+		return out, refuse(RefuseAlreadyCancelled, "任务已经取消").
+			With("task_id", task.ID).With("revision", task.Revision)
+	}
+	if in.ExpectRevision != nil && *in.ExpectRevision != task.Revision {
+		return out, refuse(RefuseRevisionMismatch, "任务修订已变化，请重新读取后确认").
+			With("current_revision", task.Revision).
+			With("provided_revision", *in.ExpectRevision)
+	}
+	if err := s.deps.Store.SetTaskState(ctx, tx, task.ID, "cancelled", task.Revision, now); err != nil {
+		if errors.Is(err, sqlite.ErrStaleRevision) {
+			return out, refuse(RefuseRevisionMismatch, "任务修订已变化，请重新读取后确认")
+		}
+		return out, err
+	}
+	before, after := task.Revision, task.Revision+1
+	if err := s.deps.Store.InsertTaskDecision(ctx, tx, sqlite.TaskDecision{
+		ID: uuid.NewString(), TaskID: task.ID, Action: sqlite.DecisionCancel,
+		Reason: in.Reason, RevisionBefore: before, RevisionAfter: after,
+		ActorID: in.ActorID, RecordedAt: now,
+	}); err != nil {
+		return out, err
+	}
+	runs, err := s.deps.Store.ListActiveRunsByTask(ctx, tx, task.ID)
+	if err != nil {
+		return out, err
+	}
+	for _, run := range runs {
+		intent := sqlite.StopIntent{
+			ID: uuid.NewString(), RunID: run.ID, Action: sqlite.StopTerminate,
+			Reason: "task_cancelled", State: sqlite.StopStateRequested,
+			RequestedBy: in.ActorID, RequestedAt: now,
+			Detail: "取消任务时写入的停止意图；远端是否已停止需要另行核对",
+		}
+		if err := s.deps.Store.InsertStopIntent(ctx, tx, intent); err != nil {
+			return out, err
+		}
+		out.StopIntents = append(out.StopIntents, intent)
+		out.ActiveRunIDs = append(out.ActiveRunIDs, run.ID)
+	}
+	if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+		RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: task.ID,
+		Action: audit.ActionTaskCancel, Result: audit.ResultOK,
+		Summary: "取消任务，写入 " + strconv.Itoa(len(runs)) + " 条停止意图",
+	}, now); err != nil {
+		return out, err
+	}
+	if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "task.cancelled", task.ID, map[string]any{
+		"task_id": task.ID, "revision": after, "active_run_ids": out.ActiveRunIDs,
+		"stop_intents": len(out.StopIntents),
+	}, now); err != nil {
+		return out, err
+	}
+	out.TaskID, out.RevisionBefore, out.RevisionAfter = task.ID, before, after
 	return out, nil
 }
 
@@ -1220,6 +1264,21 @@ type IsolateInput struct {
 // Isolate 记录隔离决定：撤销输入权、保留历史与分工占用、不释放 Bot 名额 (§5.4)。
 func (s *Service) Isolate(ctx context.Context, in IsolateInput) (sqlite.Isolation, error) {
 	var out sqlite.Isolation
+	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var rerr error
+		out, rerr = s.IsolateIn(ctx, tx, in)
+		return rerr
+	})
+	if err != nil {
+		return sqlite.Isolation{}, err
+	}
+	return out, nil
+}
+
+// IsolateIn 与 Isolate 相同，但在调用方已经打开的写事务里执行。它只做本地校验与更新：
+// Git 与运行时 IO 由调用方在事务之外完成，绝不会出现在事务里。
+func (s *Service) IsolateIn(ctx context.Context, tx *sql.Tx, in IsolateInput) (sqlite.Isolation, error) {
+	var out sqlite.Isolation
 	if !in.RiskAcknowledged {
 		return out, refuse(RefuseConfirmation, "隔离需要二次确认：原进程可能仍在运行并计费")
 	}
@@ -1227,60 +1286,54 @@ func (s *Service) Isolate(ctx context.Context, in IsolateInput) (sqlite.Isolatio
 		return out, refuse(RefuseConfirmation, "隔离必须记录原因")
 	}
 	now := s.nowMS()
-	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		run, err := s.deps.Store.Run(ctx, tx, in.RunID)
-		if err != nil {
-			return err
-		}
-		if !run.Active {
-			return refuse(RefuseNotActive, "执行已经结束，无需隔离").With("run_id", run.ID)
-		}
-		if existing, err := s.deps.Store.IsolationForRun(ctx, tx, run.ID); err == nil {
-			// Already isolated: the same decision is returned, not repeated.
-			out = *existing
-			return nil
-		} else if !errors.Is(err, sqlite.ErrNotFound) {
-			return err
-		}
-		if in.ExpectRevision != nil && *in.ExpectRevision != run.Revision {
-			return refuse(RefuseRevisionMismatch, "执行修订已变化，请重新读取后确认").
-				With("current_revision", run.Revision).
-				With("provided_revision", *in.ExpectRevision)
-		}
-		iso := sqlite.Isolation{
-			ID: uuid.NewString(), RunID: run.ID, Reason: in.Reason,
-			RiskAcknowledged: in.RiskAcknowledged, RunRevision: run.Revision,
-			ActorID: in.ActorID, RecordedAt: now,
-		}
-		if err := s.deps.Store.InsertIsolation(ctx, tx, iso); err != nil {
-			return err
-		}
-		if err := s.deps.Store.MarkRunIsolated(ctx, tx, run.ID, run.Revision, now); err != nil {
-			if errors.Is(err, sqlite.ErrConflict) {
-				return refuse(RefuseRevisionMismatch, "执行修订已变化，请重新读取后确认")
-			}
-			return err
-		}
-		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: run.ID,
-			Action: audit.ActionRunIsolate, Result: audit.ResultOK,
-			Summary: "隔离执行：撤销输入、保留分工占用与 Bot 名额",
-		}, now); err != nil {
-			return err
-		}
-		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.isolated", run.ID, map[string]any{
-			"run_id": run.ID, "isolation_id": iso.ID, "input_revoked": true,
-			"assignment_still_occupied": true, "bot_slot_released": false,
-			"final_state_unknown": true,
-		}, now); err != nil {
-			return err
-		}
-		out = iso
-		return nil
-	})
+	run, err := s.deps.Store.Run(ctx, tx, in.RunID)
 	if err != nil {
-		return sqlite.Isolation{}, err
+		return out, err
 	}
+	if !run.Active {
+		return out, refuse(RefuseNotActive, "执行已经结束，无需隔离").With("run_id", run.ID)
+	}
+	if existing, err := s.deps.Store.IsolationForRun(ctx, tx, run.ID); err == nil {
+		// Already isolated: the same decision is returned, not repeated.
+		out = *existing
+		return out, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return out, err
+	}
+	if in.ExpectRevision != nil && *in.ExpectRevision != run.Revision {
+		return out, refuse(RefuseRevisionMismatch, "执行修订已变化，请重新读取后确认").
+			With("current_revision", run.Revision).
+			With("provided_revision", *in.ExpectRevision)
+	}
+	iso := sqlite.Isolation{
+		ID: uuid.NewString(), RunID: run.ID, Reason: in.Reason,
+		RiskAcknowledged: in.RiskAcknowledged, RunRevision: run.Revision,
+		ActorID: in.ActorID, RecordedAt: now,
+	}
+	if err := s.deps.Store.InsertIsolation(ctx, tx, iso); err != nil {
+		return out, err
+	}
+	if err := s.deps.Store.MarkRunIsolated(ctx, tx, run.ID, run.Revision, now); err != nil {
+		if errors.Is(err, sqlite.ErrConflict) {
+			return out, refuse(RefuseRevisionMismatch, "执行修订已变化，请重新读取后确认")
+		}
+		return out, err
+	}
+	if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+		RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: run.ID,
+		Action: audit.ActionRunIsolate, Result: audit.ResultOK,
+		Summary: "隔离执行：撤销输入、保留分工占用与 Bot 名额",
+	}, now); err != nil {
+		return out, err
+	}
+	if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.isolated", run.ID, map[string]any{
+		"run_id": run.ID, "isolation_id": iso.ID, "input_revoked": true,
+		"assignment_still_occupied": true, "bot_slot_released": false,
+		"final_state_unknown": true,
+	}, now); err != nil {
+		return out, err
+	}
+	out = iso
 	return out, nil
 }
 
@@ -1299,6 +1352,21 @@ type SlotReleaseInput struct {
 // 不能再返还一次名额 (§3.4)。
 func (s *Service) ReleaseBotSlot(ctx context.Context, in SlotReleaseInput) (sqlite.BotSlotRelease, error) {
 	var out sqlite.BotSlotRelease
+	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var rerr error
+		out, rerr = s.ReleaseBotSlotIn(ctx, tx, in)
+		return rerr
+	})
+	if err != nil {
+		return sqlite.BotSlotRelease{}, err
+	}
+	return out, nil
+}
+
+// ReleaseBotSlotIn 与 ReleaseBotSlot 相同，但在调用方已经打开的写事务里执行。它只做本地校验与更新：
+// Git 与运行时 IO 由调用方在事务之外完成，绝不会出现在事务里。
+func (s *Service) ReleaseBotSlotIn(ctx context.Context, tx *sql.Tx, in SlotReleaseInput) (sqlite.BotSlotRelease, error) {
+	var out sqlite.BotSlotRelease
 	if !in.BillingRiskAcknowledged {
 		return out, refuse(RefuseConfirmation, "释放名额需要单独确认：旧进程仍可能运行并产生费用")
 	}
@@ -1306,55 +1374,49 @@ func (s *Service) ReleaseBotSlot(ctx context.Context, in SlotReleaseInput) (sqli
 		return out, refuse(RefuseConfirmation, "释放名额必须记录原因")
 	}
 	now := s.nowMS()
-	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		run, err := s.deps.Store.Run(ctx, tx, in.RunID)
-		if err != nil {
-			return err
-		}
-		if !run.Active {
-			return refuse(RefuseNotActive, "执行已经结束，名额不再占用").With("run_id", run.ID)
-		}
-		iso, err := s.deps.Store.IsolationForRun(ctx, tx, run.ID)
-		if err != nil {
-			if errors.Is(err, sqlite.ErrNotFound) {
-				return refuse(RefuseIsolationRequired, "只有已隔离的执行才能单独确认释放名额").
-					With("run_id", run.ID)
-			}
-			return err
-		}
-		if existing, err := s.deps.Store.BotSlotReleaseForRun(ctx, tx, run.ID); err == nil {
-			out = *existing
-			return nil
-		} else if !errors.Is(err, sqlite.ErrNotFound) {
-			return err
-		}
-		rel := sqlite.BotSlotRelease{
-			ID: uuid.NewString(), RunID: run.ID, IsolationID: iso.ID, Reason: in.Reason,
-			BillingRiskAcknowledged: in.BillingRiskAcknowledged, ActorID: in.ActorID,
-			ReleasedAt: now,
-		}
-		if err := s.deps.Store.InsertBotSlotRelease(ctx, tx, rel); err != nil {
-			return err
-		}
-		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: run.ID,
-			Action: audit.ActionBotSlotRelease, Result: audit.ResultOK,
-			Summary: "单独确认释放 Bot 本地调度名额；原执行仍占用分工",
-		}, now); err != nil {
-			return err
-		}
-		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.bot_slot_released", run.ID, map[string]any{
-			"run_id": run.ID, "isolation_id": iso.ID, "bot_slot_released": true,
-			"assignment_still_occupied": true, "old_process_risk": true,
-		}, now); err != nil {
-			return err
-		}
-		out = rel
-		return nil
-	})
+	run, err := s.deps.Store.Run(ctx, tx, in.RunID)
 	if err != nil {
-		return sqlite.BotSlotRelease{}, err
+		return out, err
 	}
+	if !run.Active {
+		return out, refuse(RefuseNotActive, "执行已经结束，名额不再占用").With("run_id", run.ID)
+	}
+	iso, err := s.deps.Store.IsolationForRun(ctx, tx, run.ID)
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return out, refuse(RefuseIsolationRequired, "只有已隔离的执行才能单独确认释放名额").
+				With("run_id", run.ID)
+		}
+		return out, err
+	}
+	if existing, err := s.deps.Store.BotSlotReleaseForRun(ctx, tx, run.ID); err == nil {
+		out = *existing
+		return out, nil
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
+		return out, err
+	}
+	rel := sqlite.BotSlotRelease{
+		ID: uuid.NewString(), RunID: run.ID, IsolationID: iso.ID, Reason: in.Reason,
+		BillingRiskAcknowledged: in.BillingRiskAcknowledged, ActorID: in.ActorID,
+		ReleasedAt: now,
+	}
+	if err := s.deps.Store.InsertBotSlotRelease(ctx, tx, rel); err != nil {
+		return out, err
+	}
+	if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+		RequestID: in.ActorID, ActorID: in.ActorID, ObjectID: run.ID,
+		Action: audit.ActionBotSlotRelease, Result: audit.ResultOK,
+		Summary: "单独确认释放 Bot 本地调度名额；原执行仍占用分工",
+	}, now); err != nil {
+		return out, err
+	}
+	if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "run.bot_slot_released", run.ID, map[string]any{
+		"run_id": run.ID, "isolation_id": iso.ID, "bot_slot_released": true,
+		"assignment_still_occupied": true, "old_process_risk": true,
+	}, now); err != nil {
+		return out, err
+	}
+	out = rel
 	return out, nil
 }
 
@@ -1374,7 +1436,21 @@ type RetryInput struct {
 //
 // 未核清时 409 拒绝；旧现场（分支、目录、未提交改动）保留，不搬进新树 (§5.3)。
 func (s *Service) Retry(ctx context.Context, in RetryInput) (Reservation, error) {
-	run, err := s.deps.Store.Run(ctx, s.deps.Store.Read(), in.OldRunID)
+	var out Reservation
+	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var rerr error
+		out, rerr = s.RetryIn(ctx, tx, in)
+		return rerr
+	})
+	if err != nil {
+		return Reservation{}, err
+	}
+	return out, nil
+}
+
+// RetryIn 与 Retry 相同，但在调用方已经打开的写事务里执行。
+func (s *Service) RetryIn(ctx context.Context, tx *sql.Tx, in RetryInput) (Reservation, error) {
+	run, err := s.deps.Store.Run(ctx, tx, in.OldRunID)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -1386,14 +1462,14 @@ func (s *Service) Retry(ctx context.Context, in RetryInput) (Reservation, error)
 		return Reservation{}, refuse(RefuseActiveRun, "旧执行还没有可信的结束或未启动证明，不能重试").
 			With("run_id", run.ID).With("phase", run.Phase).With("active", run.Active)
 	}
-	proof, err := s.deps.Store.LatestReconciliation(ctx, s.deps.Store.Read(), run.ID)
+	proof, err := s.deps.Store.LatestReconciliation(ctx, tx, run.ID)
 	if err != nil || proof.Conclusion == nil ||
 		(*proof.Conclusion != sqlite.ReconcileConclusionNotStarted &&
 			*proof.Conclusion != sqlite.ReconcileConclusionEnded) {
 		return Reservation{}, refuse(RefuseReleaseProofNeeded, "重试需要上一个执行的可信释放证明").
 			With("run_id", run.ID)
 	}
-	return s.Reserve(ctx, DispatchInput{
+	return s.ReserveIn(ctx, tx, DispatchInput{
 		ActorID: in.ActorID, AssignmentID: in.AssignmentID, PreflightID: in.PreflightID,
 		PlanDigest: in.PlanDigest, Confirmed: in.Confirmed, RequestID: in.RequestID,
 		Resources: in.Resources,

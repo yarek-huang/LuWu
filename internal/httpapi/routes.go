@@ -60,12 +60,24 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/deliveries/{id}/reviews", s.handleDeliveryReview)
 	rt.handle("POST /api/v1/deliveries/{id}/availability-checks", s.handleAvailabilityCheck)
 
-	// Context preflight: a preview and a confirmation credential. There is
-	// deliberately no dispatch endpoint here: readiness only reminds the user
-	// and starting always needs an explicit confirmation.
+	// Context preflight: a preview and a confirmation credential. This block
+	// starts nothing: readiness only reminds the user, and a preflight records a
+	// plan without creating a run.
 	rt.handle("POST /api/v1/assignments/{id}/preflights", s.handleCreatePreflight)
 	rt.handle("GET /api/v1/assignments/{id}/readiness", s.handleAssignmentReadiness)
 	rt.handle("GET /api/v1/preflights/{id}", s.handleGetPreflight)
+
+	// Dispatch, reconciliation, cancel, isolation and the separately confirmed
+	// bot slot release. They come after the preflight routes because a dispatch
+	// only exists downstream of a confirmed preflight credential: nothing here
+	// can create a plan, and nothing in the preflight block can start work.
+	rt.handle("POST /api/v1/assignments/{id}/dispatches", s.handleDispatch)
+	rt.handle("POST /api/v1/assignments/{id}/retries", s.handleRetry)
+	rt.handle("GET /api/v1/runs/{id}", s.handleGetRun)
+	rt.handle("POST /api/v1/runs/{id}/reconciliations", s.handleReconcile)
+	rt.handle("POST /api/v1/runs/{id}/isolations", s.handleIsolate)
+	rt.handle("POST /api/v1/runs/{id}/bot-slot-releases", s.handleBotSlotRelease)
+	rt.handle("POST /api/v1/tasks/{id}/cancel", s.handleCancelTask)
 
 	// Event stream and its single use WebSocket ticket.
 	rt.handle("GET /api/v1/events", s.handleEvents)
