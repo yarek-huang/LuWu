@@ -287,12 +287,25 @@ func TestWriteTxRetriesBusyAndReportsStoreBusy(t *testing.T) {
 	// Contention: a second connection holds an IMMEDIATE transaction for the
 	// whole budget, so every attempt hits SQLITE_BUSY. The store must give up
 	// within its budget and never claim success.
+	//
+	// The write budget also bounds migration, and writing every migration under
+	// synchronous(FULL) easily exceeds the 300ms budget under test on a slow
+	// runner. So the file is created and migrated with the default budget, and
+	// only then reopened with the contended-writer tuning; the busy timeout is
+	// baked into the connection pragmas, so it cannot be changed in place.
+	seed := openTestStore(t, nil)
+	migrate(t, seed)
+	path := seed.Path()
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+
 	st := openTestStore(t, func(c *Config) {
+		c.Path = path
 		c.BusyTimeout = 20 * time.Millisecond
 		c.WriteAttempts = 3
 		c.WriteBudget = 300 * time.Millisecond
 	})
-	migrate(t, st)
 
 	blocker, err := Open(Config{Path: st.Path(), BusyTimeout: 20 * time.Millisecond})
 	if err != nil {
