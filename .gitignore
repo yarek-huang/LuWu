@@ -1,0 +1,5 @@
+# 前端依赖与构建产物：源码与锁文件入库，产物由构建生成。
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
