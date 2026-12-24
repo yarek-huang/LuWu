@@ -77,6 +77,9 @@ const (
 	DenyEpochRevoked         = "control_epoch_revoked"
 	DenyControlExpired       = "control_expired"
 	DenySessionRebound       = "session_rebound"
+	// DenyExecutionStopped refuses input to a bound execution that was stopped
+	// or cancelled: the run is no longer accepting work whoever holds control.
+	DenyExecutionStopped = "execution_stopped"
 	DenyProgramNotRunning    = "program_not_interactive"
 	DenyInputTooLarge        = "input_too_large"
 	DenyInputRateLimited     = "input_rate_limited"

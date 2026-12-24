@@ -84,6 +84,9 @@ const (
 	ActionTerminalBlockRead     = "terminal.block_read"
 	ActionTerminalBlockResolved = "terminal.block_resolved"
 	ActionTerminalInputDenied   = "terminal.input_denied"
+	// ActionTerminalBind records one trusted binding of a terminal session to
+	// the execution a verified launch receipt named.
+	ActionTerminalBind = "terminal.bind"
 )
 
 // Event is one sanitized audit record. It never holds a credential.

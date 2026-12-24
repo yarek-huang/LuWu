@@ -285,6 +285,85 @@ func (s *Server) loadAcceptanceFacts(ctx context.Context, q sqlite.Querier, task
 		}
 		facts.Conflicts = append(facts.Conflicts, ref)
 	}
+
+	executionFacts, apiErr := s.loadExecutionFacts(ctx, q, task.ID)
+	if apiErr != nil {
+		return facts, apiErr
+	}
+	facts.TerminalBlocks = executionFacts.TerminalBlocks
+	facts.UnknownExecutions = executionFacts.UnknownExecutions
+	return facts, nil
+}
+
+// loadExecutionFacts reads the execution side of one task: the unresolved
+// blocking conditions of the terminals bound to its executions and the launches
+// whose outcome was never verified.
+//
+// Only this task's own bindings are read, so an unrelated task's terminal or an
+// unrelated task's unverified launch never appears in this task's facts. A
+// blocker that was merely read is still counted: reading did not lift it.
+func (s *Server) loadExecutionFacts(ctx context.Context, q sqlite.Querier, taskID string) (acceptance.Facts, *apiError) {
+	var facts acceptance.Facts
+	bindings, err := s.deps.Store.ListTerminalBindingsByTask(ctx, q, taskID)
+	if err != nil {
+		return facts, storeError(err)
+	}
+	for _, binding := range bindings {
+		blocks, err := s.deps.Store.ListTerminalBlocks(ctx, q, binding.SessionID, false)
+		if err != nil {
+			return facts, storeError(err)
+		}
+		for _, blk := range blocks {
+			if !blk.Pending() {
+				// A resolved episode is history; only a recurrence would count,
+				// and that is a new row of its own.
+				continue
+			}
+			facts.TerminalBlocks = append(facts.TerminalBlocks, acceptance.TerminalBlockRef{
+				SessionID: blk.SessionID, BlockID: blk.ID, RunID: binding.RunID,
+				TaskID: binding.TaskID, Kind: blk.Kind, State: blk.State,
+				Occurrence: blk.Occurrence, OpenedAt: blk.OpenedAt,
+				OccurrenceNo: blk.OccurrenceNo,
+			})
+		}
+	}
+
+	runs, err := s.deps.Store.ListRunsByTask(ctx, q, taskID)
+	if err != nil {
+		return facts, storeError(err)
+	}
+	for _, run := range runs {
+		attempt, err := s.deps.Store.LaunchAttemptForRun(ctx, q, run.ID)
+		if err != nil {
+			if errors.Is(err, sqlite.ErrNotFound) {
+				continue
+			}
+			return facts, storeError(err)
+		}
+		if attempt.Outcome != sqlite.AttemptUnknown {
+			continue
+		}
+		// An unknown send stays unknown until a reconciliation concludes it. A
+		// conclusion that the program never started, or that it ended, closes
+		// it; an unknown or associated conclusion does not.
+		proof, err := s.deps.Store.LatestReconciliation(ctx, q, run.ID)
+		if err != nil && !errors.Is(err, sqlite.ErrNotFound) {
+			return facts, storeError(err)
+		}
+		if proof != nil && proof.Conclusion != nil &&
+			(*proof.Conclusion == sqlite.ReconcileConclusionNotStarted ||
+				*proof.Conclusion == sqlite.ReconcileConclusionEnded) {
+			continue
+		}
+		nodeID := ""
+		if run.NodeID != nil {
+			nodeID = *run.NodeID
+		}
+		facts.UnknownExecutions = append(facts.UnknownExecutions, acceptance.UnknownExecutionRef{
+			RunID: run.ID, AssignmentID: run.AssignmentID, AttemptID: attempt.ID,
+			AttemptOutcome: attempt.Outcome, NodeID: nodeID, Phase: run.Phase,
+		})
+	}
 	return facts, nil
 }
 

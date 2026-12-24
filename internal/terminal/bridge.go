@@ -57,6 +57,14 @@ type SessionInfo struct {
 	NodeLabel   string
 	Cols        int
 	Rows        int
+	// NodeID is the node the execution runs on and ProcessAddress the terminal
+	// address the runtime named. Together with the process facts they are the
+	// identity a run binding is checked against: an address on its own is not an
+	// identity, because the same address on another node is another execution.
+	NodeID         string
+	ProcessAddress string
+	ProcessCreated *int64
+	ProcessPID     *int64
 	// Trusted is a confirmed node observation. A client self report is never
 	// trusted and therefore never enough to write input.
 	Trusted bool
@@ -259,6 +267,9 @@ type SessionView struct {
 	Control      ControlView            `json:"control"`
 	PendingCount int                    `json:"pending_blocks"`
 	Blocks       []sqlite.TerminalBlock `json:"blocks,omitempty"`
+	// Binding names the execution this terminal shows. It is absent until the
+	// control service has bound the session to a verified launch receipt.
+	Binding *BindingView `json:"binding,omitempty"`
 }
 
 // ControlView is the current write authority of a session: who holds it, since
@@ -360,6 +371,10 @@ func (b *Bridge) viewOf(ctx context.Context, ses *session) (SessionView, error) 
 			pending++
 		}
 	}
+	binding, err := b.BindingOf(ctx, ses.id)
+	if err != nil {
+		return SessionView{}, err
+	}
 	return SessionView{
 		SessionID:    ses.id,
 		DisplayName:  info.DisplayName,
@@ -373,6 +388,7 @@ func (b *Bridge) viewOf(ctx context.Context, ses *session) (SessionView, error) 
 		Control:      ses.controlView(),
 		PendingCount: pending,
 		Blocks:       blocks,
+		Binding:      binding,
 	}, nil
 }
 

@@ -558,6 +558,12 @@ func (a *Attachment) authorizeAndForward(msg ClientMessage, kind string) error {
 	if !info.Interactive {
 		return deny(DenyProgramNotRunning, "程序已不可交互")
 	}
+	// 3.5. A terminal bound to an execution is checked against that execution on
+	//      every frame: the identity the receipt named, its isolation, and
+	//      whether it was cancelled or stopped since the last frame.
+	if err := a.b.boundExecutionDenial(info); err != nil {
+		return err
+	}
 
 	// 4. Length and rate, before anything is forwarded.
 	if len(msg.Data) == 0 {
@@ -690,6 +696,9 @@ func (a *Attachment) authorizeControl(msg ClientMessage) error {
 	if info.Isolated {
 		return deny(DenySessionIsolated, "该执行已隔离")
 	}
+	if err := a.b.boundExecutionDenial(info); err != nil {
+		return err
+	}
 	ses := a.ses
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
@@ -758,6 +767,11 @@ func (b *Bridge) TakeControl(ctx context.Context, a *Attachment, expectedEpoch u
 		return ControlGrant{}, ErrSessionNotFound
 	}
 	if !info.Trusted || info.Isolated || !info.Interactive {
+		return ControlGrant{}, ErrControlRefused
+	}
+	// A bound execution that is isolated, cancelled or stopped hands out no new
+	// write authority, whatever the connection already held.
+	if err := b.boundExecutionDenial(info); err != nil {
 		return ControlGrant{}, ErrControlRefused
 	}
 	now := b.nowMS()

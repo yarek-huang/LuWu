@@ -35,6 +35,12 @@ const (
 	BlockerEvidenceConflict     = "EVIDENCE_CONFLICT"
 	BlockerAssignmentNotPassed  = "ASSIGNMENT_DELIVERY_NOT_CONFIRMED"
 	BlockerTaskNotAcceptable    = "TASK_STATE_NOT_ACCEPTABLE"
+	// BlockerTerminalUnresolved is a terminal that is bound to one of this
+	// task's executions and still carries an unresolved blocking condition. A
+	// block that was only read is still unresolved.
+	BlockerTerminalUnresolved = "TERMINAL_BLOCK_UNRESOLVED"
+	// BlockerExecutionUnknown is a launch whose outcome was never verified.
+	BlockerExecutionUnknown = "EXECUTION_OUTCOME_UNKNOWN"
 )
 
 // verification methods of an acceptance item and of an evidence record.
@@ -175,6 +181,33 @@ type MaterialRef struct {
 	Digest     string `json:"content_digest"`
 }
 
+// TerminalBlockRef is one unresolved blocking condition of a terminal that is
+// bound to an execution of this task. A read block is still unresolved: reading
+// it did not lift the condition, only a human resolution does.
+type TerminalBlockRef struct {
+	SessionID    string `json:"session_id"`
+	BlockID      string `json:"block_id"`
+	RunID        string `json:"run_id"`
+	TaskID       string `json:"task_id"`
+	Kind         string `json:"kind"`
+	State        string `json:"state"`
+	Occurrence   string `json:"occurrence"`
+	OpenedAt     int64  `json:"opened_at"`
+	OccurrenceNo int    `json:"occurrence_no"`
+}
+
+// UnknownExecutionRef is one launch whose outcome was never verified. A send
+// that may or may not have started is not a finished execution, so it blocks
+// acceptance until a reconciliation concludes it.
+type UnknownExecutionRef struct {
+	RunID          string `json:"run_id"`
+	AssignmentID   string `json:"assignment_id"`
+	AttemptID      string `json:"attempt_id"`
+	AttemptOutcome string `json:"attempt_outcome"`
+	NodeID         string `json:"node_id,omitempty"`
+	Phase          string `json:"phase"`
+}
+
 // Facts is everything the rules need about one task at one moment.
 type Facts struct {
 	TaskID        string
@@ -188,6 +221,11 @@ type Facts struct {
 	Materials     map[string]MaterialRef
 	Evidence      []EvidenceRef
 	Conflicts     []ConflictRef
+	// TerminalBlocks and UnknownExecutions carry the execution side of the
+	// task: an unresolved terminal blocker or an unverified launch keeps the
+	// task from being accepted no matter how complete the evidence is.
+	TerminalBlocks    []TerminalBlockRef
+	UnknownExecutions []UnknownExecutionRef
 }
 
 // Blocker is one reason a task cannot be accepted now.
@@ -247,10 +285,15 @@ const (
 	SectionCandidates  = "candidates"
 	SectionEvidence    = "evidence"
 	SectionConflicts   = "conflicts"
+	// SectionExecution covers the execution side: the unresolved terminal
+	// blockers of this task's bound terminals and the launches whose outcome
+	// was never verified. A block that only moved from open to read leaves this
+	// section unchanged, because reading it did not lift anything.
+	SectionExecution = "execution"
 )
 
 // SectionOrder is the fixed order of the token sections.
-var SectionOrder = []string{SectionScope, SectionAssignments, SectionCandidates, SectionEvidence, SectionConflicts}
+var SectionOrder = []string{SectionScope, SectionAssignments, SectionCandidates, SectionEvidence, SectionConflicts, SectionExecution}
 
 // Evaluate computes the acceptance review of one task. The result is a pure
 // function of facts: the same facts give the same token, which is what makes an
@@ -355,6 +398,36 @@ func Evaluate(facts Facts) Review {
 			Details: map[string]any{
 				"conflict_id": c.ID, "item_id": c.ItemID, "item_revision": c.ItemRevision,
 				"scope_ref": c.ScopeRef, "members": c.Members,
+			},
+		})
+	}
+
+	// An unresolved terminal blocker of an execution of this task blocks the
+	// acceptance: the execution is not in a state a person confirmed. A block
+	// that was only read is still unresolved, and a block of another task's
+	// terminal never appears in these facts at all.
+	for _, tb := range sortedTerminalBlocks(facts.TerminalBlocks) {
+		review.Blockers = append(review.Blockers, Blocker{
+			Code:    BlockerTerminalUnresolved,
+			Message: "该任务的终端仍有未解除的阻塞，不能验收",
+			Details: map[string]any{
+				"session_id": tb.SessionID, "block_id": tb.BlockID, "run_id": tb.RunID,
+				"task_id": tb.TaskID, "kind": tb.Kind, "state": tb.State,
+				"occurrence": tb.Occurrence, "opened_at": tb.OpenedAt,
+			},
+		})
+	}
+
+	// A launch whose outcome was never verified is not a finished execution: it
+	// keeps the task from being accepted until a reconciliation concludes it.
+	for _, ue := range sortedUnknownExecutions(facts.UnknownExecutions) {
+		review.Blockers = append(review.Blockers, Blocker{
+			Code:    BlockerExecutionUnknown,
+			Message: "该任务仍有未核实的执行，不能验收",
+			Details: map[string]any{
+				"run_id": ue.RunID, "assignment_id": ue.AssignmentID,
+				"attempt_id": ue.AttemptID, "attempt_outcome": ue.AttemptOutcome,
+				"node_id": ue.NodeID, "phase": ue.Phase,
 			},
 		})
 	}
@@ -733,6 +806,7 @@ func token(facts Facts, review Review) (string, map[string]string) {
 		SectionCandidates:  digestOf(candidatesSection(review)),
 		SectionEvidence:    digestOf(evidenceSection(facts, review)),
 		SectionConflicts:   digestOf(conflictsSection(facts)),
+		SectionExecution:   digestOf(executionSection(facts)),
 	}
 	parts := make([]string, 0, len(SectionOrder))
 	for _, name := range SectionOrder {
@@ -884,6 +958,53 @@ func conflictsSection(facts Facts) map[string]any {
 		})
 	}
 	return map[string]any{"conflicts": rows}
+}
+
+// executionSection is the token section of the execution side. Only unresolved
+// blockers and unverified launches are in it: a block that moved from open to
+// read has the same unresolved state, so the digest does not move either.
+func executionSection(facts Facts) map[string]any {
+	blocks := make([]map[string]any, 0, len(facts.TerminalBlocks))
+	for _, tb := range sortedTerminalBlocks(facts.TerminalBlocks) {
+		blocks = append(blocks, map[string]any{
+			"session_id": tb.SessionID, "block_id": tb.BlockID, "run_id": tb.RunID,
+			"task_id": tb.TaskID, "kind": tb.Kind, "occurrence": tb.Occurrence,
+			"opened_at": tb.OpenedAt, "occurrence_no": tb.OccurrenceNo,
+		})
+	}
+	unknown := make([]map[string]any, 0, len(facts.UnknownExecutions))
+	for _, ue := range sortedUnknownExecutions(facts.UnknownExecutions) {
+		unknown = append(unknown, map[string]any{
+			"run_id": ue.RunID, "assignment_id": ue.AssignmentID,
+			"attempt_id": ue.AttemptID, "attempt_outcome": ue.AttemptOutcome,
+			"node_id": ue.NodeID, "phase": ue.Phase,
+		})
+	}
+	return map[string]any{"terminal_blocks": blocks, "unknown_executions": unknown}
+}
+
+// sortedTerminalBlocks orders unresolved terminal blockers deterministically.
+func sortedTerminalBlocks(in []TerminalBlockRef) []TerminalBlockRef {
+	out := append([]TerminalBlockRef{}, in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SessionID != out[j].SessionID {
+			return out[i].SessionID < out[j].SessionID
+		}
+		return out[i].BlockID < out[j].BlockID
+	})
+	return out
+}
+
+// sortedUnknownExecutions orders unverified launches deterministically.
+func sortedUnknownExecutions(in []UnknownExecutionRef) []UnknownExecutionRef {
+	out := append([]UnknownExecutionRef{}, in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RunID != out[j].RunID {
+			return out[i].RunID < out[j].RunID
+		}
+		return out[i].AttemptID < out[j].AttemptID
+	})
+	return out
 }
 
 // ScopeRefOf is the canonical scope key of one verification: the exact inputs a

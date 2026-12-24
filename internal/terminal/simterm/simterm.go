@@ -17,6 +17,12 @@ import (
 	"github.com/yarek-huang/LuWu/internal/terminal"
 )
 
+// DefaultNodeID is the node a simulated terminal stands for when a test does
+// not name one. Every simulated terminal carries a node identity: the bridge
+// checks a run binding against node and process together, so a source that
+// reported an address only could not be bound to an execution at all.
+const DefaultNodeID = "node-sim"
+
 // Terminal is one simulated terminal record.
 type Terminal struct {
 	src *Source
@@ -25,6 +31,10 @@ type Terminal struct {
 	mu          sync.Mutex
 	name        string
 	nodeLabel   string
+	nodeID      string
+	procAddress string
+	procCreated *int64
+	procPid     *int64
 	cols, rows  int
 	trusted     bool
 	isolated    bool
@@ -76,6 +86,26 @@ func WithName(name string) Option { return func(t *Terminal) { t.name = name } }
 // WithNode sets the node label the session belongs to.
 func WithNode(label string) Option { return func(t *Terminal) { t.nodeLabel = label } }
 
+// WithIdentity sets the node and the process the simulated terminal stands for.
+// A run binding is checked against exactly this identity, so a test that binds
+// a terminal to an execution has to say which node and which process it is:
+// the same address on another node is another execution and never inherits the
+// binding.
+func WithIdentity(nodeID, address string, created, pid int64) Option {
+	return func(t *Terminal) {
+		t.nodeID = nodeID
+		t.procAddress = address
+		c, p := created, pid
+		t.procCreated = &c
+		t.procPid = &p
+	}
+}
+
+// WithNodeID moves the simulated terminal to another node without touching its
+// process. It exists to show that an address alone does not identify an
+// execution: two nodes may both call a terminal `t1`.
+func WithNodeID(nodeID string) Option { return func(t *Terminal) { t.nodeID = nodeID } }
+
 // WithSize sets the initial terminal size.
 func WithSize(cols, rows int) Option {
 	return func(t *Terminal) { t.cols, t.rows = cols, rows }
@@ -99,6 +129,8 @@ func (s *Source) Add(id string, opts ...Option) *Terminal {
 		src:         s,
 		id:          id,
 		name:        id,
+		nodeID:      DefaultNodeID,
+		procAddress: id,
 		cols:        80,
 		rows:        24,
 		trusted:     true,
@@ -362,6 +394,10 @@ func (s *Source) Session(id string) (terminal.SessionInfo, bool) {
 		ID:             t.id,
 		DisplayName:    t.name,
 		NodeLabel:      t.nodeLabel,
+		NodeID:         t.nodeID,
+		ProcessAddress: t.procAddress,
+		ProcessCreated: t.procCreated,
+		ProcessPID:     t.procPid,
 		Cols:           t.cols,
 		Rows:           t.rows,
 		Trusted:        t.trusted,

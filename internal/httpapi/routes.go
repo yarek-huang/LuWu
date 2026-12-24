@@ -110,6 +110,10 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/terminal-sessions/{id}/control", s.handleTakeControl)
 	rt.handle("DELETE /api/v1/terminal-sessions/{id}/control", s.handleReleaseControl)
 	rt.handle("GET /api/v1/inbox", s.handleInbox)
+	// Binding a terminal to the execution it shows. The browser names a
+	// session at most; the run, its assignment, its task and the node and
+	// process identity all come from the acknowledged launch receipt.
+	rt.handle("POST /api/v1/runs/{id}/terminal-bindings", s.handleBindTerminal)
 
 	// Recovery mode exit.
 	rt.handle("POST /api/v1/control/activation", s.handleActivate)

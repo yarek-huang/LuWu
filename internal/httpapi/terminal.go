@@ -399,6 +399,13 @@ type inboxSessionSummary struct {
 	Control     terminal.ControlView `json:"control"`
 	Trusted     bool                 `json:"node_trusted"`
 	Isolated    bool                 `json:"isolated"`
+	// RunID, AssignmentID and TaskID name the execution the session is bound
+	// to. They are the real ids from the binding, so the inbox can isolate by
+	// task and open the task the terminal belongs to instead of treating a
+	// session id as one. They are absent while the session is unbound.
+	RunID        string `json:"run_id,omitempty"`
+	AssignmentID string `json:"assignment_id,omitempty"`
+	TaskID       string `json:"task_id,omitempty"`
 }
 
 // handleInbox is the inbox projection: every pending blocker, with the four
@@ -436,7 +443,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, ses := range views {
-		summaries[ses.SessionID] = inboxSessionSummary{
+		summary := inboxSessionSummary{
 			SessionID:   ses.SessionID,
 			DisplayName: ses.DisplayName,
 			NodeLabel:   ses.NodeLabel,
@@ -445,6 +452,12 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 			Trusted:     ses.Trusted,
 			Isolated:    ses.Isolated,
 		}
+		if ses.Binding != nil {
+			summary.RunID = ses.Binding.RunID
+			summary.AssignmentID = ses.Binding.AssignmentID
+			summary.TaskID = ses.Binding.TaskID
+		}
+		summaries[ses.SessionID] = summary
 	}
 
 	items := make([]inboxItem, 0, len(blocks))
@@ -452,8 +465,16 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		summary, ok := summaries[b.SessionID]
 		if !ok {
 			// The source no longer offers the session: the block is still
-			// pending and still listed, without inventing facts for it.
+			// pending and still listed, without inventing facts for it. The
+			// binding survives the session, so the task id it carries is still
+			// the real one.
 			summary = inboxSessionSummary{SessionID: b.SessionID, DisplayName: b.SessionID}
+			binding, err := bridge.BindingOf(r.Context(), b.SessionID)
+			if err == nil && binding != nil {
+				summary.RunID = binding.RunID
+				summary.AssignmentID = binding.AssignmentID
+				summary.TaskID = binding.TaskID
+			}
 		}
 		items = append(items, inboxItem{Block: viewOfBlock(b), Session: summary})
 	}

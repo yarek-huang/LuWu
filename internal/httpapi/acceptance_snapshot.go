@@ -21,10 +21,16 @@ type acceptanceSnapshot struct {
 	Materials       []snapshotMaterial    `json:"materials"`
 	Evidence        []snapshotEvidence    `json:"evidence"`
 	Conflicts       []snapshotConflict    `json:"conflicts"`
-	Review          snapshotReview        `json:"review"`
-	Decision        snapshotDecision      `json:"decision"`
-	ReopenChain     []map[string]any      `json:"reopen_chain"`
-	Coverage        map[string]any        `json:"coverage"`
+	// TerminalBindings, TerminalBlocks and UnknownExecutions freeze the
+	// execution side of the accepted moment: which terminal showed which
+	// execution and that no blocker or unverified launch was left open.
+	TerminalBindings  []snapshotTerminalBinding        `json:"terminal_bindings"`
+	TerminalBlocks    []acceptance.TerminalBlockRef    `json:"terminal_blocks"`
+	UnknownExecutions []acceptance.UnknownExecutionRef `json:"unknown_executions"`
+	Review            snapshotReview                   `json:"review"`
+	Decision          snapshotDecision                 `json:"decision"`
+	ReopenChain       []map[string]any                 `json:"reopen_chain"`
+	Coverage          map[string]any                   `json:"coverage"`
 }
 
 type snapshotTask struct {
@@ -309,6 +315,23 @@ func (s *Server) buildAcceptanceSnapshot(ctx context.Context, tx *sql.Tx, task s
 		materialIDs = append(materialIDs, materialID)
 	}
 	sort.Strings(materialIDs)
+	// The execution side of the accepted moment: which terminal showed which
+	// execution, and that nothing was left unresolved.
+	snapshot.TerminalBindings = []snapshotTerminalBinding{}
+	snapshot.TerminalBlocks = nonNilTerminalBlocks(facts.TerminalBlocks)
+	snapshot.UnknownExecutions = nonNilUnknownExecutions(facts.UnknownExecutions)
+	bindings, err := s.deps.Store.ListTerminalBindingsByTask(ctx, tx, task.ID)
+	if err != nil {
+		return snapshot, storeError(err)
+	}
+	for _, b := range bindings {
+		snapshot.TerminalBindings = append(snapshot.TerminalBindings, snapshotTerminalBinding{
+			SessionID: b.SessionID, RunID: b.RunID, AssignmentID: b.AssignmentID,
+			TaskID: b.TaskID, NodeID: b.NodeID, ProcessAddress: b.ProcessAddress,
+			BoundAt: b.BoundAt, LaunchAttemptID: b.LaunchAttemptID,
+		})
+	}
+
 	for _, materialID := range materialIDs {
 		material := facts.Materials[materialID]
 		snapshot.Materials = append(snapshot.Materials, snapshotMaterial{
@@ -406,4 +429,33 @@ func (s *Server) candidateAvailability(ctx context.Context, q sqlite.Querier, ca
 		return nil, storeError(err)
 	}
 	return out, nil
+}
+
+// snapshotTerminalBinding is one frozen binding of a terminal to an execution.
+type snapshotTerminalBinding struct {
+	SessionID       string `json:"session_id"`
+	RunID           string `json:"run_id"`
+	AssignmentID    string `json:"assignment_id"`
+	TaskID          string `json:"task_id"`
+	NodeID          string `json:"node_id"`
+	ProcessAddress  string `json:"process_address"`
+	LaunchAttemptID string `json:"launch_attempt_id"`
+	BoundAt         int64  `json:"bound_at"`
+}
+
+// nonNilTerminalBlocks renders an empty execution section as an empty list
+// rather than null: "no unresolved blocker" is a positive statement.
+func nonNilTerminalBlocks(in []acceptance.TerminalBlockRef) []acceptance.TerminalBlockRef {
+	if in == nil {
+		return []acceptance.TerminalBlockRef{}
+	}
+	return in
+}
+
+// nonNilUnknownExecutions renders "no unverified launch" as an empty list.
+func nonNilUnknownExecutions(in []acceptance.UnknownExecutionRef) []acceptance.UnknownExecutionRef {
+	if in == nil {
+		return []acceptance.UnknownExecutionRef{}
+	}
+	return in
 }
