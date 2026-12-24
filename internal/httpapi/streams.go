@@ -120,8 +120,11 @@ func (s *Server) handleIssueTicket(w http.ResponseWriter, r *http.Request) {
 				return result{}, newError(http.StatusUnprocessableEntity, CodeInvalidRequest,
 					"终端流 ticket 必须指定 session_id").with("kind", kind)
 			}
-			if _, err := bridge.SessionViewOf(ctx, sessionID); err != nil {
-				return result{}, terminalError(err)
+			// The session check reads only the source: registering a session
+			// would be a write inside this transaction.
+			if !bridge.HasSession(sessionID) {
+				return result{}, newError(http.StatusNotFound, CodeTerminalNotFound,
+					"终端会话不存在")
 			}
 			target = &sessionID
 			path = TerminalPath + "?session_id=" + sessionID

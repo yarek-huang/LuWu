@@ -317,6 +317,20 @@ func (a *Attachment) Detach(reason string) {
 	a.ses.wakeAll()
 }
 
+// Deny tells the browser why a frame was refused, through the same queue the
+// stream uses so only one goroutine ever writes to the socket. The message
+// carries the reason and never the frame.
+func (a *Attachment) Deny(code, message string) {
+	a.sendNow(ServerMessage{
+		Type:         MsgError,
+		SessionID:    a.ses.id,
+		ConnectionID: a.id,
+		StreamEpoch:  a.streamEpoch,
+		Code:         code,
+		Message:      message,
+	})
+}
+
 // Closed reports whether the connection has ended.
 func (a *Attachment) Closed() bool {
 	a.stateMu.Lock()

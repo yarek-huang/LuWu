@@ -326,6 +326,13 @@ func (b *Bridge) SessionFacts(ctx context.Context, sessionID string) (FactsView,
 	return facts, history, nil
 }
 
+// HasSession reports whether the wired source offers this session. It reads
+// nothing from the store, so it is safe inside a write transaction.
+func (b *Bridge) HasSession(sessionID string) bool {
+	_, ok := b.sessionInfo(sessionID)
+	return ok
+}
+
 func (b *Bridge) sessionInfo(sessionID string) (SessionInfo, bool) {
 	if !b.SourceWired() {
 		return SessionInfo{}, false

@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
@@ -591,7 +590,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	// connection and revokes its write authority.
 	defer attachment.Detach(terminal.EndDetached)
 
-	streamCtx, cancel := context.WithCancel(conn.CloseRead(ctx))
+	// The reader below owns the read side, so CloseRead is not used: it would
+	// consume and discard every frame before the authorization chain saw it.
+	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	// Writer: drain the attachment queue into the socket.
@@ -679,20 +680,7 @@ func (s *Server) dispatchClientFrame(ctx context.Context, conn *websocket.Conn,
 // in the audit trail. The frame's bytes are never part of either.
 func (s *Server) reportDenial(ctx context.Context, conn *websocket.Conn,
 	a *terminal.Attachment, reason, message string) {
-	body, err := jsonMarshal(terminal.ServerMessage{
-		Type:         terminal.MsgError,
-		SessionID:    "",
-		ConnectionID: a.ID(),
-		StreamEpoch:  a.StreamEpoch(),
-		Code:         reason,
-		Message:      message,
-	})
-	if err != nil {
-		return
-	}
-	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	_ = conn.Write(writeCtx, websocket.MessageText, body)
+	a.Deny(reason, message)
 
 	now := s.nowMS()
 	_ = s.deps.Store.WriteTx(context.WithoutCancel(ctx), func(ctx context.Context, tx *sql.Tx) error {
@@ -704,9 +692,6 @@ func (s *Server) reportDenial(ctx context.Context, conn *websocket.Conn,
 		}, now)
 	})
 }
-
-// jsonMarshal is a seam so the denial encoder stays trivially testable.
-func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 
 // controlView is the API shape of one control grant.
 type controlGrantView struct {
