@@ -1,0 +1,119 @@
+{
+  "note": "L0 对照记录。字段取自 herdr-core v0.1.23 标签（提交 d21484342a1431b018f41e753b328ad049983649）的 schema/hc.openrpc.json 与 schema/README.md。本轮没有运行 hc，也没有把上游 schema 全文收入仓库；schema_sha256 是从该文件规范化得到的摘要，只能按同一规范化方式复算。",
+  "upstream": {
+    "repo": "herdrdev/herdr-core",
+    "tag": "v0.1.23",
+    "commit": "d21484342a1431b018f41e753b328ad049983649",
+    "commit_time": "2026-12-01T15:41:42Z",
+    "schema_path": "schema/hc.openrpc.json",
+    "schema_sha256": "64dc830148d567e07cf2504a17b13606c581aab9d9a7ed679e8ced203c4ac95f",
+    "schema_digest_recipe": "json.dumps(obj, sort_keys=True, separators=(\",\", \":\"), ensure_ascii=False) 后取 SHA-256",
+    "schema_method_count": 36,
+    "schema_info_version": "0.1.23"
+  },
+  "protocol": {
+    "generation": 1,
+    "api_status": "preview",
+    "version": "0.1.23",
+    "connection_modes": ["plain", "framed"],
+    "frame_header": {
+      "layout": "channel u32 LE | kind u8 | len u32 LE | payload",
+      "header_bytes": 9,
+      "max_payload_bytes": 16777216
+    },
+    "frame_kinds": {
+      "0": "DATA",
+      "1": "CREDIT",
+      "2": "CLOSE",
+      "3": "RESIZE",
+      "4": "FOCUS",
+      "5": "FACTS",
+      "6": "AUTOMATIC_INPUT"
+    },
+    "flow_control": {
+      "initial_credit_bytes": 262144,
+      "repaint_threshold_bytes": 4194304,
+      "repaint_note": "viewer 落后超过 4 MiB 时以新屏重绘代替积压，原始输出不保证无损"
+    },
+    "events": {
+      "heartbeat_seconds": 15,
+      "missed_replaces_snapshot": true,
+      "seq_resets_with_core_process": true,
+      "types": [
+        "created", "lost", "restarted", "keep", "finished", "removed",
+        "status", "turn", "title", "labels", "size", "foreground"
+      ],
+      "doc_event_type": "doc"
+    },
+    "terminal_reasons": [
+      "exited", "killed", "server_stop", "host_shutdown",
+      "holder_lost", "stopped_by_restart", "signaled", "spawn_pending"
+    ],
+    "hello_features": ["automatic_input", "resize_notifications"],
+    "error_kinds": [
+      "already_added", "blocked", "cancelled", "config", "conflict", "edit_failed",
+      "finished", "hc_missing", "incompatible", "internal", "invalid_params",
+      "invalid_template", "io", "live", "machine_unknown", "name_taken",
+      "needs_framed", "needs_target", "needs_update", "not_found", "not_text",
+      "spawn_failed", "status_mismatch", "unavailable", "unreachable",
+      "unsupported_generation"
+    ],
+    "methods": [
+      "doc.get",
+      "doc.set",
+      "events.subscribe",
+      "file.edit",
+      "file.read",
+      "file.write",
+      "hello",
+      "machine.add",
+      "machine.connect",
+      "machine.exec",
+      "machine.list",
+      "machine.rename",
+      "machine.rm",
+      "rpc.discover",
+      "server.restart",
+      "server.status",
+      "server.stop",
+      "templates.list",
+      "terminal.attach",
+      "terminal.get",
+      "terminal.interrupt",
+      "terminal.keep",
+      "terminal.keys",
+      "terminal.kill",
+      "terminal.label",
+      "terminal.list",
+      "terminal.put",
+      "terminal.put_abort",
+      "terminal.put_begin",
+      "terminal.put_chunk",
+      "terminal.put_finish",
+      "terminal.read",
+      "terminal.rm",
+      "terminal.run",
+      "terminal.send",
+      "terminal.wait"
+    ]
+  },
+  "not_in_this_release": {
+    "note": "同版本 master 新增内容不纳入首轮，收到时按未知处理。",
+    "methods": [
+      "machine.access",
+      "machine.block",
+      "network.invite.cancel",
+      "network.invite.create",
+      "network.invite.list",
+      "network.leave",
+      "network.login.cancel",
+      "network.login.start",
+      "network.login.wait",
+      "network.relays",
+      "network.status",
+      "stream.check",
+      "stream.open"
+    ],
+    "frame_kinds": ["7 SIZE_CONTROL"]
+  }
+}

@@ -1,0 +1,547 @@
+package sim_test
+
+import (
+	"context"
+	"net"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/yarek-huang/LuWu/internal/runtime"
+	"github.com/yarek-huang/LuWu/internal/runtime/hc0123"
+	"github.com/yarek-huang/LuWu/internal/runtime/sim"
+)
+
+// harness 把模拟 core、固定发行版客户端与发送入口连起来。
+type harness struct {
+	t      *testing.T
+	core   *sim.Core
+	client *hc0123.Client
+	gate   *runtime.LaunchGate
+}
+
+func newHarness(t *testing.T, opts ...sim.Option) *harness {
+	t.Helper()
+	core := sim.NewCore(opts...)
+	c1, c2 := net.Pipe()
+	core.Serve(c2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, snap, err := hc0123.Dial(ctx, "node-a", c1)
+	if err != nil {
+		t.Fatalf("dial: %v (report=%+v)", err, snap.Report)
+	}
+	t.Cleanup(func() { _ = client.Close(); _ = c1.Close() })
+
+	return &harness{t: t, core: core, client: client, gate: runtime.NewLaunchGate()}
+}
+
+func (h *harness) ctx() context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	h.t.Cleanup(cancel)
+	return ctx
+}
+
+func (h *harness) claim(runID string, argv []string, cwd string) runtime.LaunchClaim {
+	return runtime.LaunchClaim{
+		RequestID: "req-" + runID, RunID: runID, Node: "node-a",
+		Phase: runtime.PhaseSendClaimed, SendClaimed: true,
+		ClaimedAt:    time.Now().Add(-time.Second),
+		Argv:         argv,
+		Cwd:          cwd,
+		Labels:       map[string]string{"luwu.run": runID},
+		CoreIDAtSend: h.core.ID(),
+	}
+}
+
+// observe 用 terminal.list {all:true} 取证，构造核对输入。
+func (h *harness) observe(reachable bool) runtime.NodeObservation {
+	obs := runtime.NodeObservation{Node: "node-a", Reachable: reachable, ObservedAt: time.Now()}
+	if !reachable {
+		return obs
+	}
+	obs.CoreID = h.core.ID()
+	recs, err := h.client.ListIncludingFinished(h.ctx(), runtime.ListRequest{Node: "node-a"})
+	if err != nil {
+		obs.Reachable = false
+		return obs
+	}
+	obs.Terminals = recs
+	return obs
+}
+
+// 验收 1：握手接线、能力协商与落幕时的明确拒绝。
+func TestHandshakeOverWire(t *testing.T) {
+	t.Run("fixed release reaches compatible snapshot", func(t *testing.T) {
+		h := newHarness(t)
+		snap := h.client.Capability()
+		if len(snap.Hello.Methods) != len(sim.NewCore().MethodsForTest()) {
+			t.Fatalf("methods = %d", len(snap.Hello.Methods))
+		}
+		if !snap.Hello.Framed {
+			t.Fatal("connection must be framed after hello")
+		}
+		// 模拟端返回的 rpc.discover 不是固定发行版定义：只记录不一致，不当作一致。
+		if snap.SchemaDigestMatches {
+			t.Fatal("simulated schema must not match the pinned digest")
+		}
+		if snap.SchemaDigest == "" {
+			t.Fatal("schema digest should be recorded")
+		}
+		if !snap.AllowsDispatch() {
+			t.Fatalf("degradations = %v", snap.Report.Degradations)
+		}
+	})
+
+	t.Run("other generation is rejected on dial", func(t *testing.T) {
+		core := sim.NewCore(sim.WithGeneration(2))
+		c1, c2 := net.Pipe()
+		core.Serve(c2)
+		defer func() { _ = c1.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, snap, err := hc0123.Dial(ctx, "node-a", c1)
+		if !runtime.IsKind(err, runtime.ErrLuwuIncompatible) {
+			t.Fatalf("err = %v, want incompatible", err)
+		}
+		if snap.Report.Decision != runtime.Rejected {
+			t.Fatalf("decision = %s", snap.Report.Decision)
+		}
+		if !slices.Contains(snap.Report.Reasons, "unexpected_generation") {
+			t.Fatalf("reasons = %v", snap.Report.Reasons)
+		}
+	})
+
+	t.Run("missing required method is rejected on dial", func(t *testing.T) {
+		core := sim.NewCore(sim.WithoutMethods("terminal.attach"))
+		c1, c2 := net.Pipe()
+		core.Serve(c2)
+		defer func() { _ = c1.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, snap, err := hc0123.Dial(ctx, "node-a", c1)
+		if !runtime.IsKind(err, runtime.ErrLuwuIncompatible) {
+			t.Fatalf("err = %v, want incompatible", err)
+		}
+		if !slices.Equal(snap.Report.MissingMethods, []string{"terminal.attach"}) {
+			t.Fatalf("missing = %v", snap.Report.MissingMethods)
+		}
+	})
+
+	t.Run("unconfirmed feature is degraded and blocks kind 6", func(t *testing.T) {
+		h := newHarness(t, sim.WithoutFeature("automatic_input"))
+		snap := h.client.Capability()
+		if snap.Report.Decision != runtime.Degraded {
+			t.Fatalf("decision = %s", snap.Report.Decision)
+		}
+		if snap.AutomaticInputConfirmed() {
+			t.Fatal("automatic_input must not be confirmed")
+		}
+		if !slices.Contains(snap.Report.Degradations, "automatic_input_unconfirmed") {
+			t.Fatalf("degradations = %v", snap.Report.Degradations)
+		}
+	})
+}
+
+// 验收 1：终端帧与流控。
+func TestAttachFramesAndFlowControl(t *testing.T) {
+	h := newHarness(t)
+	ctx := h.ctx()
+
+	rec, err := h.client.StartOnce(ctx, runtime.StartRequest{
+		Node: "node-a", Argv: []string{"claude"}, Cwd: "/work/repo",
+		Labels: map[string]string{"luwu.run": "run-1"}, NoParent: true,
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	obs, err := h.client.AttachObserved(ctx, runtime.AttachRequest{
+		Terminal: rec.Address, Cols: 100, Rows: 30, ResizeNotifications: true,
+	})
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	if obs.Mode() != runtime.AttachModeObserved {
+		t.Fatalf("mode = %s", obs.Mode())
+	}
+	// 只读附加没有输入权，也不得改尺寸。
+	if err := obs.WriteInput([]byte("rm -rf /\n")); !runtime.IsKind(err, runtime.ErrLuwuInputNotPermitted) {
+		t.Fatalf("observed write err = %v", err)
+	}
+	if err := obs.Resize(80, 24); !runtime.IsKind(err, runtime.ErrLuwuInputNotPermitted) {
+		t.Fatalf("observed resize err = %v", err)
+	}
+	if err := obs.Focus(true); !runtime.IsKind(err, runtime.ErrLuwuInputNotPermitted) {
+		t.Fatalf("observed focus err = %v", err)
+	}
+
+	// 首屏到达，字节保持原有顺序。
+	buf := make([]byte, 256)
+	n, err := obs.Read(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("expected first paint")
+	}
+	// 消费确认按字节计。
+	if err := obs.Consume(n); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+
+	// 慢消费者：viewer 不返 credit 时 core 不会越界发送，且 channel 0 不被阻塞。
+	big := make([]byte, 512*1024)
+	for i := range big {
+		big[i] = 'x'
+	}
+	h.core.SendOutput(string(rec.Address), big)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, pending, _ := h.core.StreamStats(); pending > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, pending, _ := h.core.StreamStats(); pending == 0 {
+		t.Fatal("output beyond credit should stay pending on the core side")
+	}
+	// channel 0 仍然可用。
+	if _, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: rec.Address}); err != nil {
+		t.Fatalf("terminal.get after stalled stream: %v", err)
+	}
+
+	_ = obs.Close()
+}
+
+// 验收 1：事件、心跳与 missed 缺口。
+func TestEventsHeartbeatAndMissed(t *testing.T) {
+	h := newHarness(t)
+	ctx := h.ctx()
+
+	if _, err := h.client.StartOnce(ctx, runtime.StartRequest{
+		Node: "node-a", Argv: []string{"claude"}, Cwd: "/work/repo",
+		Labels: map[string]string{"luwu.run": "run-1"}, NoParent: true,
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	sub, err := h.client.SubscribeSnapshot(ctx, runtime.SubscribeRequest{Node: "node-a"})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if len(sub.Snapshot().Terminals) != 1 {
+		t.Fatalf("snapshot terminals = %d", len(sub.Snapshot().Terminals))
+	}
+
+	h.core.ReportStatus("t1", "working", "")
+	h.core.SendHeartbeat()
+
+	sawStatus, sawHeartbeat := false, false
+	for i := 0; i < 4 && !(sawStatus && sawHeartbeat); i++ {
+		d, err := sub.Next(ctx)
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		switch d.Kind {
+		case runtime.DeliveryEvent:
+			if d.Event.Type == runtime.EventStatus {
+				sawStatus = true
+			}
+		case runtime.DeliveryHeartbeat:
+			sawHeartbeat = true
+		}
+	}
+	if !sawStatus || !sawHeartbeat {
+		t.Fatalf("status=%v heartbeat=%v", sawStatus, sawHeartbeat)
+	}
+
+	// missed：必须用新快照替换视图，并丢弃 seq 不大于快照的事件。
+	h.core.SendMissed()
+	d, err := sub.Next(ctx)
+	if err != nil {
+		t.Fatalf("next missed: %v", err)
+	}
+	for d.Kind != runtime.DeliveryMissed {
+		d, err = sub.Next(ctx)
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+	}
+	if d.Snapshot == nil {
+		t.Fatal("missed must carry a snapshot")
+	}
+	if snap := sub.Snapshot(); snap.Epoch < 2 {
+		t.Fatalf("missed should start a new epoch, got %d", snap.Epoch)
+	}
+	if got := sub.Snapshot().Seq; got != d.Snapshot.Seq {
+		t.Fatalf("snapshot seq = %d, want %d", got, d.Snapshot.Seq)
+	}
+}
+
+// 验收 2：启动回执丢失时关联原 Run，绝不自动重发。
+func TestLostReceiptAssociatesInsteadOfResending(t *testing.T) {
+	h := newHarness(t)
+	claim := h.claim("run-1", []string{"claude"}, "/work/repo")
+	if err := h.gate.Claim(claim); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	// 模拟端照常启动，但不回响应。
+	h.core.DropNextResponse("terminal.run", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := h.gate.StartOnce(ctx, claim, h.client.StartOnce)
+	if err == nil {
+		t.Fatal("expected a timeout without a receipt")
+	}
+	if !runtime.IsAmbiguousLaunch(err) {
+		t.Fatalf("err = %v, want ambiguous", err)
+	}
+	if h.core.RunCount() != 1 {
+		t.Fatalf("run count = %d, want 1 (core did start the program)", h.core.RunCount())
+	}
+
+	// 恢复流程只有查询权限：列表里找到原终端后关联同一个 Run。
+	obs := h.observe(true)
+	dec := runtime.Reconcile(claim, obs)
+	if dec.Action != runtime.ReconcileAssociate {
+		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+	if dec.Address != "t1" {
+		t.Fatalf("address = %s", dec.Address)
+	}
+	if dec.MayResend() {
+		t.Fatal("reconcile must never permit a resend")
+	}
+
+	// 再次尝试发送必须被发送入口拒绝，观测到的启动次数仍是一次。
+	if _, err := h.gate.StartOnce(ctx, claim, h.client.StartOnce); !runtime.IsKind(err, runtime.ErrLuwuAlreadyClaimed) {
+		t.Fatalf("second send err = %v", err)
+	}
+	if h.gate.Attempts(claim.RunID) != 1 {
+		t.Fatalf("attempts = %d, want 1", h.gate.Attempts(claim.RunID))
+	}
+	if h.core.RunCount() != 1 {
+		t.Fatalf("run count = %d, want 1", h.core.RunCount())
+	}
+}
+
+// 验收 2：记录丢失与运行时实例变化时保留 unknown。
+func TestRecordLossKeepsUnknown(t *testing.T) {
+	h := newHarness(t)
+	claim := h.claim("run-2", []string{"claude"}, "/work/repo")
+	if err := h.gate.Claim(claim); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	h.core.DropNextResponse("terminal.run", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := h.gate.StartOnce(ctx, claim, h.client.StartOnce); err == nil {
+		t.Fatal("expected a timeout without a receipt")
+	}
+
+	// 记录丢失：list 为空，但原进程可能仍在运行。
+	h.core.WipeRecords()
+	obs := h.observe(true)
+	if len(obs.Terminals) != 0 {
+		t.Fatalf("terminals = %d, want 0", len(obs.Terminals))
+	}
+	dec := runtime.Reconcile(claim, obs)
+	if dec.Action != runtime.ReconcileKeepUnknown {
+		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+	if dec.MayResend() {
+		t.Fatal("an empty list must never permit a resend")
+	}
+	if h.core.RunCount() != 1 {
+		t.Fatalf("run count = %d, want 1", h.core.RunCount())
+	}
+
+	// 运行时实例变化（core 重启并保留记录）：地址可能被复用，同样不能关联。
+	h2 := newHarness(t)
+	claim2 := h2.claim("run-3", []string{"claude"}, "/work/repo")
+	if err := h2.gate.Claim(claim2); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	h2.core.DropNextResponse("terminal.run", 1)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	if _, err := h2.gate.StartOnce(ctx2, claim2, h2.client.StartOnce); err == nil {
+		t.Fatal("expected a timeout without a receipt")
+	}
+	h2.core.RestartCore(true)
+	obs2 := h2.observe(true)
+	if obs2.CoreID == claim2.CoreIDAtSend {
+		t.Fatal("core id should have changed")
+	}
+	dec2 := runtime.Reconcile(claim2, obs2)
+	if dec2.Action != runtime.ReconcileKeepUnknown {
+		t.Fatalf("action = %s, reasons = %v", dec2.Action, dec2.Reasons)
+	}
+	if dec2.MayResend() {
+		t.Fatal("instance change must never permit a resend")
+	}
+}
+
+// 验收 2：控制服务重启后仍然不重发，并保留占用。
+func TestControlServiceRestartNeverResends(t *testing.T) {
+	h := newHarness(t)
+	claim := h.claim("run-4", []string{"claude"}, "/work/repo")
+	if err := h.gate.Claim(claim); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	h.core.DropNextResponse("terminal.run", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := h.gate.StartOnce(ctx, claim, h.client.StartOnce); err == nil {
+		t.Fatal("expected a timeout without a receipt")
+	}
+
+	// 控制服务重启：内存中的发送入口丢失，状态从持久记录恢复。
+	restarted := runtime.NewLaunchGate()
+	if err := restarted.Restore(claim); err != nil {
+		t.Fatalf("restore after restart: %v", err)
+	}
+	// 持久阶段是 launch_unknown 且已经越过 claim：不得回到可发送。
+	if _, err := restarted.StartOnce(ctx, claim, h.client.StartOnce); !runtime.IsKind(err, runtime.ErrLuwuAlreadyClaimed) {
+		t.Fatalf("start after restart err = %v, want already claimed", err)
+	}
+	if h.core.RunCount() != 1 {
+		t.Fatalf("run count = %d, want 1 after control restart", h.core.RunCount())
+	}
+
+	// 重启后仍可按现场核对原 Run。
+	obs := h.observe(true)
+	dec := runtime.Reconcile(claim, obs)
+	if dec.Action != runtime.ReconcileAssociate {
+		t.Fatalf("action = %s, reasons = %v", dec.Action, dec.Reasons)
+	}
+
+	// 未越过 claim 的执行在重启后才允许首次发送，且只发一次。
+	fresh := runtime.LaunchClaim{
+		RequestID: "req-run-5", RunID: "run-5", Node: "node-a",
+		Phase: runtime.PhasePrepared, SendClaimed: false,
+		ClaimedAt: time.Now(),
+		Argv:      []string{"codex"}, Cwd: "/work/repo2",
+		Labels: map[string]string{"luwu.run": "run-5"},
+	}
+	if dec := runtime.Reconcile(fresh, obs); dec.Action != runtime.ReconcileProvenNotStarted {
+		t.Fatalf("pre-claim reconcile = %s", dec.Action)
+	}
+	if err := restarted.Claim(fresh); err != nil {
+		t.Fatalf("claim fresh: %v", err)
+	}
+	fresh.SendClaimed = true
+	fresh.CoreIDAtSend = h.core.ID()
+	if _, err := restarted.StartOnce(h.ctx(), fresh, h.client.StartOnce); err != nil {
+		t.Fatalf("first send after restart: %v", err)
+	}
+	if h.core.RunCount() != 2 {
+		t.Fatalf("run count = %d, want 2", h.core.RunCount())
+	}
+}
+
+// 验收 3：区分原进程重新附加与 keep 产生的新 shell。
+func TestKeepNewShellIsNotTheOriginalProcess(t *testing.T) {
+	h := newHarness(t)
+	ctx := h.ctx()
+
+	rec, err := h.client.StartOnce(ctx, runtime.StartRequest{
+		Node: "node-a", Argv: []string{"claude"}, Cwd: "/work/repo",
+		Labels: map[string]string{"luwu.run": "run-1"}, NoParent: true,
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	coreID := h.core.ID()
+	before := rec.Record
+
+	// 1) 原进程仍在：重新附加回到同一实例。
+	after, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	out := runtime.ClassifyReattach(before, coreID, after, h.core.ID(), nil)
+	if out.Kind != runtime.ReattachOriginalProcess || !out.AgentSurvived {
+		t.Fatalf("outcome = %+v", out)
+	}
+
+	// 2) keep 丢失原程序：记录仍 live，但程序已不在。
+	h.core.LoseProgram("t1")
+	lost, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
+	if err != nil {
+		t.Fatalf("get after loss: %v", err)
+	}
+	if lost.State != runtime.TerminalLive {
+		t.Fatalf("lost record state = %s, want live", lost.State)
+	}
+	out = runtime.ClassifyReattach(before, coreID, lost, h.core.ID(), nil)
+	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
+		t.Fatalf("after loss outcome = %+v", out)
+	}
+
+	// 3) keep 起了新 shell：地址相同，实例不同，不得显示为原 Agent 恢复。
+	h.core.SpawnReplacement("t1", 5150)
+	shell, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
+	if err != nil {
+		t.Fatalf("get after restart: %v", err)
+	}
+	out = runtime.ClassifyReattach(before, coreID, shell, h.core.ID(), nil)
+	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
+		t.Fatalf("after replacement outcome = %+v", out)
+	}
+	if shell.CreatedMs == before.CreatedMs {
+		t.Fatal("new shell must have a different creation time in the fixture")
+	}
+	if shell.Address != before.Address {
+		t.Fatal("address is reused for the new shell")
+	}
+
+	// 4) 事件法：即使记录要素缺失，lost/restarted 也足以判定不是原进程。
+	evs := []runtime.Event{
+		{Seq: 1, Type: runtime.EventLost, Terminal: "t1"},
+		{Seq: 2, Type: runtime.EventRestarted, Terminal: "t1"},
+	}
+	blind := runtime.TerminalRecord{Address: "t1", State: runtime.TerminalLive}
+	out = runtime.ClassifyReattach(blind, "core-1", blind, "core-1", evs)
+	if out.Kind != runtime.ReattachReplaceShell || out.AgentSurvived {
+		t.Fatalf("event based outcome = %+v", out)
+	}
+}
+
+// 验收 3：core 重启但 holder 仍拥有终端时，原进程仍在，只是历史可能不全。
+func TestCoreCrashKeepsProcessButMarksHistory(t *testing.T) {
+	h := newHarness(t)
+	ctx := h.ctx()
+
+	rec, err := h.client.StartOnce(ctx, runtime.StartRequest{
+		Node: "node-a", Argv: []string{"claude"}, Cwd: "/work/repo", NoParent: true,
+	})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	coreID := h.core.ID()
+	before := rec.Record
+
+	// core 重启并保留记录：同一 holder 仍在跑原程序。
+	h.core.RestartCore(true)
+	after, err := h.client.GetTerminal(ctx, runtime.TerminalRef{Node: "node-a", Address: "t1"})
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if after.Screen != runtime.ScreenInexact {
+		t.Fatalf("screen = %s, want inexact", after.Screen)
+	}
+	out := runtime.ClassifyReattach(before, coreID, after, h.core.ID(), nil)
+	if out.Kind != runtime.ReattachUnknown {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if out.AgentSurvived {
+		t.Fatal("a changed runtime instance cannot prove the agent survived")
+	}
+}
