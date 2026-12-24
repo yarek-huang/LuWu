@@ -1,0 +1,177 @@
+// Package audit holds the vocabulary for sanitized operation records and the
+// logging helpers that keep credentials out of logs.
+//
+// Rule enforced here: an audit summary or a log line never carries a session
+// cookie, a CSRF token, a bootstrap credential, a WebSocket ticket, an
+// Authorization header or a terminal transcript. Values are redacted before
+// they reach a sink, and the request logger never receives header or query
+// values in the first place.
+package audit
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"regexp"
+	"strings"
+	"unicode"
+)
+
+// Result of an audited action.
+const (
+	ResultOK     = "ok"
+	ResultDenied = "denied"
+	ResultFailed = "failed"
+)
+
+// Action names recorded in the audit trail.
+const (
+	ActionInstallCreated   = "installation.created"
+	ActionRecoveryDetected = "installation.recovery_detected"
+	ActionRecoveryRestored = "installation.recovery_restored"
+	ActionActivated        = "installation.activated"
+	ActionSessionBootstrap = "session.bootstrap"
+	ActionSessionRotate    = "session.rotate"
+	ActionSessionRevoke    = "session.revoke"
+	ActionProjectCreate    = "project.create"
+	ActionProjectUpdate    = "project.update"
+	ActionRepoCreate       = "repository.create"
+	ActionTicketIssue      = "stream.ticket_issue"
+)
+
+// Event is one sanitized audit record. It never holds a credential.
+type Event struct {
+	RequestID string
+	ActorID   string
+	ObjectID  string
+	Action    string
+	Result    string
+	Summary   string
+}
+
+// MaxSummary bounds the stored summary so a caller cannot paste a payload or a
+// terminal screen into the audit trail.
+const MaxSummary = 400
+
+var (
+	// keyValueSecret matches `token=...`, `cookie: ...`, `ticket=...` and
+	// friends inside free text.
+	keyValueSecret = regexp.MustCompile(`(?i)\b(cookie|set-cookie|authorization|bearer|token|ticket|csrf[_-]?token|secret|password|passwd|session[_-]?id)\b(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+	// longToken matches a high entropy run: mixed case plus digits, at least 32
+	// characters. UUIDs and lowercase hex digests stay readable on purpose.
+	longToken = regexp.MustCompile(`[A-Za-z0-9_\-+/=]{32,}`)
+	// whitespace collapses newlines so one record stays one line.
+	whitespace = regexp.MustCompile(`\s+`)
+)
+
+// Redacted is the placeholder written instead of a secret value.
+const Redacted = "«redacted»"
+
+// Redact removes credential-shaped values from s and bounds its length.
+func Redact(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := keyValueSecret.ReplaceAllString(s, "${1}${2}"+Redacted)
+	out = longToken.ReplaceAllStringFunc(out, func(run string) string {
+		if looksSecret(run) {
+			return Redacted
+		}
+		return run
+	})
+	out = whitespace.ReplaceAllString(out, " ")
+	out = strings.TrimSpace(out)
+	if len(out) > MaxSummary {
+		// Cut on a rune boundary so a multi byte character is never split.
+		cut := MaxSummary
+		for cut > 0 && !isRuneBoundary(out[cut]) {
+			cut--
+		}
+		out = out[:cut] + "…"
+	}
+	return out
+}
+
+// isRuneBoundary reports whether b is the first byte of a UTF-8 rune.
+func isRuneBoundary(b byte) bool { return b&0xC0 != 0x80 }
+
+func looksSecret(run string) bool {
+	var upper, lower, digit bool
+	for _, r := range run {
+		switch {
+		case unicode.IsUpper(r):
+			upper = true
+		case unicode.IsLower(r):
+			lower = true
+		case unicode.IsDigit(r):
+			digit = true
+		}
+	}
+	return upper && lower && digit
+}
+
+// secretKeys are attribute keys whose value is never written to a log sink.
+var secretKeys = map[string]bool{
+	"cookie":          true,
+	"set-cookie":      true,
+	"authorization":   true,
+	"token":           true,
+	"ticket":          true,
+	"csrf_token":      true,
+	"csrf":            true,
+	"bootstrap_token": true,
+	"session_token":   true,
+	"payload":         true,
+	"body":            true,
+	"query":           true,
+}
+
+// replaceAttr sanitizes every attribute a handler is about to encode: known
+// secret keys lose their value, every other string is redacted defensively.
+func replaceAttr(_ []string, a slog.Attr) slog.Attr {
+	if secretKeys[strings.ToLower(a.Key)] {
+		return slog.String(a.Key, Redacted)
+	}
+	if a.Value.Kind() == slog.KindString {
+		return slog.String(a.Key, Redact(a.Value.String()))
+	}
+	return a
+}
+
+// Options configures a sanitized logger.
+type Options struct {
+	// Level is the minimum level. Defaults to slog.LevelInfo.
+	Level slog.Leveler
+}
+
+// NewLogger returns a JSON logger that redacts credentials on the way out.
+func NewLogger(w io.Writer, opts Options) *slog.Logger {
+	level := opts.Level
+	if level == nil {
+		level = slog.LevelInfo
+	}
+	handler := slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level:       level,
+		ReplaceAttr: replaceAttr,
+	})
+	return slog.New(handler)
+}
+
+// LoggerFromContext returns the logger stored in the context, or a discard
+// logger when the caller did not install one.
+func LoggerFromContext(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok && l != nil {
+		return l
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
+type loggerKey struct{}
+
+// WithLogger installs a logger in the context.
+func WithLogger(ctx context.Context, l *slog.Logger) context.Context {
+	if l == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, loggerKey{}, l)
+}

@@ -1,0 +1,258 @@
+// Package control wires the personal central control service: data directory
+// lock, migrations, install identity, the read-only recovery guard and the
+// browser entry. It is the reusable entry point main and the tests share.
+package control
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/yarek-huang/LuWu/internal/httpapi"
+	"github.com/yarek-huang/LuWu/internal/store/sqlite"
+)
+
+// Version identifies this build in health reports and backup manifests.
+const Version = "0.1.0-dev"
+
+// Names of the files that live in a control data directory.
+const (
+	DatabaseFileName = "luwu.db"
+	installMarker    = "install.id"
+)
+
+// ErrTargetNotEmpty means a restore refused to write into a directory that
+// already holds a control database.
+var ErrTargetNotEmpty = errors.New("control: restore target already contains a database")
+
+// Config configures one control service instance.
+type Config struct {
+	// DataDir is the data directory. It is locked exclusively while running.
+	DataDir string
+	// ListenAddr is the loopback address main binds; recorded for diagnostics.
+	ListenAddr string
+	// AllowedHosts / AllowedOrigins extend the browser entry policy. The
+	// default is loopback Host plus exact same Origin only.
+	AllowedHosts   []string
+	AllowedOrigins []string
+	Logger         *slog.Logger
+	Now            func() time.Time
+
+	SessionTTL   time.Duration
+	IdleTTL      time.Duration
+	TicketTTL    time.Duration
+	BootstrapTTL time.Duration
+
+	// Store tunes the SQLite layer.
+	Store sqlite.Config
+
+	// CredentialSink receives the one time bootstrap credential. It is the
+	// trusted local terminal (stdout); it is never the log sink.
+	CredentialSink io.Writer
+}
+
+func (c Config) normalize() Config {
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+	if c.BootstrapTTL <= 0 {
+		c.BootstrapTTL = httpapi.DefaultBootstrapTTL
+	}
+	if c.CredentialSink == nil {
+		c.CredentialSink = io.Discard
+	}
+	c.Store.Path = filepath.Join(c.DataDir, DatabaseFileName)
+	if c.Store.Now == nil {
+		c.Store.Now = c.Now
+	}
+	return c
+}
+
+// Control is one running control service instance.
+type Control struct {
+	cfg             Config
+	store           *sqlite.Store
+	lock            *sqlite.DirLock
+	api             *httpapi.Server
+	installation    sqlite.Installation
+	identity        sqlite.Identity
+	freshToken      string
+	recoveredCopy   bool
+	closed          bool
+	previousInstall string
+}
+
+// Open locks the data directory, migrates the database, resolves the install
+// identity and prepares the HTTP entry.
+//
+// Three startup cases are distinguished (§11.1, §11.3):
+//   - empty database: a brand new installation, writable, credential printed;
+//   - marker matches the database: ordinary restart, mode kept as stored;
+//   - marker missing or different: this database was copied or restored, so it
+//     gets a new installation identity, recovery read-only mode, revoked
+//     sessions and tickets, and a fresh bootstrap credential.
+func Open(ctx context.Context, cfg Config) (*Control, error) {
+	cfg = cfg.normalize()
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return nil, errors.New("control: empty data directory")
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("control: create data directory: %w", err)
+	}
+
+	lock, err := sqlite.AcquireDirLock(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	store, err := sqlite.Open(cfg.Store)
+	if err != nil {
+		_ = lock.Release()
+		return nil, err
+	}
+	applied, err := store.Migrate(ctx)
+	if err != nil {
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+	if applied > 0 {
+		cfg.Logger.Info("migrations_applied", "count", applied)
+	}
+
+	c := &Control{cfg: cfg, store: store, lock: lock}
+	if err := c.prepareInstallation(ctx); err != nil {
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
+	c.api = httpapi.New(httpapi.Deps{
+		Store:        store,
+		Logger:       cfg.Logger,
+		Now:          cfg.Now,
+		SessionTTL:   cfg.SessionTTL,
+		IdleTTL:      cfg.IdleTTL,
+		TicketTTL:    cfg.TicketTTL,
+		AllowedHosts: cfg.AllowedHosts,
+		// The browser entry accepts the request's own origin, and the SSH
+		// tunnel case is an explicit opt-in here rather than a wildcard.
+		AllowedOrigins: cfg.AllowedOrigins,
+		Version:        Version,
+	})
+	// The credential goes to the trusted terminal, never to the log.
+	fmt.Fprintf(cfg.CredentialSink, "LuWu 控制服务已就绪 数据目录=%s 模式=%s 安装=%s\n",
+		cfg.DataDir, c.installation.Mode, c.installation.ID)
+	if c.freshToken != "" {
+		fmt.Fprintf(cfg.CredentialSink, "一次性引导凭据（有效期 %s，请粘贴到浏览器）：%s\n",
+			cfg.BootstrapTTL, c.freshToken)
+	}
+	return c, nil
+}
+
+// Handler is the HTTP entry of the service.
+func (c *Control) Handler() http.Handler { return c.api.Handler() }
+
+// Store exposes the persistence layer for backup and maintenance commands.
+func (c *Control) Store() *sqlite.Store { return c.store }
+
+// Installation is the resolved installation identity at startup.
+func (c *Control) Installation() sqlite.Installation { return c.installation }
+
+// Identity is the personal actor and workspace.
+func (c *Control) Identity() sqlite.Identity { return c.identity }
+
+// BootstrapCredential is the one time credential issued during Open.
+func (c *Control) BootstrapCredential() string { return c.freshToken }
+
+// RecoveredCopy reports whether Open detected a copied or restored database.
+func (c *Control) RecoveredCopy() bool { return c.recoveredCopy }
+
+// PreviousInstallationID is the identity the restored copy used to carry.
+func (c *Control) PreviousInstallationID() string { return c.previousInstall }
+
+// CurrentInstallation reads the installation row, so callers see mode changes
+// made through the API rather than a stale startup value.
+func (c *Control) CurrentInstallation(ctx context.Context) (sqlite.Installation, error) {
+	inst, err := c.store.Installation(ctx, c.store.Read())
+	if err != nil {
+		return sqlite.Installation{}, err
+	}
+	return *inst, nil
+}
+
+// IssueBootstrapToken mints a fresh one time credential and invalidates any
+// unused one, then returns the plain value for the local terminal.
+func (c *Control) IssueBootstrapToken(ctx context.Context) (string, error) {
+	plain, digest, err := newCredential()
+	if err != nil {
+		return "", err
+	}
+	now := c.cfg.Now().UTC().UnixMilli()
+	inst, err := c.CurrentInstallation(ctx)
+	if err != nil {
+		return "", err
+	}
+	err = c.store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := c.store.ExpireOpenBootstrapTokens(ctx, tx, now); err != nil {
+			return err
+		}
+		return c.store.InsertBootstrapToken(ctx, tx, sqlite.BootstrapToken{
+			ID:             uuid.NewString(),
+			InstallationID: inst.ID,
+			Hash:           digest,
+			CreatedAt:      now,
+			ExpiresAt:      now + c.cfg.BootstrapTTL.Milliseconds(),
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return plain, nil
+}
+
+// Close releases the database and the data directory lock.
+func (c *Control) Close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	var first error
+	if c.store != nil {
+		if err := c.store.Close(); err != nil {
+			first = err
+		}
+	}
+	if c.lock != nil {
+		if err := c.lock.Release(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// newCredential returns a random credential and its digest.
+func newCredential() (string, []byte, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", nil, err
+	}
+	plain := base64.RawURLEncoding.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(plain))
+	return plain, sum[:], nil
+}
