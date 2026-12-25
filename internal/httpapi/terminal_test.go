@@ -421,7 +421,9 @@ func TestInboxDedupReadAndRecurrenceThroughTheAPI(t *testing.T) {
 	term.Report("agent", terminal.StatusAgentBlocked, "permission", "program_report")
 	term.Report("delivery", terminal.StatusDeliveryNone, "", "human")
 
-	// The four kinds converge on the same inbox item the block sits on.
+	// The four kinds converge on the same inbox item the block sits on. The wait
+	// names all four with the status each was reported with: waiting for two of
+	// them would let the other two still be unreported when the assertions run.
 	waitFor(t, func() bool {
 		resp := h.do(http.MethodGet, "/api/v1/inbox", nil, nil)
 		if resp.status != http.StatusOK {
@@ -443,16 +445,18 @@ func TestInboxDedupReadAndRecurrenceThroughTheAPI(t *testing.T) {
 		if !ok {
 			return false
 		}
-		agent, ok := facts["agent"].(map[string]any)
-		if !ok {
-			return false
+		for kind, want := range map[string]string{
+			"connection": terminal.StatusConnectionOnline,
+			"process":    terminal.StatusProcessRunning,
+			"agent":      terminal.StatusAgentBlocked,
+			"delivery":   terminal.StatusDeliveryNone,
+		} {
+			fact, ok := facts[kind].(map[string]any)
+			if !ok || fact["status"] != want {
+				return false
+			}
 		}
-		process, ok := facts["process"].(map[string]any)
-		if !ok {
-			return false
-		}
-		return agent["status"] == terminal.StatusAgentBlocked &&
-			process["status"] == terminal.StatusProcessRunning
+		return true
 	})
 
 	inbox := h.do(http.MethodGet, "/api/v1/inbox", nil, nil)
@@ -482,6 +486,12 @@ func TestInboxDedupReadAndRecurrenceThroughTheAPI(t *testing.T) {
 	}
 	if facts["process"].(map[string]any)["status"].(string) != terminal.StatusProcessRunning {
 		t.Fatalf("process fact=%v", facts["process"])
+	}
+	if facts["connection"].(map[string]any)["status"].(string) != terminal.StatusConnectionOnline {
+		t.Fatalf("connection fact=%v", facts["connection"])
+	}
+	if facts["delivery"].(map[string]any)["status"].(string) != terminal.StatusDeliveryNone {
+		t.Fatalf("delivery fact=%v", facts["delivery"])
 	}
 
 	// The same episode reported again changes nothing.

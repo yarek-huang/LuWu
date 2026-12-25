@@ -669,10 +669,20 @@ func TestFourKindsOfFactsStaySeparate(t *testing.T) {
 	facts = waitForFacts(t, h, func(f terminal.FactsView) bool {
 		return f.Process.Status == terminal.StatusProcessExited
 	})
+	// The two refused observations are pushed after the ended one. Waiting for
+	// the projection only proves the ended fact was recorded, so the wait here
+	// is for the history to hold both of them: a fixed sleep is a guess at how
+	// long the pump needs, not a condition.
+	_, before, err := h.br.SessionFacts(context.Background(), "ses-1")
+	if err != nil {
+		t.Fatalf("facts: %v", err)
+	}
 	h.term.ReportOld(sqlite.FactProcess, terminal.StatusProcessRunning, "", "node_observed",
 		h.clock.Now().Add(-time.Minute).UnixMilli())
 	h.term.Report(sqlite.FactProcess, terminal.StatusProcessRunning, "", "node_observed")
-	time.Sleep(80 * time.Millisecond)
+	history := waitForFactHistory(t, h, func(recs []sqlite.TerminalFactRecord) bool {
+		return len(recs) >= len(before)+2
+	})
 	view, err := h.br.SessionViewOf(context.Background(), "ses-1")
 	if err != nil {
 		t.Fatalf("session view: %v", err)
@@ -681,10 +691,6 @@ func TestFourKindsOfFactsStaySeparate(t *testing.T) {
 		t.Fatalf("process status=%q, want the verified ended to stay", view.Facts.Process.Status)
 	}
 	// The refused observations are kept in the history with their reason.
-	_, history, err := h.br.SessionFacts(context.Background(), "ses-1")
-	if err != nil {
-		t.Fatalf("facts: %v", err)
-	}
 	var refused int
 	for _, rec := range history {
 		if rec.Kind == sqlite.FactProcess && rec.IgnoredReason == "verified_end_is_final" {
@@ -704,7 +710,14 @@ func TestFourKindsOfFactsStaySeparate(t *testing.T) {
 	// verification instead of a running badge.
 	h.term.NewIncarnation("inc-2")
 	h.term.Report(sqlite.FactProcess, terminal.StatusProcessRunning, "", "node_observed")
-	time.Sleep(80 * time.Millisecond)
+	waitForFactHistory(t, h, func(recs []sqlite.TerminalFactRecord) bool {
+		for _, rec := range recs {
+			if rec.Kind == sqlite.FactProcess && rec.Incarnation == "inc-2" {
+				return true
+			}
+		}
+		return false
+	})
 	view, err = h.br.SessionViewOf(context.Background(), "ses-1")
 	if err != nil {
 		t.Fatalf("session view: %v", err)
@@ -715,7 +728,14 @@ func TestFourKindsOfFactsStaySeparate(t *testing.T) {
 
 	// A human mark is kept but never replaces what the program reported.
 	h.term.Report(sqlite.FactAgent, terminal.StatusAgentIdle, "", "human")
-	time.Sleep(80 * time.Millisecond)
+	waitForFactHistory(t, h, func(recs []sqlite.TerminalFactRecord) bool {
+		for _, rec := range recs {
+			if rec.Kind == sqlite.FactAgent && rec.Source == "human" {
+				return true
+			}
+		}
+		return false
+	})
 	view, err = h.br.SessionViewOf(context.Background(), "ses-1")
 	if err != nil {
 		t.Fatalf("session view: %v", err)
@@ -756,6 +776,28 @@ func waitForFacts(t *testing.T, h *bridgeHarness, ok func(terminal.FactsView) bo
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("facts did not reach the expected state: %+v", last)
+	return last
+}
+
+// waitForFactHistory polls the appended fact history until the predicate holds.
+// A refused observation is never part of the projection, so the history is the
+// only place a test can wait for it: it proves the pump recorded what the
+// source reported instead of guessing how long that takes.
+func waitForFactHistory(t *testing.T, h *bridgeHarness, ok func([]sqlite.TerminalFactRecord) bool) []sqlite.TerminalFactRecord {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var last []sqlite.TerminalFactRecord
+	for time.Now().Before(deadline) {
+		_, history, err := h.br.SessionFacts(context.Background(), "ses-1")
+		if err == nil {
+			last = history
+			if ok(last) {
+				return last
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("fact history did not reach the expected state: %+v", last)
 	return last
 }
 
