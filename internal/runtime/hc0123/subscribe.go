@@ -33,6 +33,8 @@ type Subscription struct {
 	view     *View
 	queue    chan runtime.Delivery
 	closed   bool
+	// done 在订阅结束时关闭：Next 立刻返回，不必等满调用方的时限。
+	done chan struct{}
 	// partial 是尚未成行的字节。
 	partial []byte
 	// received 是已在此通道上收到的字节总数。
@@ -78,6 +80,7 @@ func (c *Client) SubscribeSnapshot(ctx context.Context, req runtime.SubscribeReq
 	sub := &Subscription{
 		client:   c,
 		queue:    make(chan runtime.Delivery, 256),
+		done:     make(chan struct{}),
 		snapshot: snap,
 		view:     NewView(1, snap),
 		epoch:    1,
@@ -224,10 +227,21 @@ func (s *Subscription) push(d runtime.Delivery) {
 }
 
 // Next 等待下一条投递。
+//
+// 订阅结束时立刻返回错误，不再干等到调用方自己的时限：调用方据此标 stale
+// 并重连，但不得据此认为远端进程失败。
 func (s *Subscription) Next(ctx context.Context) (runtime.Delivery, error) {
 	select {
 	case d := <-s.queue:
 		return d, nil
+	case <-s.done:
+		// 先排空已经投递的事件：结束不代表丢掉手上已经收到的东西。
+		select {
+		case d := <-s.queue:
+			return d, nil
+		default:
+		}
+		return runtime.Delivery{}, &runtime.Error{Kind: runtime.ErrUnreachable, Message: "subscription closed"}
 	case <-ctx.Done():
 		return runtime.Delivery{}, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: "subscription", Cause: ctx.Err()}
 	}
@@ -235,13 +249,7 @@ func (s *Subscription) Next(ctx context.Context) (runtime.Delivery, error) {
 
 // Close 结束订阅。
 func (s *Subscription) Close() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
-	s.mu.Unlock()
+	s.end()
 
 	s.client.subMu.Lock()
 	if s.client.sub == s {
@@ -254,9 +262,19 @@ func (s *Subscription) Close() error {
 // fail 在连接失效时结束订阅。调用方据此标 stale 并重连，
 // 但不得据此认为远端进程失败。
 func (s *Subscription) fail(err error) {
+	s.end()
+}
+
+// end 结束订阅并唤醒 Next。它幂等：主动 Close 与连接失效可以同时发生。
+func (s *Subscription) end() {
 	s.mu.Lock()
+	closed := s.closed
 	s.closed = true
+	done := s.done
 	s.mu.Unlock()
+	if !closed && done != nil {
+		close(done)
+	}
 }
 
 // NewEpoch 在重连后建立新 epoch 的快照。core 重启会使 seq 归零，

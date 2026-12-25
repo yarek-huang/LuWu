@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -54,11 +55,51 @@ type Client struct {
 	clock func() time.Time
 
 	done chan struct{}
+
+	// hsMu/hs 记录握手阶段的状态。握手看门狗与握手结论都通过这把锁结算：
+	// 谁先拿到它，谁决定这条连接是被定时器关掉还是继续可用。
+	hsMu sync.Mutex
+	hs   handshakeState
 }
+
+// HandshakeTimeout 是 Dial 的默认握手上限。
+//
+// 握手是连接上唯一有独立时限的阶段：调用方的 ctx 更短时用调用方的，否则用这个上限。
+// 上限到而握手仍没有结论时，连接会被关闭并按超时返回：结果是“结果不明”，
+// 调用方不得据此重发启动。握手一旦得出结论，这个上限立即失效——连接此后的寿命
+// 不由握手定时器决定。
+const HandshakeTimeout = 10 * time.Second
+
+// errClientClosed 是主动关闭时记下的原因。
+var errClientClosed = errors.New("connection closed")
+
+// handshakeState 是握手阶段的状态。
+type handshakeState uint8
+
+const (
+	// hsPending 表示握手仍在进行：看门狗可以接管关闭。
+	hsPending handshakeState = iota
+	// hsSettled 表示握手已得出结论（成功或失败）：看门狗不得再动连接。
+	hsSettled
+	// hsExpired 表示看门狗先判定超时并接管了关闭。
+	hsExpired
+)
 
 // Dial 在已建立的传输上完成握手并返回连接。
 // 握手失败时返回的结论仍可用于诊断：调用方应把 CapabilityReport 记入能力快照。
+//
+// 传输的所有权不因调用失败而转移：只有在读循环已经启动、必须靠关闭来解除阻塞时
+// （握手超时或调用方 ctx 到期）本包才会关闭它；ctx 在动手前就已结束时，
+// 返回的连接按本地逻辑关闭收拢，不再承载任何 RPC，而传输留给调用方关闭。
 func Dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser) (*Client, runtime.CapabilitySnapshot, error) {
+	return dial(ctx, node, tr, HandshakeTimeout)
+}
+
+// dial 是 Dial 的实现。limit 是握手的独立上限，<=0 时用默认值。
+func dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit time.Duration) (*Client, runtime.CapabilitySnapshot, error) {
+	if limit <= 0 {
+		limit = HandshakeTimeout
+	}
 	c := &Client{
 		node:     node,
 		tr:       tr,
@@ -68,9 +109,36 @@ func Dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser) (*Cli
 		channels: make(map[uint32]*streamBuffer),
 		done:     make(chan struct{}),
 	}
+
+	snap := runtime.CapabilitySnapshot{Node: node}
+	// 动手之前就已经取消的 ctx：一个字节都不读、不写，也不启动读循环——
+	// 没有读者的连接不能再承载后续 RPC，所以按本地逻辑关闭收拢（见 closeLocal）。
+	// 没有任何请求在等待，也就没有需要解除的阻塞，因此不关底层传输（连接归调用方关闭）。
+	if err := ctx.Err(); err != nil {
+		reason := handshakeError(ctx, limit)
+		c.closeLocal(reason)
+		return c, snap, reason
+	}
+
 	go c.readLoop()
 
-	snap, err := c.ProbeCapabilities(ctx, runtime.ProbeRequest{Node: node})
+	// 握手期间由看门狗兜底：底层只有 io.ReadWriteCloser，没有 deadline 接口，
+	// 阻塞中的写与读只能靠关闭传输来解除。
+	hsCtx, cancel := handshakeContext(ctx, limit)
+	defer cancel()
+	stopWatchdog := c.watchHandshake(hsCtx, func() error { return handshakeError(ctx, limit) })
+	defer stopWatchdog()
+
+	var err error
+	snap, err = c.ProbeCapabilities(hsCtx, runtime.ProbeRequest{Node: node})
+	// 先与看门狗结算握手，再看有没有超时。这个顺序让两者互斥：成功的握手
+	// 不会被随后到期的定时器关掉；反过来，握手的独立上限一旦到期，结论就是
+	// 超时而不是成功，连接也随之关闭。
+	if expired := !c.settleHandshake() || hsCtx.Err() != nil; expired {
+		// shutdown 幂等：看门狗可能已经在关了，这里只是确保结论一致。
+		_ = c.shutdown(handshakeError(ctx, limit))
+		return c, snap, handshakeError(ctx, limit)
+	}
 	if err != nil {
 		return c, snap, err
 	}
@@ -81,6 +149,72 @@ func Dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser) (*Cli
 		}
 	}
 	return c, snap, nil
+}
+
+// handshakeContext 把握手的独立上限叠在调用方的 ctx 上：两者取更短的。
+func handshakeContext(ctx context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if limit <= 0 {
+		limit = HandshakeTimeout
+	}
+	return context.WithTimeout(ctx, limit)
+}
+
+// handshakeError 构造握手超时的标准化错误。
+// 分类与请求超时一致（结果不明），Cause 保留是调用方的 ctx 结束还是独立上限到期。
+func handshakeError(ctx context.Context, limit time.Duration) *runtime.Error {
+	cause := ctx.Err()
+	if cause == nil {
+		cause = fmt.Errorf("handshake did not finish within %s", limit)
+	}
+	return &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: "handshake", Cause: cause}
+}
+
+// watchHandshake 把握手的等待时限变成看门狗：时限到而握手还没有结论时，它关闭底层传输，
+// 让阻塞中的写与读立刻返回。onTimeout 给出要记下的超时原因。返回的函数用来放掉这个协程。
+//
+// 它只在握手阶段有效：握手一旦得出结论就由 settleHandshake 让它失效，
+// 因此成功的握手之后连接不会再被这个定时器关掉。
+func (c *Client) watchHandshake(ctx context.Context, onTimeout func() error) (stop func()) {
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		select {
+		case <-done:
+			return
+		case <-ctx.Done():
+		}
+		if !c.expireHandshake() {
+			// 握手已经有结论：连接归调用方，不得再动它。
+			return
+		}
+		// 记下超时原因并关闭：这一步同时解除握手协程里阻塞的写与读循环里阻塞的读。
+		_ = c.shutdown(onTimeout())
+	}()
+	return func() { once.Do(func() { close(done) }) }
+}
+
+// expireHandshake 由看门狗在握手上限到达时调用。它返回 true 表示握手仍在进行、
+// 由看门狗接管关闭；返回 false 表示握手已经有结论。
+func (c *Client) expireHandshake() bool {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.hs != hsPending {
+		return false
+	}
+	c.hs = hsExpired
+	return true
+}
+
+// settleHandshake 在握手得出结论（成功或失败）时调用。
+// 它返回 false 表示看门狗已先判定超时并接管了连接，调用方必须按超时返回。
+func (c *Client) settleHandshake() bool {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if c.hs == hsExpired {
+		return false
+	}
+	c.hs = hsSettled
+	return true
 }
 
 func firstReason(reasons []string) string {
@@ -156,17 +290,7 @@ func (c *Client) Capability() runtime.CapabilitySnapshot {
 
 // Close 关闭连接。它不发送停止请求：关闭连接不等于停止远端程序。
 func (c *Client) Close() error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
-	c.mu.Unlock()
-	err := c.tr.Close()
-	close(c.done)
-	c.failChannels(errors.New("connection closed"))
-	return err
+	return c.shutdown(errClientClosed)
 }
 
 // readLoop 是唯一的读取方。plain 模式按行读，framed 模式按帧读；
@@ -297,29 +421,89 @@ func (c *Client) subscription() *Subscription {
 	return c.sub
 }
 
-// fail 记录连接错误并唤醒所有等待方。
+// fail 记录读循环的连接错误并唤醒所有等待方。
+// 它与 Close 走同一条关闭路径，因此两者可以并发发生，且都幂等。
 func (c *Client) fail(err error) {
+	_ = c.shutdown(err)
+}
+
+// shutdown 是唯一的关闭路径：读循环失败、握手超时与主动 Close 都在这里收拢。
+//
+// 它幂等：并发调用只有一个生效，其余直接返回 nil。生效的那一次会
+//  1. 置 closed 并记下原因，此后不再发新请求；
+//  2. 关闭底层传输——io.ReadWriteCloser 没有 deadline 接口，阻塞中的读与写
+//     只能靠关闭来解除，握手超时正是靠这一步让 Dial 能返回；
+//  3. 释放全部 pending 请求，让等待方立刻拿到结果而不是等满自己的时限；
+//  4. 唤醒等待 done 的调用方，并结束所有流缓冲与订阅，让 Read 与 Next 立刻返回。
+//
+// 关闭不发送任何 RPC：断开连接不等于停止远端程序，也不构成远端进程已结束的证据。
+func (c *Client) shutdown(cause error) error {
+	return c.end(cause, true)
+}
+
+// closeLocal 是只有本地语义的收拢：连接不再承载任何调用，但底层传输不归它关。
+//
+// 它用于“读循环根本没启动”的结论——握手动手之前 ctx 已经结束。这时一个字节都没有
+// 读写，没有任何阻塞需要解除，因此不关闭传输：传输的所有权始终在调用方手里，
+// 本包也不为此新增任何显式的关闭策略（不新增参数、不改 Dial 签名）。
+// 反过来，这条连接此后也不会替调用方关掉传输：Close 在这里是幂等的空操作。
+//
+// 之所以必须本地关掉而不是原样返回：没有读循环就没有读者，任何后续 RPC 都等不到
+// 响应，只有置 closed 才能让它们立刻按不可达返回，而不是挂在调用方自己的时限上。
+func (c *Client) closeLocal(cause error) {
+	_ = c.end(cause, false)
+}
+
+// end 是 shutdown 与 closeLocal 的共同实现。closeTransport 只对启动过读循环的连接
+// 为真：只有那时才存在需要靠关闭来解除的阻塞。
+func (c *Client) end(cause error, closeTransport bool) error {
 	c.mu.Lock()
 	if c.closed {
+		// 已经关过：原因归第一个调用者，其余调用者不改写它。
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	c.closed = true
-	c.closeErr = err
+	if cause != nil {
+		c.closeErr = cause
+	}
 	pending := c.pending
 	c.pending = make(map[uint64]chan Response)
 	c.mu.Unlock()
 
-	for id, ch := range pending {
+	reason := c.closeCause()
+	var closeErr error
+	if closeTransport {
+		closeErr = c.tr.Close()
+	}
+	// done 与 pending 的释放都在上面那把锁的胜者手里，因此各自只会发生一次。
+	close(c.done)
+	c.failPending(pending, reason)
+	c.failChannels(reason)
+	if sub := c.subscription(); sub != nil {
+		sub.fail(reason)
+	}
+	return closeErr
+}
+
+// closeCause 返回连接关闭的原因：读循环失败时的错误，或主动关闭。
+func (c *Client) closeCause() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return errClientClosed
+}
+
+// failPending 释放所有等待中的请求：每个等待者都拿到一条“不可达”错误响应，
+// pending 表里一个都不留。连接断开只说明这次请求没有结果，不说明远端进程已结束。
+func (c *Client) failPending(pending map[uint64]chan Response, reason error) {
+	for _, ch := range pending {
 		select {
-		case ch <- Response{Error: &RPCError{Code: -32000, Message: err.Error(), Data: &RPCData{Kind: string(runtime.ErrUnreachable)}}}:
+		case ch <- Response{Error: &RPCError{Code: -32000, Message: reason.Error(), Data: &RPCData{Kind: string(runtime.ErrUnreachable)}}}:
 		default:
 		}
-		delete(pending, id)
-	}
-	c.failChannels(err)
-	if sub := c.subscription(); sub != nil {
-		sub.fail(err)
 	}
 }
 
@@ -357,46 +541,7 @@ func (c *Client) failChannels(err error) {
 
 // call 发送一次请求并等待响应。它不重试。
 func (c *Client) call(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
-	c.mu.Lock()
-	if c.closed {
-		err := c.closeErr
-		c.mu.Unlock()
-		if err == nil {
-			err = errors.New("connection closed")
-		}
-		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method, Cause: err}
-	}
-	c.nextID++
-	id := c.nextID
-	ch := make(chan Response, 1)
-	c.pending[id] = ch
-	c.mu.Unlock()
-
-	req := NewRequest(id, method, params)
-	payload, err := json.Marshal(req)
-	if err != nil {
-		c.forget(id)
-		return nil, &runtime.Error{Kind: runtime.ErrLuwuDecode, Message: "encode request", Cause: err}
-	}
-	if err := c.writeMessage(payload); err != nil {
-		c.forget(id)
-		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method, Cause: err}
-	}
-
-	select {
-	case resp := <-ch:
-		if resp.Error != nil {
-			return nil, resp.Error.ToError()
-		}
-		return resp.Result, nil
-	case <-ctx.Done():
-		c.forget(id)
-		// 结果不明：调用方不得据此重发启动。
-		return nil, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: method, Cause: ctx.Err()}
-	case <-c.done:
-		c.forget(id)
-		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method}
-	}
+	return c.callWithID(ctx, c.reserveID(), method, params)
 }
 
 func (c *Client) forget(id uint64) {
@@ -507,15 +652,27 @@ func (c *Client) reserveID() uint64 {
 	return c.nextID
 }
 
-// callWithID 用预先保留的 id 发送请求。
+// callWithID 用给定的 id 发送请求。
+//
+// 已经取消的 ctx 一个字节都不写：请求没有发出去，因此也没有“结果不明”
+// 的请求留在上游等回执。发送之后才到期的情况归下面的 select 分支。
 func (c *Client) callWithID(ctx context.Context, id uint64, method string, params map[string]any) (json.RawMessage, error) {
 	c.mu.Lock()
 	if c.closed {
+		err := c.closeErr
 		c.mu.Unlock()
-		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method}
+		if err == nil {
+			err = errClientClosed
+		}
+		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method, Cause: err}
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return nil, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: method, Cause: err}
 	}
 	ch := make(chan Response, 1)
 	c.pending[id] = ch
+	// 连接若在登记之后断了，shutdown 会把这个表整个释放，等待方不会留在这里。
 	c.mu.Unlock()
 
 	req := NewRequest(id, method, params)
@@ -537,10 +694,11 @@ func (c *Client) callWithID(ctx context.Context, id uint64, method string, param
 		return resp.Result, nil
 	case <-ctx.Done():
 		c.forget(id)
+		// 结果不明：调用方不得据此重发启动。
 		return nil, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: method, Cause: ctx.Err()}
 	case <-c.done:
 		c.forget(id)
-		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method}
+		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method, Cause: c.closeCause()}
 	}
 }
 
