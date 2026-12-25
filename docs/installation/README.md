@@ -2,6 +2,10 @@
 
 首次试用建议先让浏览器显示收件箱，再加桌面端。这样可以分别确认服务、网络和客户端是否正常。当前为未签名的测试构建，尚未完成三平台实机安装和真实派发验收。
 
+## 离线阅读
+
+若外层 ZIP 中有 `luwu-guide-0.1.0.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.1.0.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转。旧构建没有手册时可直接阅读仓库在线版。
+
 ## 选包
 
 登录 GitHub，打开 [LuWu Actions](https://github.com/yarek-huang/LuWu/actions)，在成功的 **Build** 页面底部找 **Artifacts**。核对分支、提交和构建日期。下载后先解压 GitHub 外层 ZIP。构建产物通常保留 7 天，过期后需要重新构建。`CI` 只做检查，不产生安装包。
