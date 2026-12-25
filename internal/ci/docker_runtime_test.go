@@ -707,7 +707,7 @@ func TestDockerFilesAgreeWithEachOther(t *testing.T) {
 }
 
 // 文档要能离线照着做：Ubuntu 离线优先、版本切换、持久化、安全重启、SSH 转发、
-// 常见错误，以及 GHCR 推送已经接线、只在人工发布 Release 之后才推、而且还没发布过。
+// 常见错误，以及 GHCR 推送已经接线、只在人工发布 Release 之后才推、v0.1.0 已正式发布。
 func TestDockerGuideCoversTheOfflinePath(t *testing.T) {
 	doc := readFile(t, "docs", "installation", "docker.md")
 
@@ -756,11 +756,12 @@ func TestDockerGuideCoversTheOfflinePath(t *testing.T) {
 		"Exec format error",
 		"数据目录已被另一个控制服务实例占用",
 		"unhealthy",
-		// GHCR 的实话：推送已经接线，只在人工发布 Release 之后才推，而且还没发布过。
+		// GHCR 的实话：推送已经接线，只在人工发布 Release 之后才推；v0.1.0 已正式发布可匿名拉取。
 		"人工发布",
 		"已经接线",
 		"release: published",
-		"还没有发布过任何 Release",
+		"已正式发布",
+		"可匿名拉取",
 		"ghcr.io/yarek-huang/luwu:0.1.0",
 		// 只支持 Linux：Docker Desktop 的 host 网络不是宿主回环。
 		"只在 Linux 上用",
