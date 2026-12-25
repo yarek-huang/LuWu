@@ -207,12 +207,6 @@ func (s *Sim) Observe(ctx context.Context, req Request) (Observation, error) {
 	}
 
 	obs.Tools = append([]ToolState(nil), ep.Tools...)
-	obs.Result = "pass"
-	if obs.Decision == string(runtime.Rejected) {
-		obs.Result = "blocked"
-	}
-	if !obs.IdentityConfirmed {
-		obs.Result = "unknown"
-	}
+	obs.Result = observationResult(obs.Decision, obs.IdentityConfirmed)
 	return obs, nil
 }
