@@ -35,7 +35,9 @@ type Subscription struct {
 	closed   bool
 	// done 在订阅结束时关闭：Next 立刻返回，不必等满调用方的时限。
 	done chan struct{}
-	// partial 是尚未成行的字节。
+	// failErr 记录订阅为什么结束（连接失效，或事件通道上的协议损坏）。
+	failErr error
+	// partial 是尚未成行的字节。它有上限：一个不发换行的对端不能让它无限增长。
 	partial []byte
 	// received 是已在此通道上收到的字节总数。
 	received int
@@ -125,6 +127,9 @@ func (s *Subscription) Channel() uint32 { return s.channel }
 
 // onBytes 接收订阅通道上的字节，切分成 JSON 行后逐条处理。
 // 事件是小消息，因此收到即返还 credit，不占用额度。
+//
+// 尚未成行的字节有上限（与帧 payload 同一个数）：事件行是一行 JSON，
+// 超过上限说明这一行不会成行，订阅按协议损坏结束，而不是把缓冲撑大。
 func (s *Subscription) onBytes(data []byte) {
 	s.mu.Lock()
 	s.partial = append(s.partial, data...)
@@ -141,10 +146,22 @@ func (s *Subscription) onBytes(data []byte) {
 		}
 		s.partial = s.partial[i+1:]
 	}
+	overflow := len(s.partial) > maxLineBytes
+	if overflow {
+		s.partial = nil
+		if s.failErr == nil {
+			s.failErr = decodeErr("event line on channel %d exceeds %d bytes", s.channel, maxLineBytes)
+		}
+	}
 	s.mu.Unlock()
 
 	for _, line := range lines {
 		s.onLine(line)
+	}
+	if overflow {
+		// 先排空已经成行的事件，再结束订阅。
+		s.end()
+		return
 	}
 	if len(data) > 0 && s.channel != ChannelJSONRPC {
 		_ = s.client.w.WriteCredit(s.channel, len(data))
@@ -230,6 +247,9 @@ func (s *Subscription) push(d runtime.Delivery) {
 //
 // 订阅结束时立刻返回错误，不再干等到调用方自己的时限：调用方据此标 stale
 // 并重连，但不得据此认为远端进程失败。
+//
+// 结束原因决定类别：连接没了或主动关闭是“不可达”；事件通道上出现了与固定协议
+// 不符的数据是解码错误。两种情况都不说明远端进程已经结束。
 func (s *Subscription) Next(ctx context.Context) (runtime.Delivery, error) {
 	select {
 	case d := <-s.queue:
@@ -241,7 +261,14 @@ func (s *Subscription) Next(ctx context.Context) (runtime.Delivery, error) {
 			return d, nil
 		default:
 		}
-		return runtime.Delivery{}, &runtime.Error{Kind: runtime.ErrUnreachable, Message: "subscription closed"}
+		s.mu.Lock()
+		cause := s.failErr
+		s.mu.Unlock()
+		kind := runtime.ErrUnreachable
+		if k := runtime.KindOf(cause); k != "" {
+			kind = k
+		}
+		return runtime.Delivery{}, &runtime.Error{Kind: kind, Message: "subscription closed", Cause: cause}
 	case <-ctx.Done():
 		return runtime.Delivery{}, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: "subscription", Cause: ctx.Err()}
 	}
@@ -262,6 +289,11 @@ func (s *Subscription) Close() error {
 // fail 在连接失效时结束订阅。调用方据此标 stale 并重连，
 // 但不得据此认为远端进程失败。
 func (s *Subscription) fail(err error) {
+	s.mu.Lock()
+	if s.failErr == nil {
+		s.failErr = err
+	}
+	s.mu.Unlock()
 	s.end()
 }
 
