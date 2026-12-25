@@ -222,6 +222,10 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 - **OCI 标注**：`org.opencontainers.image.source` = `https://github.com/yarek-huang/LuWu`、
   `org.opencontainers.image.revision` = `github.sha`、`org.opencontainers.image.version` =
   本次版本。三个都用 `docker build --label` 写在命令行上，不依赖 Dockerfile 里的 ARG。
+  真实版本同时用 `--build-arg LUWU_VERSION=<版本>` 传进 Dockerfile（#41 的约定，参数名写在
+  `docker-manifest.mjs` 一处），所以镜像自己声明的 version 与命令行上的 `--label` 是同一个值，
+  不靠 Dockerfile 里的默认值 `0.1.0`。本仓库是 SHA-256 对象格式，`github.sha` 与
+  `repos/<repo>/commits/v<版本>` 给出的提交号都是 64 位，`assertRevision` 认 40 位与 64 位两种。
 - **只 inspect / save，绝不运行**：`docker image inspect` 核对架构、非 root `10001`、
   健康检查（`Healthcheck.Test` 不是 `NONE`）、OCI 标注与入口，然后 `docker save | gzip`。
   全程没有 `docker run`、没有 `docker exec`、没有 `docker compose up`——CI 里不启动产品。
@@ -230,6 +234,13 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 - 每个架构的中间 artifact 叫 `docker-luwu-<版本>-<架构>`（前缀是 `docker-` 而不是
   `luwu-`：汇总作业按 `luwu-*` 下载原生 17 件，两者绝不能撞在一起）。合并作业按架构分目录
   下载（不用 `merge-multiple`），一件一件核对后再并入，最后生成 `DOCKER-SHA256SUMS` 并自核。
+- **合并完就核（`docker_bundle` 作业）**：`docker compose -f build/docker/bundle/compose.yaml
+  config --quiet` 只解析那份 `compose.yaml`，确认它是 docker compose 认得的配置（不创建、
+  不启动任何容器）；接着 `VERSION=<版本> REVISION=<github.sha>` 跑
+  `verify-docker-assets.mjs --dir build/docker/bundle`，把两架构归档**真的 `docker load`
+  回来再 `docker image inspect`**——文件集合精确、摘要对得上、架构与文件名一致、版本与提交
+  就是这个版本与这次构建、非 root `10001`、健康检查在位。两处都只解析 / 只 `load` 与
+  `inspect`：不运行镜像、不启动产品。
 
 ## 9. 正式发布之后才推 GHCR
 
@@ -241,7 +252,12 @@ LuWu-<版本>-<平台>-<架构>.${ext}
    semver 就停。
 2. **只下同一个版本的资产**：`gh release download` 按精确文件名取那五件
    （两个 `luwu-<版本>-docker-<架构>.tar.gz`、`compose.yaml`、`docker.md`、
-   `DOCKER-SHA256SUMS`），先 `sha256sum -c --strict DOCKER-SHA256SUMS`。
+   `DOCKER-SHA256SUMS`），先 `sha256sum -c --strict DOCKER-SHA256SUMS`，再算一次
+   **`DOCKER-SHA256SUMS` 文件本身**的 SHA256 作为校验作业的输出 `sums`。
+   推送作业**第二次下载**后、**登录之前**先把这个文件自己的摘要与 `sums` 比对（不一致就
+   `exit 1`），再复核清单、再跑一次 `verify-docker-assets.mjs --dir dist` 严格核对预期文件
+   （目录里正好是那五件，多一件少一件都失败）。两次下载之间附件被换过——哪怕换成另一份
+   自洽的清单——都走不下去，不会从改过的附件继续推。
 3. **核对架构 / 版本 / 提交**：`verify-docker-assets.mjs` 把每份归档 `docker load` 回来
    再 `docker image inspect`：架构与文件名一致、`org.opencontainers.image.version` 就是这个
    版本、`org.opencontainers.image.revision` 就是标签指向的提交（提交号向
@@ -249,11 +265,15 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 4. **合成多架构**：逐架构推 `ghcr.io/yarek-huang/luwu:<版本>-amd64` / `-arm64` 拿到 digest，
    再用 `docker buildx imagetools create` 用两个 digest 合成**精确版本**的多架构清单
    `ghcr.io/yarek-huang/luwu:<版本>`——不是把两个标签凑一起，而是一个真正的 manifest list。
-5. **浮动标签只在当前正式最新发布**：`latest`、`<major>.<minor>`、`<major>` 只在
-   `github.event.release.prerelease` 为假、且 `releases/latest` 的 `tag_name` 就是本次标签时
-   才打。**预发布绝不会抢占 stable**：预发布一律不打浮动标签，补发旧版本也不打（那时
-   `releases/latest` 不是它）。脚本里再拦一道——`FLOATING=true` 配上带预发布后缀的版本会
-   直接失败。
+5. **浮动标签只在当前正式最新发布**：`latest`、`<major>.<minor>`、`<major>` 要过三道门才
+   打——`github.event.release.prerelease` 为假、版本号本身不是语义版本预发布（`${VERSION#*-}`
+   等于 `$VERSION`，即没有 `-rc.1` 之类后缀）、并且 `releases/latest` 的 `tag_name` 就是本次
+   标签。**两种预发布都被排除**：GitHub 标了 prerelease 的不打，标签本身是语义版本预发布的
+   也不打，补发旧版本同样不打（那时 `releases/latest` 不是它）。脚本里再拦一道——
+   `FLOATING=true` 配上带预发布后缀的版本会直接失败。
+   **不同 Release 的推送排成一队**：`concurrency.group` 是固定组名 `luwu-ghcr-publish`
+   （不跟着 `github.ref` 走），否则两个 Release 会各自读 `releases/latest` 再各自覆盖浮动
+   标签，stable 可能被写回旧版本；`cancel-in-progress: false`，推送不会中途被打断。
 6. **认证只出现在推送作业**：`docker login ghcr.io` 只出现一次，用的就是
    `github.token`（`packages: write`），校验作业里没有它。不引用任何 `secrets.`。
 7. **禁止执行镜像内容**：没有 `docker run`、没有 `docker exec`，也没有 `eval` 或

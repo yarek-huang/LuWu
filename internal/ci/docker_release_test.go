@@ -58,14 +58,22 @@ func TestDockerImageComesFromTheVerifiedBundleOnNativeRunners(t *testing.T) {
 		"path: build/release",
 	)
 	// 两个架构各跑在自己的原生运行器上：amd64 在 ubuntu-24.04、arm64 在 ubuntu-24.04-arm。
+	// 两个都必须是公开的标准运行器：白名单里没有的（-latest、大包、预览镜像）直接失败。
 	if got := matrixTargets(docker); len(got) != 2 || got[0] != "ubuntu-24.04//amd64" || got[1] != "ubuntu-24.04-arm//arm64" {
 		t.Errorf("build.yml 的 docker 矩阵是 %v，应为 [ubuntu-24.04//amd64 ubuntu-24.04-arm//arm64]（原生运行器，不交叉模拟）", got)
+	} else {
+		for _, triple := range got {
+			runner, _, _ := strings.Cut(triple, "/")
+			if !allowedRunners[runner] {
+				t.Errorf("docker 矩阵里的运行器 %s 不在标准公开运行器白名单里", runner)
+			}
+		}
 	}
 	mustContain(t, "build.yml 的 docker 作业", docker,
 		"runs-on: ${{ matrix.runner }}",
 		"node .github/scripts/prepare-docker-context.mjs",
 		"node .github/scripts/build-docker-image.mjs",
-		// OCI revision 就是这次构建的提交。
+		// OCI revision 就是这次构建的提交（本仓库是 SHA-256 对象格式，提交号是 64 位）。
 		"REVISION: ${{ github.sha }}",
 		// 只上传那一份归档，构建上下文（含二进制）不进 artifact。
 		"name: docker-luwu-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}",
@@ -143,10 +151,15 @@ func TestDockerImageIsOnlyEverInspectedAndSaved(t *testing.T) {
 		"`${OCI_LABEL_SOURCE}=${OCI_SOURCE_URL}`",
 		"`${OCI_LABEL_REVISION}=${revision}`",
 		"`${OCI_LABEL_VERSION}=${version}`",
+		// 真实版本同时按 #41 的约定用 --build-arg 传进 Dockerfile，不靠里面的默认值。
+		"'--build-arg'",
+		"`${DOCKERFILE_VERSION_ARG}=${version}`",
 		// 非 root 10001 与健康检查由 inspect 核对。
 		"assertImageMetadata(config, { version, revision, arch",
 		"zlib.gzipSync",
 		"assertSavedImageArchive",
+		// 提交号认完整的对象 ID：本仓库是 SHA-256 对象格式（64 位），也兼容 SHA-1（40 位）。
+		"/^([0-9a-f]{40}|[0-9a-f]{64})$/",
 	)
 	assertNothingRunsTheImage(t, "build-docker-image.mjs", build)
 
@@ -157,6 +170,8 @@ func TestDockerImageIsOnlyEverInspectedAndSaved(t *testing.T) {
 		"org.opencontainers.image.source",
 		"org.opencontainers.image.revision",
 		"org.opencontainers.image.version",
+		// Dockerfile 里那个 ARG 的名字写在清单里一处。
+		"export const DOCKERFILE_VERSION_ARG = 'LUWU_VERSION'",
 	)
 }
 
@@ -218,6 +233,54 @@ func TestDockerBundleIsSeparateAndLeavesTheNativeSeventeenAlone(t *testing.T) {
 	verify := readFile(t, ".github", "scripts", "verify-release-files.mjs")
 	mustContain(t, "verify-release-files.mjs", verify, "releaseFileNames(version)")
 	mustNotContain(t, "verify-release-files.mjs", verify, "docker", "DOCKER")
+}
+
+// 合并完就核：compose.yaml 必须真的是 docker compose 认得的配置，两架构归档要真的
+// load 回来再 inspect（架构、版本、提交、非 root、健康检查）。两处都只解析 / 只
+// load + inspect：CI 里不运行镜像、不启动产品。
+func TestDockerBundleVerifiesComposeConfigAndBothArchives(t *testing.T) {
+	content := workflow(t, "build")
+	bundle := jobSection(content, "docker_bundle")
+
+	mustContain(t, "build.yml 的 docker_bundle 作业", bundle,
+		// compose.yaml 只解析：config 会把文件展开校验一遍，不创建、不启动任何容器。
+		"docker compose -f build/docker/bundle/compose.yaml config --quiet",
+		// 同一份核对脚本，dir 就是刚合并出来的那一包。
+		"node .github/scripts/verify-docker-assets.mjs --dir build/docker/bundle",
+		// 真实配置：版本来自 prepare，提交就是这次构建的提交。
+		"VERSION: ${{ needs.prepare.outputs.version }}",
+		"REVISION: ${{ github.sha }}",
+	)
+	mustNotContain(t, "build.yml 的 docker_bundle 作业", bundle, "compose up", "config --services")
+
+	// 顺序：先合并，再核 compose 配置与两架构归档，最后才上传。
+	pack := strings.Index(bundle, "pack-docker-bundle.mjs")
+	composeConfig := strings.Index(bundle, "docker compose -f build/docker/bundle/compose.yaml config --quiet")
+	verify := strings.Index(bundle, "verify-docker-assets.mjs --dir build/docker/bundle")
+	upload := strings.Index(bundle, "upload-artifact")
+	if pack < 0 || composeConfig < 0 || verify < 0 || upload < 0 {
+		t.Fatalf("docker_bundle 作业缺少合并 / compose 解析 / 归档核对 / 上传中的一步")
+	}
+	if !(pack < composeConfig && composeConfig < verify && verify < upload) {
+		t.Errorf("docker_bundle 作业的顺序应为 合并 → compose config → 归档核对 → 上传")
+	}
+
+	// 核对脚本只 load 与 inspect，绝不运行镜像；工作流这一节也不许出现启动容器的东西。
+	assertNothingRunsTheImage(t, "build.yml 的 docker_bundle 作业", bundle)
+	assertNothingRunsTheImage(t, "build.yml", content)
+
+	assets := readFile(t, ".github", "scripts", "verify-docker-assets.mjs")
+	mustContain(t, "verify-docker-assets.mjs", assets,
+		// 文件集合精确：多一件少一件都失败。
+		"const expected = dockerBundleAllNames(version);",
+		"const present = listFiles(dir);",
+		"镜像资产应当是 ${expected.join('、')}，实际是",
+		// 每份归档 load 回来再 inspect，架构与文件名一致。
+		"loadArchive(file);",
+		"assertImageMetadata(inspectImage(tag), {",
+		"assertSavedImageArchive",
+		"assertRevision(revision)",
+	)
 }
 
 // 草稿 Release 先按各自的摘要复核，再把原生产物与镜像产物包一起作为附件挂上去。
@@ -312,6 +375,81 @@ func TestPublishWorkflowOnlyListensToAPublishedRelease(t *testing.T) {
 	mustNotContain(t, "publish-image.yml", content, "secrets.", "GITHUB_TOKEN_PAT")
 }
 
+// 两个作业各下载一次附件。校验作业记下 DOCKER-SHA256SUMS **文件本身**的 SHA256；
+// 推送作业第二次下载后，登录之前先比对这个摘要、再严格核对预期文件集合——两次下载
+// 之间附件被换过（哪怕换成另一份自洽的清单）就停下，不会从改过的附件继续推。
+func TestPublishReDownloadIsBoundToTheVerifiedChecksumDigest(t *testing.T) {
+	content := workflow(t, "publish-image")
+	verify := jobSection(content, "verify")
+	publish := jobSection(content, "publish")
+
+	// 校验作业把清单文件自己的摘要作为作业输出交出去。
+	mustContain(t, "publish-image.yml 的 verify 作业的输出", verify,
+		"outputs:",
+		"sums: ${{ steps.sums.outputs.sha256 }}",
+		// 摘要是对清单文件本身算的，不是对里面的行。
+		"sha256sum DOCKER-SHA256SUMS | cut -d' ' -f1",
+		"grep -Eq '^[0-9a-f]{64}$'",
+		"echo \"sha256=$digest\" >> \"$GITHUB_OUTPUT\"",
+	)
+	// 摘要在校验作业里算，而且排在自己那份 DOCKER-SHA256SUMS 复核之后。
+	checksum := strings.Index(verify, "sha256sum -c --strict DOCKER-SHA256SUMS")
+	sums := strings.Index(verify, "sha256sum DOCKER-SHA256SUMS | cut -d' ' -f1")
+	if checksum < 0 || sums < 0 || sums < checksum {
+		t.Errorf("DOCKER-SHA256SUMS 本身的 SHA256 必须在清单复核之后才算")
+	}
+
+	// 推送作业第二次下载后先比对摘要，不一致就 exit 1。
+	mustContain(t, "publish-image.yml 的 publish 作业", publish,
+		"EXPECTED: ${{ needs.verify.outputs.sums }}",
+		"sha256sum DOCKER-SHA256SUMS | cut -d' ' -f1",
+		"if [ \"$actual\" != \"$EXPECTED\" ]; then",
+		"exit 1",
+		// 严格核对预期文件：同一份核对脚本，目录里正好是那五件，两架构归档 load 回来再 inspect。
+		"node .github/scripts/verify-docker-assets.mjs --dir dist",
+		"REVISION: ${{ needs.verify.outputs.revision }}",
+	)
+	// 三次核对（摘要比对、清单复核、文件集合与归档核对）全都排在登录之前。
+	login := strings.Index(publish, "docker login")
+	if login < 0 {
+		t.Fatalf("publish 作业里没有 docker login")
+	}
+	for _, needle := range []string{
+		"if [ \"$actual\" != \"$EXPECTED\" ]; then",
+		"sha256sum -c --strict DOCKER-SHA256SUMS",
+		"verify-docker-assets.mjs --dir dist",
+	} {
+		at := strings.Index(publish, needle)
+		if at < 0 {
+			t.Errorf("publish 作业缺少 %q", needle)
+			continue
+		}
+		if at > login {
+			t.Errorf("%q 必须排在 docker login 之前：附件对不上就不该登录、不该推", needle)
+		}
+	}
+	// 推送排在最后：核对都过了才推。
+	if push := strings.Index(publish, "push-ghcr.mjs --dir dist"); push < login {
+		t.Errorf("push-ghcr.mjs 必须排在 docker login 之后")
+	}
+}
+
+// 浮动标签（latest / <major>.<minor> / <major>）是全局唯一的：不同 Release 的推送
+// 必须排成一队，否则两个 Release 同时读 releases/latest 再各自覆盖，stable 会被写回旧版本。
+func TestPublishSerializesDifferentReleases(t *testing.T) {
+	content := workflow(t, "publish-image")
+	concurrency := topLevelSection(content, "concurrency")
+	mustContain(t, "publish-image.yml 的 concurrency", concurrency,
+		"group: luwu-ghcr-publish",
+		"cancel-in-progress: false",
+	)
+	// 组名不能跟着 github.ref 走：那样每个标签各跑各的，正是并发抢 latest 的写法。
+	mustNotContain(t, "publish-image.yml 的 concurrency", concurrency, "github.ref", "github.event", "github.head_ref")
+	if got := strings.Count(content, "\nconcurrency:"); got != 1 {
+		t.Errorf("publish-image.yml 里有 %d 处 concurrency:，应只有 1 处（顶层的固定组）", got)
+	}
+}
+
 // 正式发布之后只做核对与合成：清单、架构、版本、提交逐条对上；不运行镜像里的任何东西，
 // 也不许把标签拼进脚本。
 func TestPublishVerifiesArchitectureVersionAndCommit(t *testing.T) {
@@ -351,12 +489,23 @@ func TestFloatingTagsOnlyForTheLatestOfficialRelease(t *testing.T) {
 	mustContain(t, "publish-image.yml", content,
 		// 是不是预发布，由 Release 自己说。
 		"PRERELEASE: ${{ github.event.release.prerelease }}",
+		// 是不是语义版本预发布，由版本号自己说（VERSION 来自 resolve-version.mjs）。
+		"VERSION: ${{ steps.version.outputs.version }}",
+		"if [ \"$PRERELEASE\" = \"true\" ]; then",
+		"elif [ \"${VERSION#*-}\" != \"$VERSION\" ]; then",
 		// 是不是「当前正式最新发布」，问注册表以外的唯一权威：GitHub 的 releases/latest。
 		"releases/latest",
 		"if [ \"$latest\" = \"$TAG\" ]; then",
 		"floating=true",
 		"floating=false",
 	)
+	// 两道预发布门槛都必须排在 releases/latest 之前：预发布根本不该去问谁是最新。
+	prerelease := strings.Index(content, "if [ \"$PRERELEASE\" = \"true\" ]; then")
+	semverPre := strings.Index(content, "elif [ \"${VERSION#*-}\" != \"$VERSION\" ]; then")
+	latest := strings.Index(content, "releases/latest\" --jq .tag_name")
+	if prerelease < 0 || semverPre < 0 || latest < 0 || !(prerelease < semverPre && semverPre < latest) {
+		t.Errorf("浮动标签判定顺序应为 GitHub prerelease → 语义版本预发布 → releases/latest")
+	}
 
 	manifest := readFile(t, ".github", "scripts", "docker-manifest.mjs")
 	mustContain(t, "docker-manifest.mjs", manifest,

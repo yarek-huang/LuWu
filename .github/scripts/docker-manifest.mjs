@@ -46,6 +46,11 @@ export const ENTRYPOINT_SOURCE = 'deploy/docker/entrypoint.sh';
 export const ENTRYPOINT_FILE = 'entrypoint.sh';
 export const CONTEXT_FILES = ['Dockerfile', 'LICENSE', 'entrypoint.sh', 'luwu'];
 
+// #41 的 Dockerfile 里写着 ARG LUWU_VERSION=0.1.0，约定「#42 按发布版本传进来」。
+// 所以构建时把真实版本用 --build-arg 传进去，不靠 Dockerfile 里的默认值：镜像自己
+// 声明的 org.opencontainers.image.version 与命令行上的 --label 因此是同一个值。
+export const DOCKERFILE_VERSION_ARG = 'LUWU_VERSION';
+
 export function dockerTarget(arch) {
   const target = DOCKER_TARGETS.find((candidate) => candidate.arch === arch);
   if (!target) {

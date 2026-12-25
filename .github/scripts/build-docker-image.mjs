@@ -7,6 +7,8 @@
 // 三件事，顺序写死：
 //   1. docker build —— 上下文只有四件平铺（luwu、LICENSE、entrypoint.sh、Dockerfile）；
 //      OCI 标注用 --label 写在命令行上（来源仓库、提交、版本），不依赖 Dockerfile 的 ARG；
+//      真实版本同时用 --build-arg LUWU_VERSION 传进 Dockerfile（#41 的约定），
+//      所以镜像自己声明的 version 标注与命令行上的 --label 是同一个值；
 //   2. docker image inspect —— 核对架构、非 root 10001、健康检查、OCI 标注与入口；
 //      这一步只看元数据，绝不启动容器；
 //   3. docker save | gzip —— 导出成 luwu-<版本>-docker-<架构>.tar.gz，并核对它确实是
@@ -29,6 +31,7 @@ import {
 } from './docker-image.mjs';
 import {
   CONTEXT_FILES,
+  DOCKERFILE_VERSION_ARG,
   OCI_LABEL_REVISION,
   OCI_LABEL_SOURCE,
   OCI_LABEL_VERSION,
@@ -55,6 +58,9 @@ export function buildArgs({ context, version, arch, revision }) {
     `linux/${arch}`,
     '--file',
     path.join(context, 'Dockerfile'),
+    // 版本号按 #41 的约定用 --build-arg 传进 Dockerfile，不靠里面的默认值。
+    '--build-arg',
+    `${DOCKERFILE_VERSION_ARG}=${version}`,
     '--tag',
     dockerImageTag(version, arch),
     '--label',

@@ -1,17 +1,21 @@
 #!/usr/bin/env node
-// 正式发布后、推送之前：核对同一个版本 Release 里的两架构镜像资产。
+// 核对一个目录里的两架构镜像资产：build.yml 的 docker_bundle 作业（合并完就核）与
+// publish-image.yml（正式发布后、推送之前）各跑一次，同一份脚本。
 //
+//   VERSION=0.1.0 REVISION=<这次构建的提交> \
+//     node .github/scripts/verify-docker-assets.mjs --dir build/docker/bundle
 //   VERSION=0.1.0 REVISION=<标签指向的提交> \
 //     node .github/scripts/verify-docker-assets.mjs --dir dist
 //
 // 核对四件事，缺一不可：
-//   1. 清单：目录里正好是镜像产物包那五件，DOCKER-SHA256SUMS 每一行都对得上；
+//   1. 清单：目录里正好是镜像产物包那五件（多一件少一件都失败），DOCKER-SHA256SUMS
+//      每一行都对得上；
 //   2. 架构：每份归档 load 回来是 linux/amd64 或 linux/arm64，且与文件名一致；
 //   3. 版本：OCI version 标注就是这个版本；
-//   4. 提交：OCI revision 标注就是标签指向的提交（不是别的提交构建出来的镜像）。
+//   4. 提交：OCI revision 标注就是这个提交（不是别的提交构建出来的镜像）。
 //
 // 顺带把非 root 10001 与健康检查再核一遍——推送的镜像必须是能用的那一个。
-// 全程只用 docker load 与 docker image inspect，不运行镜像里的任何东西。
+// 全程只用 docker load 与 docker image inspect：不运行镜像里的任何东西，不启动产品。
 
 import fs from 'node:fs';
 import path from 'node:path';

@@ -11,6 +11,10 @@ name: Publish Image
 # 全程不运行镜像里的任何东西：不启动容器、不执行镜像内容。镜像是什么样只从
 # docker image inspect 的元数据上核对（架构、非 root 10001、健康检查、OCI 标注）。
 # 认证只在推送作业里出现，用的就是最小权限的 GITHUB_TOKEN。
+#
+# 两个作业各下载一次同版本附件：校验作业记下 DOCKER-SHA256SUMS **文件本身**的 SHA256，
+# 推送作业第二次下载后、登录之前先比对这个摘要、再严格核对预期文件集合。两次下载之间
+# 附件被换过（哪怕换成另一份自洽的清单）就走不下去，不会从改过的附件继续推。
 on:
   release:
     types:
@@ -20,8 +24,11 @@ on:
 permissions:
   contents: read
 
+# 组名是**固定**的，不跟着 github.ref 走：浮动标签（latest / <major>.<minor> / <major>）
+# 是全局唯一的，两个 Release 各跑各的就会同时去读 releases/latest 再各自覆盖它——
+# 谁最后写谁赢，stable 可能被写回旧版本。固定组名让不同 Release 的推送排成一队。
 concurrency:
-  group: luwu-ghcr-${{ github.ref }}
+  group: luwu-ghcr-publish
   # 推送不能中途取消：清单推到一半被打断会留下半成品标签。
   cancel-in-progress: false
 
@@ -35,6 +42,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       revision: ${{ steps.revision.outputs.revision }}
       floating: ${{ steps.floating.outputs.floating }}
+      # DOCKER-SHA256SUMS 文件本身的 SHA256：推送作业第二次下载后拿它比对。
+      sums: ${{ steps.sums.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -72,6 +81,20 @@ jobs:
           set -euo pipefail
           sha256sum -c --strict DOCKER-SHA256SUMS
 
+      # 清单自己也要有一个摘要：推送作业第二次下载后比对这个值，附件被换过就停下。
+      - id: sums
+        name: 记下 DOCKER-SHA256SUMS 本身的 SHA256
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum DOCKER-SHA256SUMS | cut -d' ' -f1)
+          if ! printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::DOCKER-SHA256SUMS 的摘要形状不对：$digest"
+            exit 1
+          fi
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "DOCKER-SHA256SUMS 本身的 SHA256：$digest"
+
       # 提交号不靠猜：直接问这个标签指向哪个提交，镜像的 OCI revision 必须与它一致。
       - id: revision
         name: 解析标签指向的提交
@@ -91,26 +114,33 @@ jobs:
           REVISION: ${{ steps.revision.outputs.revision }}
         run: node .github/scripts/verify-docker-assets.mjs --dir dist
 
-      # 浮动标签（latest / <major>.<minor> / <major>）只在**当前正式最新发布**上打：
-      # 预发布一律不打，旧版本补发也不打——否则 stable 会被预发布或旧版本抢走。
+      # 浮动标签（latest / <major>.<minor> / <major>）只在**当前正式最新发布**上打，三道门
+      # 全过才允许：GitHub Release 没标 prerelease、版本号本身不是语义版本预发布（没有
+      # -rc.1 之类的后缀）、并且 releases/latest 指的就是本次标签。预发布一律不打，旧版本
+      # 补发也不打——否则 stable 会被预发布或旧版本抢走。
       - id: floating
         name: 判断是否允许打浮动标签
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.version }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
           floating=false
           latest=''
-          if [ "$PRERELEASE" != "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "GitHub Release 标了 prerelease，不打浮动标签"
+          elif [ "${VERSION#*-}" != "$VERSION" ]; then
+            echo "版本 ${VERSION} 是语义版本预发布，不打浮动标签"
+          else
             latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             if [ "$latest" = "$TAG" ]; then
               floating=true
             fi
           fi
           echo "floating=$floating" >> "$GITHUB_OUTPUT"
-          echo "浮动标签：$floating（预发布=$PRERELEASE，当前正式最新发布=${latest:-无}）"
+          echo "浮动标签：$floating（预发布=$PRERELEASE，版本=$VERSION，当前正式最新发布=${latest:-无}）"
 
   # 只有这个作业拿 packages 权限，也只有这一步用 GITHUB_TOKEN 登录。
   publish:
@@ -129,7 +159,7 @@ jobs:
         with:
           node-version: '22'
 
-      # 重新下载同一批资产再核一遍摘要：两个作业之间附件被改过也走不下去。
+      # 重新下载同一批资产：两个作业之间附件被换过就走不下去（见下面两步）。
       - name: 下载同版本 Release 的镜像资产
         env:
           GH_TOKEN: ${{ github.token }}
@@ -144,11 +174,34 @@ jobs:
             --pattern "docker.md" \
             --pattern "DOCKER-SHA256SUMS"
 
+      # 登录之前先把这个清单**文件本身**的 SHA256 与校验作业记下的那个值比对：附件在两次
+      # 下载之间被换过（哪怕换成另一份自洽的清单），这里就停下，一个字节都不推。
+      - name: 比对 DOCKER-SHA256SUMS 本身的摘要（附件被改过就停下）
+        working-directory: dist
+        env:
+          EXPECTED: ${{ needs.verify.outputs.sums }}
+        run: |
+          set -euo pipefail
+          actual=$(sha256sum DOCKER-SHA256SUMS | cut -d' ' -f1)
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::DOCKER-SHA256SUMS 的 SHA256 是 $actual，校验作业记下的是 $EXPECTED：附件在校验之后被改过，不推。"
+            exit 1
+          fi
+          echo "DOCKER-SHA256SUMS 的 SHA256 与校验作业一致：$actual"
+
       - name: 复核 DOCKER-SHA256SUMS
         working-directory: dist
         run: |
           set -euo pipefail
           sha256sum -c --strict DOCKER-SHA256SUMS
+
+      # 严格核对预期文件：目录里正好是那五件，两架构归档 load 回来再 inspect 一遍
+      # （架构、版本、提交、非 root 10001、健康检查）。只 load 与 inspect，不运行镜像。
+      - name: 严格核对第二次下载的文件集合与归档（只 load + inspect，不运行镜像）
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+        run: node .github/scripts/verify-docker-assets.mjs --dir dist
 
       # 认证只在这里出现：GITHUB_TOKEN 只用于这一次登录，只推 ghcr.io/yarek-huang/luwu。
       - name: 登录 GHCR（仅本作业，GITHUB_TOKEN 只用于推送）
