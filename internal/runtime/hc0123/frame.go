@@ -53,7 +53,12 @@ type Frame struct {
 // ReadFrame 从 r 读取一帧。
 //
 // 它处理分包（头部或 payload 被拆成多次读取）、粘包（一次读到多帧，由调用方循环读取）、
-// 零长度payload 与长度溢出：长度在分配之前就与上限比较。
+// 零长度 payload 与长度溢出：长度在分配之前就与上限比较。
+//
+// kind 必须在固定发行版 v0.1.23 的帧表里（0–6）。同版本 master 的 kind 7
+// （SIZE_CONTROL）不属于这个发行版：收到它就按未知处理并**明确报错**，
+// 而不是猜它的语义、也不是悄悄忽略——一条连接上出现帧表之外的 kind，
+// 说明对端说的不是这个固定协议。
 func ReadFrame(r io.Reader) (Frame, error) {
 	var hdr [frameHeaderLen]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
@@ -68,6 +73,10 @@ func ReadFrame(r io.Reader) (Frame, error) {
 		// 先校验长度再分配：不因一个坏头部申请 4 GiB。
 		return Frame{}, fmt.Errorf("%w: %d bytes", ErrFrameTooLarge, length)
 	}
+	if !KnownKind(f.Kind) {
+		// 先判 kind 再读 payload：不为了一个不认识的 kind 先收下 16 MiB。
+		return Frame{}, fmt.Errorf("%w: %d", ErrUnknownKind, f.Kind)
+	}
 	if length > 0 {
 		f.Payload = make([]byte, length)
 		if _, err := io.ReadFull(r, f.Payload); err != nil {
@@ -77,10 +86,14 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	return f, nil
 }
 
-// EncodeFrame 把一帧编码成字节。写入前同样校验长度。
+// EncodeFrame 把一帧编码成字节。写入前同样校验长度与 kind：这个实现只说固定发行版
+// 的帧表（0–6），不会替调用方发出一条自己读不回来的帧。
 func EncodeFrame(f Frame) ([]byte, error) {
 	if len(f.Payload) > MaxPayload {
 		return nil, fmt.Errorf("%w: %d bytes", ErrFrameTooLarge, len(f.Payload))
+	}
+	if !KnownKind(f.Kind) {
+		return nil, fmt.Errorf("%w: %d", ErrUnknownKind, f.Kind)
 	}
 	out := make([]byte, frameHeaderLen+len(f.Payload))
 	binary.LittleEndian.PutUint32(out[0:4], f.Channel)
@@ -90,8 +103,8 @@ func EncodeFrame(f Frame) ([]byte, error) {
 	return out, nil
 }
 
-// Writer 串行写帧。一个连接上可能有多个 goroutine 写（JSON-RPC 回复与流数据），
-// 因此写入必须原子。
+// Writer 串行写帧与消息。一个连接上可能有多个 goroutine 写（并发的 JSON-RPC 调用、
+// 流数据、credit 返还），因此写入必须原子：两条消息不能交错在同一行或同一帧里。
 type Writer struct {
 	mu sync.Mutex
 	w  io.Writer
@@ -99,6 +112,27 @@ type Writer struct {
 
 // NewWriter 返回帧写入器。
 func NewWriter(w io.Writer) *Writer { return &Writer{w: w} }
+
+// writeAll 把 p 写完。
+//
+// 底层写入可能短写（Write 返回的 n 小于 len(p)，尤其是 net.Pipe 与管道这类
+// 一次写不完的传输）：只写一次会静默丢掉剩下的字节，帧与消息就断了。
+// n == 0 且没有错误视为短写错误，否则会在这里空转。
+func writeAll(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
 
 // WriteFrame 写一帧。
 func (w *Writer) WriteFrame(f Frame) error {
@@ -108,8 +142,21 @@ func (w *Writer) WriteFrame(f Frame) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	_, err = w.w.Write(buf)
-	return err
+	return writeAll(w.w, buf)
+}
+
+// WriteMessage 写一条 JSON-RPC 消息，按连接当前模式选择写法。
+//
+// plain 模式是一行一条（行尾换行）；framed 模式是 channel 0 上的一条 DATA 帧，
+// payload 就是这条消息的 JSON 本身——固定发行版的 framed 通道不按行读，
+// 因此不额外补换行。两种写法走同一把锁，因此并发调用不会互相截断。
+func (w *Writer) WriteMessage(framed bool, payload []byte) error {
+	if framed {
+		return w.WriteFrame(Frame{Channel: ChannelJSONRPC, Kind: KindData, Payload: payload})
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return writeAll(w.w, append(payload, '\n'))
 }
 
 // WriteData 在指定通道写 DATA 帧。

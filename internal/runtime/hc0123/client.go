@@ -295,6 +295,9 @@ func (c *Client) Close() error {
 
 // readLoop 是唯一的读取方。plain 模式按行读，framed 模式按帧读；
 // 握手响应到达并把连接切换为 framed 之后才开始读帧。
+//
+// 两种模式共用同一个 bufio 缓冲，因此“握手应答与随后的帧在同一个数据包里到达”
+// 不会丢字节：应答那一行读走之后，余下的字节还在缓冲里，下一轮按帧解析。
 func (c *Client) readLoop() {
 	for {
 		c.mu.Lock()
@@ -304,26 +307,74 @@ func (c *Client) readLoop() {
 		if framed {
 			frame, err := ReadFrame(c.br)
 			if err != nil {
-				c.fail(err)
+				c.fail(protocolFailure(err))
 				return
 			}
 			c.handleFrame(frame)
 			continue
 		}
 
-		line, err := c.br.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			c.handleMessage(bytes.TrimSpace(line))
+		line, err := c.readLine()
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			c.handleMessage(trimmed)
 		}
 		if err != nil {
-			c.fail(err)
+			c.fail(protocolFailure(err))
 			return
 		}
 	}
 }
 
+// maxLineBytes 是 plain 模式单行的上限。固定发行版没有为 plain 行单列上限，
+// 而帧 payload 的上限是 16 MiB：这里用同一个数，避免一个不发换行的对端
+// 让缓冲无限增长。
+const maxLineBytes = MaxPayload
+
+// errLineTooLarge 表示 plain 模式的单行超过上限。它属于协议解码问题。
+var errLineTooLarge = errors.New("hc0123: message line exceeds limit")
+
+// readLine 读一条以换行结尾的消息行，超过上限即拒绝。
+//
+// 返回的字节是一份拷贝：bufio 的缓冲在下次读之后就失效了。
+// 读到一半遇到传输错误时，已读到的部分与错误一起返回，由调用方决定先处理还是先记错。
+func (c *Client) readLine() ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := c.br.ReadSlice('\n')
+		if len(line)+len(chunk) > maxLineBytes {
+			return nil, fmt.Errorf("%w: %d bytes", errLineTooLarge, maxLineBytes)
+		}
+		line = append(line, chunk...)
+		switch {
+		case err == nil:
+			return line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return line, err
+		}
+	}
+}
+
+// protocolFailure 把读循环里的失败归到正确的错误类别：帧表之外的 kind、
+// 超长帧、超长消息行都是与本固定协议不符的数据，属于解码问题；
+// 其余（EOF、传输关闭）是连接层面的不可达。
+func protocolFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrUnknownKind) || errors.Is(err, ErrFrameTooLarge) || errors.Is(err, errLineTooLarge) {
+		return &runtime.Error{Kind: runtime.ErrLuwuDecode, Message: "protocol violation", Cause: err}
+	}
+	return err
+}
+
 // handleFrame 分发一帧。channel 0 的 DATA 是 JSON-RPC 消息，其余通道是流数据；
 // 订阅通道上的 DATA 是事件 JSON 行，由订阅自行切行。
+//
+// 帧表之外的 kind 到不了这里：ReadFrame 在解析时就已经按未知拒绝
+// （见 ErrUnknownKind）。因此这里不需要为“不认识的 kind”编造语义，
+// default 分支只是兜底，不改变任何流状态。
 func (c *Client) handleFrame(f Frame) {
 	if f.Channel == ChannelJSONRPC && f.Kind == KindData {
 		c.handleMessage(bytes.TrimSpace(f.Payload))
@@ -358,37 +409,56 @@ func (c *Client) handleFrame(f Frame) {
 	case KindFacts:
 		// display facts 只作记录，不改变终端内容。
 	default:
-		// 未知 kind（例如同版本 master 的 SIZE_CONTROL）不改变流状态。
+		// 读不到这里：ReadFrame 已经拒绝了帧表之外的 kind。
 	}
 }
 
 // handleMessage 处理一条 JSON-RPC 消息：响应或通知。
+//
+// 解不开的消息不是“没有消息”：读循环之外没有任何人会替这条连接发现协议损坏，
+// 放着不管只会让等待方挂到自己的时限上。因此协议不符一律按解码失败收拢连接。
 func (c *Client) handleMessage(raw []byte) {
 	var probe struct {
-		ID     *uint64         `json:"id"`
+		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil {
+		c.fail(decodeErr("malformed message: %v", err))
 		return
 	}
-	if probe.ID == nil {
-		// 通知：订阅相关。收到通知的连接也可能是订阅通道。
-		c.handleNotification(probe.Method, probe.Params)
+	if len(probe.ID) == 0 {
+		if probe.Method != "" {
+			// 通知：订阅相关。收到通知的连接也可能是订阅通道。
+			c.handleNotification(probe.Method, probe.Params)
+			return
+		}
+		// 既没有 id 也没有 method：固定协议的响应都带请求 id（解析失败的应答
+		// 会带 null id 与 error），没有人能认领它，按协议损坏处理。
+		c.fail(decodeErr("message without id or method"))
+		return
+	}
+	var id uint64
+	if err := json.Unmarshal(probe.ID, &id); err != nil {
+		// id 只可能是数字（本端发出的请求 id 是数字）。
+		c.fail(decodeErr("response id %s is not a number", string(probe.ID)))
 		return
 	}
 	var resp Response
 	if err := json.Unmarshal(raw, &resp); err != nil {
+		c.fail(decodeErr("malformed response: %v", err))
 		return
 	}
 
 	c.mu.Lock()
-	ch := c.pending[*probe.ID]
-	delete(c.pending, *probe.ID)
-	if c.framedAfter != 0 && c.framedAfter == *probe.ID {
-		// 握手响应之后切换二进制帧。
-		c.framed = true
+	ch := c.pending[id]
+	delete(c.pending, id)
+	if c.framedAfter != 0 && c.framedAfter == id {
+		// 握手响应到了：是否切换成二进制帧由这条响应本身决定。
 		c.framedAfter = 0
+		if switchToFramed(resp) {
+			c.framed = true
+		}
 	}
 	c.mu.Unlock()
 
@@ -398,6 +468,29 @@ func (c *Client) handleMessage(raw []byte) {
 		default:
 		}
 	}
+}
+
+// switchToFramed 报告一条握手响应是否把连接切到 framed 模式。
+//
+// 固定发行版的规则是：**成功**的 hello 且结果里 framed 为 true 才切换
+// （server.rs 在写完这条响应之后才切）。因此：
+//   - 拒绝的握手（unsupported_generation 等错误响应）不切换——对端还在 plain 模式，
+//     本端若擅自换成帧，后面的请求会被当成一行烂 JSON，连接直接失效；
+//   - 结果里 framed 为 false（没协商上）也不切换，仍然按 plain 收发。
+func switchToFramed(resp Response) bool {
+	if resp.Error != nil {
+		return false
+	}
+	if len(resp.Result) == 0 {
+		return false
+	}
+	var r struct {
+		Framed bool `json:"framed"`
+	}
+	if err := json.Unmarshal(resp.Result, &r); err != nil {
+		return false
+	}
+	return r.Framed
 }
 
 // handleNotification 把 plain 模式下的通知转成订阅行处理。
@@ -476,9 +569,12 @@ func (c *Client) end(cause error, closeTransport bool) error {
 	if closeTransport {
 		closeErr = c.tr.Close()
 	}
+	// 顺序是有意的：先把结果投给每个等待者，再唤醒 done。
+	// 这样被 done 唤醒的等待方一定能在自己的响应通道里看到带类别的那一条，
+	// 不会因为“先被唤醒”而只拿到一句笼统的不可达。
 	// done 与 pending 的释放都在上面那把锁的胜者手里，因此各自只会发生一次。
-	close(c.done)
 	c.failPending(pending, reason)
+	close(c.done)
 	c.failChannels(reason)
 	if sub := c.subscription(); sub != nil {
 		sub.fail(reason)
@@ -496,12 +592,19 @@ func (c *Client) closeCause() error {
 	return errClientClosed
 }
 
-// failPending 释放所有等待中的请求：每个等待者都拿到一条“不可达”错误响应，
+// failPending 释放所有等待中的请求：每个等待者都拿到一条错误响应，
 // pending 表里一个都不留。连接断开只说明这次请求没有结果，不说明远端进程已结束。
+//
+// 类别跟着原因走：对端说了与固定协议不符的东西（帧表之外的 kind、超长帧）
+// 是解码问题，不该报成“节点不可达”；其余关闭一律按不可达。
 func (c *Client) failPending(pending map[uint64]chan Response, reason error) {
+	kind := runtime.ErrUnreachable
+	if k := runtime.KindOf(reason); k != "" {
+		kind = k
+	}
 	for _, ch := range pending {
 		select {
-		case ch <- Response{Error: &RPCError{Code: -32000, Message: reason.Error(), Data: &RPCData{Kind: string(runtime.ErrUnreachable)}}}:
+		case ch <- Response{Error: &RPCError{Code: -32000, Message: reason.Error(), Data: &RPCData{Kind: string(kind)}}}:
 		default:
 		}
 	}
@@ -550,16 +653,13 @@ func (c *Client) forget(id uint64) {
 	c.mu.Unlock()
 }
 
-// writeMessage 在 channel 0 写一条 JSON-RPC 消息。
+// writeMessage 在 channel 0 写一条 JSON-RPC 消息。写法由连接当前模式决定，
+// 但两种写法都走同一个串行写入器：并发调用不会把两条消息写成一行，短写也会写完。
 func (c *Client) writeMessage(payload []byte) error {
 	c.mu.Lock()
 	framed := c.framed
 	c.mu.Unlock()
-	if framed {
-		return c.w.WriteData(ChannelJSONRPC, append(payload, '\n'))
-	}
-	_, err := c.tr.Write(append(payload, '\n'))
-	return err
+	return c.w.WriteMessage(framed, payload)
 }
 
 // markFramedAfter 让读取循环在收到该 id 的响应后切换到 framed 模式。
@@ -698,6 +798,16 @@ func (c *Client) callWithID(ctx context.Context, id uint64, method string, param
 		return nil, &runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: method, Cause: ctx.Err()}
 	case <-c.done:
 		c.forget(id)
+		// 关闭时 end 先把结果投给每个等待者、再唤醒 done，因此这里先看一眼
+		// 响应通道：连接是对端说错了话而关的，就要按解码类别报，而不是笼统一句不可达。
+		select {
+		case resp := <-ch:
+			if resp.Error != nil {
+				return nil, resp.Error.ToError()
+			}
+			return resp.Result, nil
+		default:
+		}
 		return nil, &runtime.Error{Kind: runtime.ErrUnreachable, Message: method, Cause: c.closeCause()}
 	}
 }

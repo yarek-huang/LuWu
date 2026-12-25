@@ -3,6 +3,8 @@ package hc0123
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/yarek-huang/LuWu/internal/runtime"
 )
@@ -126,18 +128,52 @@ func (e *RPCError) Error() string {
 	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
 }
 
+// protocolErrorKinds 是 v0.1.23 的 JSON-RPC 信封级错误 kind（rpc.rs 的
+// parse_error / invalid_request / unknown_method / invalid_params / internal，
+// 以及路径与配置类错误的 usage）。它们与业务 kind 一样会出现在 data.kind 里。
+var protocolErrorKinds = []string{
+	"parse_error", "invalid_request", "unknown_method", "usage",
+}
+
+// KnownErrorKind 报告一个 data.kind 是否属于固定发行版 v0.1.23 声明过的取值。
+// 不认识的取值不代表成功，也不代表可以照着它的字面意思行事。
+func KnownErrorKind(kind string) bool {
+	if kind == "" {
+		return false
+	}
+	if slices.Contains(UpstreamErrorKinds, kind) || slices.Contains(protocolErrorKinds, kind) {
+		return true
+	}
+	// 控制服务自己产生的类别（luwu_*）也可能经由这条连接传回来。
+	return strings.HasPrefix(kind, "luwu_")
+}
+
 // ToError 转换为运行时错误类型。
+//
+// 固定发行版的每条 JSON-RPC 错误都带 data.kind 与 data.hint。取值不在固定发行版
+// 声明过的集合里时，本实现不把它当作一个新类别照搬：一个陌生的 kind 说明对端说的
+// 不是这个固定协议，因此归为解码错误，并把原始 kind 留在消息里以便诊断。
 func (e *RPCError) ToError() *runtime.Error {
+	if e == nil {
+		return decodeErr("nil rpc error")
+	}
 	kind := runtime.ErrorKind("")
 	if e.Data != nil {
 		kind = runtime.ErrorKind(e.Data.Kind)
 	}
+	if kind != "" && !KnownErrorKind(e.Data.Kind) {
+		err := decodeErr("rpc error %d: unknown kind %q: %s", e.Code, e.Data.Kind, e.Message)
+		if e.Data != nil {
+			err.Hint = e.Data.Hint
+		}
+		return err
+	}
 	if kind == "" {
+		// data.kind 缺失：按 JSON-RPC 信封的码值分类。固定协议只在
+		// 解析/请求层面的错误里不带业务 kind，它们都属于协议不符。
 		switch e.Code {
 		case -32602:
 			kind = runtime.ErrInvalidParams
-		case -32601:
-			kind = runtime.ErrLuwuDecode
 		default:
 			kind = runtime.ErrLuwuDecode
 		}
