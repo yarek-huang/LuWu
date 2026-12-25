@@ -11,14 +11,17 @@ import (
 
 // 本文件是辅助观测的 golden 回归。
 //
-// 样本放在 testdata/aux/cases.json（自建、脱敏、全部是合成数据），期望放在
-// testdata/aux/golden.jsonl（每案一行）。用例只吃文件里的输入，不读仓库之外的任何东西，
+// 样本放在 testdata/cli-observations/cases.json（自建、脱敏、全部是合成数据），期望放在
+// testdata/cli-observations/golden.jsonl（每案一行）。用例只吃文件里的输入，不读仓库之外的任何东西，
 // 因此可以在任何机器上重复：跑完 LUWU_AUX_GOLDEN_UPDATE=1 go test 就是重新生成期望，
 // 不设这个环境变量就是逐案比对。
+//
+// 目录名从 aux 改成了 cli-observations：#40，Windows 上 aux 是保留设备名，检出直接失败
+// （invalid path）。改名之后 git 里不再有那个路径组件，internal/ci 有一条回归盯着这件事。
 
 const (
-	auxCasesPath  = "testdata/aux/cases.json"
-	auxGoldenPath = "testdata/aux/golden.jsonl"
+	auxCasesPath  = "testdata/cli-observations/cases.json"
+	auxGoldenPath = "testdata/cli-observations/golden.jsonl"
 )
 
 // auxGoldenCase 是一个用例：要么是一次会话关联，要么是一次辅助状态解析。
