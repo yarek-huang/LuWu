@@ -150,12 +150,17 @@ export type TaskView = {
   goal: string;
   state: string;
   revision: number;
+  scope_revision?: number;
   acceptance_items: {
     item_id: string;
     stable_key: string;
     text: string;
     required: boolean;
     verification_method: string;
+    revision?: number;
+    input_kind?: string;
+    required_repos?: string[];
+    required_materials?: string[];
   }[];
   assignments: {
     id: string;
@@ -163,7 +168,474 @@ export type TaskView = {
     required: boolean;
     goal?: string;
     review_state?: string;
+    binding_id?: string | null;
+    expected_delivery?: string;
+    revision?: number;
   }[];
+  created_at?: number;
+  updated_at?: number;
+};
+
+// --------------------------------------------------------------- 项目与仓库
+
+/** 项目：名字、修订与归档时间都来自服务端，界面不改写。 */
+export type ProjectView = {
+  id: string;
+  workspace_id: string;
+  owner_actor_id: string;
+  name: string;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  archived_at?: number | null;
+};
+
+export type RepositoryView = {
+  id: string;
+  project_id: string;
+  logical_key: string;
+  default_baseline?: string | null;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+};
+
+// ------------------------------------------------------------------- 节点
+
+export type NodeEndpointView = {
+  id: string;
+  connection_ref: string;
+  state: string;
+  identity_evidence_ref?: string;
+  verified_at?: number | null;
+  revision: number;
+};
+
+export type NodeView = {
+  id: string;
+  workspace_id: string;
+  display_name: string;
+  identity_state: string;
+  os: string;
+  allowed_root: string;
+  trusted_capability_snapshot_id?: string | null;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  endpoints: NodeEndpointView[];
+};
+
+export type ToolObservationView = {
+  name: string;
+  version: string;
+  available: boolean;
+  detail?: string;
+};
+
+/** 一次观测。`trusted` 只在节点自己上报观测时为真；客户端自报永远不可信。 */
+export type CapabilityView = {
+  id: string;
+  node_id: string;
+  source: string;
+  trusted: boolean;
+  connection_ref: string;
+  connection_epoch: string;
+  runtime_instance_ref?: string;
+  generation: number;
+  version: string;
+  decision: string;
+  result: string;
+  schema_digest?: string;
+  schema_matches: boolean;
+  missing: string[];
+  degradations: string[];
+  tools: ToolObservationView[];
+  reported_by?: string | null;
+  note?: string;
+  observed_at: number;
+  recorded_at: number;
+};
+
+export type NodeCheckResult = {
+  check: CapabilityView;
+  trusted: boolean;
+  identity_state: string;
+  note?: string;
+};
+
+// ------------------------------------------------------------- 绑定与 Bot
+
+export type BindingView = {
+  id: string;
+  project_id: string;
+  repo_id: string;
+  node_id: string;
+  canonical_path: string;
+  path_key: string;
+  state: string;
+  observed_head?: string | null;
+  observed_dirty?: boolean | null;
+  observed_at?: number | null;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+};
+
+/** Bot 版本配置：字段与 preflight.BotConfig 一一对应。 */
+export type BotConfigView = {
+  role: string;
+  scope: string[];
+  tool: { name: string; mode: string };
+  allowed_tools: string[];
+  cost_source: { category: string; known: boolean; note?: string };
+  budget: {
+    input_limit_bytes: number;
+    reserved_output_bytes: number;
+    reserved_system_bytes: number;
+  };
+  conventions?: string;
+  materials: { material_id: string; required: boolean; ordinal: number }[];
+};
+
+export type BotVersionView = {
+  id: string;
+  bot_id: string;
+  number: number;
+  config: BotConfigView;
+  content_digest: string;
+  created_by: string;
+  created_at: number;
+};
+
+export type BotView = {
+  id: string;
+  project_id: string;
+  name: string;
+  enabled: boolean;
+  max_concurrency: number;
+  current_version_id?: string | null;
+  revision: number;
+  current_version?: BotVersionView;
+  created_at: number;
+  updated_at: number;
+};
+
+// ------------------------------------------------------------------- 分工
+
+export type PrerequisiteView = {
+  kind: string;
+  upstream_assignment_id?: string | null;
+  delivery_id?: string | null;
+  required_oid?: string | null;
+  target_node_id?: string | null;
+  note?: string;
+};
+
+export type AssignmentView = {
+  id: string;
+  task_id: string;
+  project_id: string;
+  bot_id: string;
+  binding_id?: string | null;
+  required: boolean;
+  goal: string;
+  expected_delivery: string;
+  revision: number;
+  review_state: string;
+  prerequisites: PrerequisiteView[];
+  created_at: number;
+  updated_at: number;
+};
+
+// ---------------------------------------------------------- 预检与派发
+
+export type BlockerView = { code: string; message: string; details?: Record<string, unknown> };
+
+export type PreflightPrerequisiteView = {
+  kind: string;
+  satisfied: boolean;
+  evidence?: string;
+  reason: string;
+  upstream_assignment_id?: string;
+  delivery_id?: string;
+  required_oid?: string;
+  target_node_id?: string;
+  source: string;
+};
+
+/** 预检计划里界面展示到的部分；字段缺失就按缺失显示，不补默认值。 */
+export type PreflightPlanView = {
+  preflight_id?: string;
+  expires_at?: number;
+  task_id: string;
+  task_revision: number;
+  assignment_id: string;
+  assignment_revision: number;
+  task?: { title: string; goal: string; state: string; revision: number };
+  assignment?: { goal: string; expected_delivery: string; required: boolean; review_state: string };
+  bot?: { bot_id: string; name: string; version_id: string; version_number: number; role: string; enabled: boolean };
+  tool?: { name: string; mode: string; version?: string; availability?: string; source?: string };
+  cost_source?: { category: string; known: boolean; note?: string };
+  node?: { node_id: string; display_name: string; os: string; allowed_root: string; identity_state: string; identity_trusted: boolean } | null;
+  binding?: { binding_id: string; repo_id: string; logical_key: string; canonical_path: string; state: string; inside_allowed_root: boolean } | null;
+  baseline?: { algorithm: string; oid: string };
+  prerequisites?: PreflightPrerequisiteView[];
+  blockers: BlockerView[];
+  warnings: BlockerView[];
+  verdict: string;
+  confirmation?: { required: boolean; auto_dispatch: boolean; items: string[]; plan_digest: string; expires_at: number; note: string };
+};
+
+export type PreflightChangeView = {
+  path?: string;
+  section?: string;
+  before?: unknown;
+  after?: unknown;
+  note?: string;
+};
+
+export type PreflightView = {
+  preflight_id: string;
+  assignment_id: string;
+  verdict: string;
+  plan_digest: string;
+  snapshot_id: string;
+  expires_at: number;
+  created_at: number;
+  consumed_by_request?: string | null;
+  expired: boolean;
+  stale: boolean;
+  reconfirmation_required: boolean;
+  changes: PreflightChangeView[];
+  auto_dispatch: boolean;
+  plan: PreflightPlanView;
+};
+
+export type ReadinessView = {
+  assignment_id: string;
+  verdict: string;
+  ready: boolean;
+  auto_dispatch: boolean;
+  requires_user_ok: boolean;
+  note: string;
+  blockers: BlockerView[];
+  prerequisites: PreflightPrerequisiteView[];
+  plan: PreflightPlanView;
+};
+
+export type DispatchView = {
+  run_id: string;
+  request_id: string;
+  assignment_id: string;
+  attempt_no: number;
+  phase: string;
+  active: boolean;
+  bot_id: string;
+  node_id: string;
+  repo_id: string;
+  branch: string;
+  worktree_path: string;
+  baseline: { algorithm: string; oid: string };
+  snapshot_id: string;
+  declared_resources: string[];
+  auto_dispatch: boolean;
+  confirmed: boolean;
+};
+
+export type RunStopView = {
+  stop_id: string;
+  action: string;
+  state: string;
+  reason: string;
+  requested_at: number;
+  detail?: string;
+};
+
+export type RunView = {
+  run_id: string;
+  assignment_id: string;
+  task_id: string;
+  attempt_no: number;
+  active: boolean;
+  phase: string;
+  isolated: boolean;
+  revision: number;
+  bot_id: string;
+  bot_version_id: string;
+  binding_id?: string;
+  node_id?: string;
+  repo_id?: string;
+  baseline: { algorithm: string; oid: string };
+  snapshot_id: string;
+  release_proof_id: string;
+  created_at: number;
+  updated_at: number;
+  worktree?: { branch: string; canonical_path: string; state: string; head_oid?: string; detail?: string };
+  launch?: {
+    claimed_at: number;
+    sent_at?: number | null;
+    outcome: string;
+    keep: boolean;
+    address?: string;
+    created_ms?: number | null;
+    pid?: number | null;
+    detail?: string;
+    request_recorded: boolean;
+  };
+  first_instruction?: {
+    claimed: boolean;
+    state?: string;
+    target_address?: string;
+    content_digest?: string;
+    content_bytes?: number;
+    ready_evidence?: string;
+    claimed_at?: number;
+    sent_at?: number | null;
+    work_started_reported?: boolean | null;
+    detail?: string;
+    last_check?: { verdict: string; stage: string; refused_by?: string; reasons: string[]; observed_at: number; recorded_at: number; instruction_note?: string };
+  };
+  latest_reconciliation?: {
+    record_id: string;
+    action: string;
+    conclusion: string;
+    evidence_source: string;
+    terminal_address?: string;
+    incarnation?: string;
+    candidates: number;
+    reasons: string[];
+    recorded_at: number;
+  };
+  isolation?: {
+    isolation_id: string;
+    reason: string;
+    run_revision: number;
+    recorded_at: number;
+    input_revoked: boolean;
+    final_state_unknown: boolean;
+  };
+  bot_slot_release?: { release_id: string; isolation_id: string; reason: string; released_at: number };
+  stop_intents: RunStopView[];
+  declared_resources: string[];
+};
+
+export type ReconciliationView = {
+  run_id: string;
+  action: string;
+  conclusion: string;
+  evidence_source: string;
+  terminal_address?: string;
+  incarnation?: string;
+  reasons: string[];
+  candidates: number;
+  active: boolean;
+  phase: string;
+  released: boolean;
+  may_resend: boolean;
+};
+
+export type IsolationResultView = {
+  isolation_id: string;
+  run_id: string;
+  reason: string;
+  input_revoked: boolean;
+  assignment_still_occupied: boolean;
+  bot_slot_released: boolean;
+  final_state_unknown: boolean;
+  recorded_at: number;
+};
+
+export type TaskCancelView = {
+  task_id: string;
+  state: string;
+  revision_before: number;
+  revision_after: number;
+  active_run_ids: string[];
+  stop_intents: (RunStopView & { run_id: string })[];
+  runs_released: boolean;
+  scene_deleted: boolean;
+};
+
+// ------------------------------------------------------------- 交付与验收
+
+export type DeliveryView = {
+  id: string;
+  assignment_id: string;
+  task_id: string;
+  repo_id: string;
+  commit_algorithm: string;
+  commit_oid: string;
+  summary: string;
+  state: string;
+  created_at: number;
+};
+
+export type DeliveryReviewView = {
+  id: string;
+  delivery_id: string;
+  decision: string;
+  reason: string;
+  reviewed_by: string;
+  reviewed_at: number;
+  task_revision: number;
+  assignment_revision: number;
+};
+
+export type AcceptanceItemVerdictView = {
+  item_id: string;
+  revision: number;
+  required: boolean;
+  satisfied: boolean;
+  evidence_ids: string[];
+  missing_repos?: string[];
+};
+
+export type AcceptanceReviewBodyView = {
+  task_id: string;
+  task_revision: number;
+  scope_revision: number;
+  candidate_set_revision: number;
+  items: AcceptanceItemVerdictView[];
+  blockers: BlockerView[];
+  acceptable: boolean;
+  stale_evidence_ids: string[];
+  changed_inputs: { repo_id?: string; material_id?: string; item_id?: string; before: string; after: string; reason: string }[];
+  review_token: string;
+  sections: Record<string, string>;
+};
+
+export type TaskDecisionView = {
+  id: string;
+  action: string;
+  reason: string;
+  revision_before: number;
+  revision_after: number;
+  snapshot_id?: string | null;
+  actor_id: string;
+  created_at: number;
+};
+
+export type AcceptanceReviewView = {
+  review: AcceptanceReviewBodyView;
+  review_token: string;
+  task_revision: number;
+  task_state: string;
+  snapshots: { count: number; ids: string[] };
+  decisions: TaskDecisionView[];
+};
+
+export type AcceptanceDecisionView = {
+  task_id: string;
+  task_revision: number;
+  decision?: string;
+  reason: string;
+  snapshot_id?: string | null;
+  accepted_by?: string;
+  decided_by?: string;
+  accepted_at?: number;
+  decided_at?: number;
+  digest?: string;
+  review_token?: string;
 };
 
 export type StreamTicket = {
@@ -337,11 +809,420 @@ export class LuWuClient {
     return { kinds: (data.events ?? []).map((e) => e.kind), cursor: data.cursor ?? after };
   }
 
+  // ------------------------------------------------------------------ 项目
+
+  async listProjects(): Promise<{ projects: ProjectView[]; workspaceId: string }> {
+    const data = await this.request<{ projects: ProjectView[]; workspace_id: string }>("GET", "/api/v1/projects");
+    return { projects: data.projects ?? [], workspaceId: data.workspace_id ?? "" };
+  }
+
+  async createProject(name: string): Promise<ProjectView> {
+    const data = await this.request<{ project: ProjectView }>("POST", "/api/v1/projects", { name });
+    return data.project;
+  }
+
+  /** renameProject 改项目名：必须带上页面读到的修订，服务端不认盲写。 */
+  async renameProject(projectId: string, name: string, revision: number): Promise<ProjectView> {
+    const data = await this.request<{ project: ProjectView }>(
+      "PATCH",
+      `/api/v1/projects/${encodeURIComponent(projectId)}`,
+      { name },
+      { ifMatch: revision },
+    );
+    return data.project;
+  }
+
+  async listRepositories(projectId: string): Promise<RepositoryView[]> {
+    const data = await this.request<{ repositories: RepositoryView[] }>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories`,
+    );
+    return data.repositories ?? [];
+  }
+
+  async createRepository(projectId: string, logicalKey: string, defaultBaseline: string): Promise<RepositoryView> {
+    const body: Record<string, unknown> = { logical_key: logicalKey };
+    if (defaultBaseline.trim() !== "") body["default_baseline"] = defaultBaseline.trim();
+    const data = await this.request<{ repository: RepositoryView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories`,
+      body,
+    );
+    return data.repository;
+  }
+
+  // ------------------------------------------------------------------ 节点
+
+  async listNodes(): Promise<NodeView[]> {
+    const data = await this.request<{ nodes: NodeView[] }>("GET", "/api/v1/nodes");
+    return data.nodes ?? [];
+  }
+
+  async createNode(input: {
+    display_name: string;
+    allowed_root: string;
+    os: string;
+    connection_ref: string;
+  }): Promise<NodeView> {
+    const data = await this.request<{ node: NodeView }>("POST", "/api/v1/nodes", input);
+    return data.node;
+  }
+
+  async addNodeEndpoint(nodeId: string, connectionRef: string): Promise<NodeEndpointView> {
+    const data = await this.request<{ endpoint: NodeEndpointView }>(
+      "POST",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/endpoints`,
+      { connection_ref: connectionRef },
+    );
+    return data.endpoint;
+  }
+
+  /**
+   * nodeCheck 发起一次检查。`probe` 让节点自己观测（唯一能确认身份与能力的
+   * 来源）；`self_report` 只记下客户端自报，永远标为不可信。
+   */
+  async nodeCheck(
+    nodeId: string,
+    input: {
+      mode: "probe" | "self_report";
+      endpoint_id?: string;
+      connection_ref?: string;
+      note?: string;
+      self_report?: {
+        claimed_version: string;
+        claimed_generation: number;
+        claimed_tools: { name: string; version: string; available: boolean }[];
+        note?: string;
+      };
+    },
+  ): Promise<NodeCheckResult> {
+    return this.request<NodeCheckResult>("POST", `/api/v1/nodes/${encodeURIComponent(nodeId)}/checks`, input);
+  }
+
+  async listNodeCapabilities(nodeId: string): Promise<CapabilityView[]> {
+    const data = await this.request<{ capabilities: CapabilityView[] }>(
+      "GET",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/capabilities`,
+    );
+    return data.capabilities ?? [];
+  }
+
+  // ------------------------------------------------------------- 绑定与 Bot
+
+  async listBindings(projectId: string): Promise<BindingView[]> {
+    const data = await this.request<{ bindings: BindingView[] }>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bindings`,
+    );
+    return data.bindings ?? [];
+  }
+
+  async createBinding(
+    projectId: string,
+    input: { repo_id: string; node_id: string; path: string; confirmed: boolean; head_oid?: string; dirty?: boolean },
+  ): Promise<BindingView> {
+    const data = await this.request<{ binding: BindingView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bindings`,
+      input,
+    );
+    return data.binding;
+  }
+
+  async confirmBinding(bindingId: string, headOid: string, dirty: boolean, revision: number): Promise<BindingView> {
+    const data = await this.request<{ binding: BindingView }>(
+      "POST",
+      `/api/v1/bindings/${encodeURIComponent(bindingId)}/confirmation`,
+      { head_oid: headOid, dirty },
+      { ifMatch: revision },
+    );
+    return data.binding;
+  }
+
+  async listBots(projectId: string): Promise<BotView[]> {
+    const data = await this.request<{ bots: BotView[] }>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bots`,
+    );
+    return data.bots ?? [];
+  }
+
+  async createBot(
+    projectId: string,
+    input: { name: string; max_concurrency: number; enabled: boolean; config: BotConfigView },
+  ): Promise<BotView> {
+    const data = await this.request<{ bot: BotView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bots`,
+      input,
+    );
+    return data.bot;
+  }
+
+  /** createBotVersion 追加一个不可变版本：改动 Bot 永远是新增版本，不原地改写。 */
+  async createBotVersion(
+    botId: string,
+    config: BotConfigView,
+    revision: number,
+  ): Promise<{ version: BotVersionView; currentVersionId: string | null }> {
+    const data = await this.request<{ version: BotVersionView; current_version: string | null }>(
+      "POST",
+      `/api/v1/bots/${encodeURIComponent(botId)}/versions`,
+      { config },
+      { ifMatch: revision },
+    );
+    return { version: data.version, currentVersionId: data.current_version ?? null };
+  }
+
+  // ------------------------------------------------------------------ 任务
+
+  async listTasks(projectId: string): Promise<TaskView[]> {
+    const data = await this.request<{ tasks: TaskView[] }>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
+    );
+    return data.tasks ?? [];
+  }
+
+  async createTask(
+    projectId: string,
+    input: {
+      title: string;
+      goal: string;
+      acceptance_items: {
+        stable_key: string;
+        text: string;
+        required: boolean;
+        verification_method: string;
+        input_kind?: string;
+      }[];
+    },
+  ): Promise<TaskView> {
+    const data = await this.request<{ task: TaskView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/tasks`,
+      input,
+    );
+    return data.task;
+  }
+
+  async createAssignment(
+    taskId: string,
+    input: {
+      bot_id: string;
+      binding_id?: string;
+      required: boolean;
+      goal: string;
+      expected_delivery?: string;
+      prerequisites?: {
+        kind: string;
+        upstream_assignment_id?: string;
+        delivery_id?: string;
+        required_oid?: string;
+        target_node_id?: string;
+        note?: string;
+      }[];
+    },
+  ): Promise<AssignmentView> {
+    const data = await this.request<{ assignment: AssignmentView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/assignments`,
+      input,
+    );
+    return data.assignment;
+  }
+
+  async getAssignment(assignmentId: string): Promise<AssignmentView> {
+    const data = await this.request<{ assignment: AssignmentView }>(
+      "GET",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}`,
+    );
+    return data.assignment;
+  }
+
+  /** assignmentReadiness 只是预演，不记录任何东西，也不会启动执行。 */
+  async assignmentReadiness(assignmentId: string): Promise<ReadinessView> {
+    const data = await this.request<{ readiness: ReadinessView }>(
+      "GET",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}/readiness`,
+    );
+    return data.readiness;
+  }
+
+  /** createPreflight 记录一份计划与确认凭据；它不派发，也不启动任何程序。 */
+  async createPreflight(
+    assignmentId: string,
+    input: { note?: string; bot_version_id?: string },
+    revision: number,
+  ): Promise<PreflightView> {
+    const data = await this.request<{ preflight: PreflightView }>(
+      "POST",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}/preflights`,
+      input,
+      { ifMatch: revision },
+    );
+    return data.preflight;
+  }
+
+  async getPreflight(preflightId: string): Promise<PreflightView> {
+    const data = await this.request<{ preflight: PreflightView }>(
+      "GET",
+      `/api/v1/preflights/${encodeURIComponent(preflightId)}`,
+    );
+    return data.preflight;
+  }
+
+  /** dispatch 是一次已确认的派发：必须带预检凭据与摘要，且 confirmed 为真。 */
+  async dispatch(
+    assignmentId: string,
+    input: { preflight_id: string; plan_digest: string; confirmed: boolean; resources?: string[] },
+    revision?: number,
+  ): Promise<DispatchView> {
+    const data = await this.request<{ dispatch: DispatchView }>(
+      "POST",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}/dispatches`,
+      input,
+      revision === undefined ? {} : { ifMatch: revision },
+    );
+    return data.dispatch;
+  }
+
+  async retryAssignment(
+    assignmentId: string,
+    input: {
+      old_run_id: string;
+      preflight_id: string;
+      plan_digest: string;
+      confirmed: boolean;
+      resources?: string[];
+    },
+    revision?: number,
+  ): Promise<DispatchView> {
+    const data = await this.request<{ dispatch: DispatchView }>(
+      "POST",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}/retries`,
+      input,
+      revision === undefined ? {} : { ifMatch: revision },
+    );
+    return data.dispatch;
+  }
+
+  async getRun(runId: string): Promise<RunView> {
+    const data = await this.request<{ run: RunView }>("GET", `/api/v1/runs/${encodeURIComponent(runId)}`);
+    return data.run;
+  }
+
+  /** reconcileRun 观察节点并记录结论；没有任何「强制释放」选项。 */
+  async reconcileRun(runId: string): Promise<ReconciliationView> {
+    const data = await this.request<{ reconciliation: ReconciliationView }>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/reconciliations`,
+      {},
+    );
+    return data.reconciliation;
+  }
+
+  /** isolateRun 隔离一次执行：要再次确认风险，隔离不会自动清理也不会释放名额。 */
+  async isolateRun(runId: string, reason: string, riskAcknowledged: boolean, revision?: number): Promise<IsolationResultView> {
+    const data = await this.request<{ isolation: IsolationResultView }>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/isolations`,
+      { reason, risk_acknowledged: riskAcknowledged },
+      revision === undefined ? {} : { ifMatch: revision },
+    );
+    return data.isolation;
+  }
+
+  /** cancelTask 记下取消决定与停止意图；它不会自己停掉远端进程。 */
+  async cancelTask(taskId: string, reason: string, revision: number): Promise<TaskCancelView> {
+    const data = await this.request<{ task_cancel: TaskCancelView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { reason },
+      { ifMatch: revision },
+    );
+    return data.task_cancel;
+  }
+
+  async createDelivery(
+    assignmentId: string,
+    input: {
+      repo_id: string;
+      commit_algorithm: string;
+      commit_oid: string;
+      summary: string;
+      location_ref?: string;
+    },
+  ): Promise<{ delivery: DeliveryView; taskRevision: number | null; invalidatedEvidenceIds: string[] }> {
+    const data = await this.request<{
+      delivery: DeliveryView;
+      task_revision?: number;
+      invalidated_evidence_ids?: string[];
+    }>("POST", `/api/v1/assignments/${encodeURIComponent(assignmentId)}/deliveries`, input);
+    return {
+      delivery: data.delivery,
+      taskRevision: data.task_revision ?? null,
+      invalidatedEvidenceIds: data.invalidated_evidence_ids ?? [],
+    };
+  }
+
+  async reviewDelivery(
+    deliveryId: string,
+    decision: "pass" | "reject",
+    reason: string,
+  ): Promise<{ review: DeliveryReviewView; assignmentReviewState: string; taskRevision: number | null }> {
+    const data = await this.request<{
+      review: DeliveryReviewView;
+      assignment_review_state: string;
+      task_revision?: number;
+    }>("POST", `/api/v1/deliveries/${encodeURIComponent(deliveryId)}/reviews`, { decision, reason });
+    return {
+      review: data.review,
+      assignmentReviewState: data.assignment_review_state,
+      taskRevision: data.task_revision ?? null,
+    };
+  }
+
+  async acceptanceReview(taskId: string): Promise<AcceptanceReviewView> {
+    return this.request<AcceptanceReviewView>(
+      "GET",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance-review`,
+    );
+  }
+
+  /**
+   * decideAcceptance 是人工验收：通过要带验收视图的 review_token，打回要说明
+   * 原因。两者都必须带页面读到的任务修订。
+   */
+  async decideAcceptance(
+    taskId: string,
+    input: { decision: "pass" | "reject"; reason: string; review_token?: string },
+    revision: number,
+  ): Promise<{ acceptance: AcceptanceDecisionView; taskState: string }> {
+    const data = await this.request<{ acceptance: AcceptanceDecisionView; task_state: string }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance`,
+      input,
+      { ifMatch: revision },
+    );
+    return { acceptance: data.acceptance, taskState: data.task_state };
+  }
+
+  async reopenTask(taskId: string, reason: string, revision: number): Promise<{ task: TaskView; preservedSnapshotIds: string[] }> {
+    const data = await this.request<{ task: TaskView; preserved_snapshot_ids?: string[] }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/reopen`,
+      { reason },
+      { ifMatch: revision },
+    );
+    return { task: data.task, preservedSnapshotIds: data.preserved_snapshot_ids ?? [] };
+  }
+
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
-    opts: { idempotent?: boolean; csrf?: boolean; signal?: AbortSignal } = {},
+    opts: { idempotent?: boolean; csrf?: boolean; signal?: AbortSignal; ifMatch?: number } = {},
   ): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -349,6 +1230,8 @@ export class LuWuClient {
     if (opts.idempotent !== false && method !== "GET") {
       headers["Idempotency-Key"] = nextIdempotencyKey();
     }
+    // If-Match 只在调用方明确带上修订时才发：没有修订的写就是盲写，服务端会拒。
+    if (opts.ifMatch !== undefined) headers["If-Match"] = String(opts.ifMatch);
     const resp = await this.fetchImpl(this.baseUrl + path, {
       method,
       headers,

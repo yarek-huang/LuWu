@@ -1,15 +1,24 @@
 // 应用外壳：先看这台浏览器是不是已经有会话（GET /session，刷新即恢复，不必
 // 重新粘贴凭据）；没有才要求粘贴一次性凭据（引导凭据或另一端签发的配对凭据，
-// 两者都走 /session/bootstrap 的正文）。之后在两个页面之间切换：收件箱与任务详情。
+// 两者都走 /session/bootstrap 的正文）。之后在统一的导航里切换：收件箱、项目、
+// 节点、任务，以及从收件箱或任务页打开的任务详情（终端与四类状态在那里）。
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { LuWuClient } from "./api/client";
 import { InboxPage } from "./features/inbox/InboxPage";
+import { NodesPage } from "./features/nodes/NodesPage";
+import { ProjectsPage } from "./features/projects/ProjectsPage";
 import { SessionControls } from "./features/session/SessionControls";
 import { TaskDetailPage } from "./features/tasks/TaskDetailPage";
+import { TasksPage } from "./features/tasks/TasksPage";
 
-type Route = { name: "inbox" } | { name: "task"; taskId: string; sessionId?: string };
+type Route =
+  | { name: "inbox" }
+  | { name: "projects" }
+  | { name: "nodes" }
+  | { name: "tasks"; projectId?: string }
+  | { name: "task"; taskId: string; sessionId?: string };
 
 /** 页面处在哪个阶段：正在问服务端、未登录、已就绪。 */
 type Auth = "checking" | "anonymous" | "ready";
@@ -142,7 +151,7 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         />
       </header>
 
-      <nav className="tabs">
+      <nav className="tabs" aria-label="主导航">
         <button
           type="button"
           className="tab"
@@ -151,6 +160,30 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         >
           收件箱
         </button>
+        <button
+          type="button"
+          className="tab"
+          aria-current={route.name === "projects" ? "page" : undefined}
+          onClick={() => setRoute({ name: "projects" })}
+        >
+          项目
+        </button>
+        <button
+          type="button"
+          className="tab"
+          aria-current={route.name === "nodes" ? "page" : undefined}
+          onClick={() => setRoute({ name: "nodes" })}
+        >
+          节点
+        </button>
+        <button
+          type="button"
+          className="tab"
+          aria-current={route.name === "tasks" ? "page" : undefined}
+          onClick={() => setRoute({ name: "tasks" })}
+        >
+          任务
+        </button>
         {route.name === "task" && (
           <button type="button" className="tab" aria-current="page">
             任务详情
@@ -158,7 +191,7 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         )}
       </nav>
 
-      {route.name === "inbox" ? (
+      {route.name === "inbox" && (
         <InboxPage
           client={client}
           onLocate={(taskId, sessionId) => {
@@ -167,7 +200,19 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             setRoute({ name: "task", taskId, sessionId });
           }}
         />
-      ) : (
+      )}
+      {route.name === "projects" && (
+        <ProjectsPage client={client} onOpenTasks={(projectId) => setRoute({ name: "tasks", projectId })} />
+      )}
+      {route.name === "nodes" && <NodesPage client={client} />}
+      {route.name === "tasks" && (
+        <TasksPage
+          client={client}
+          initialProjectId={route.projectId}
+          onOpenDetail={(taskId) => setRoute({ name: "task", taskId })}
+        />
+      )}
+      {route.name === "task" && (
         <TaskDetailPage client={client} taskId={route.taskId} sessionId={route.sessionId} />
       )}
     </main>
