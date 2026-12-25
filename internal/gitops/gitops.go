@@ -7,6 +7,12 @@
 // worktree directory. What a node reports back is checked against the same
 // structured questions, so a plan can never be accepted on the strength of a
 // path name alone.
+//
+// Two things are decided here and not left to git: the environment a command
+// runs in (see gitEnv — nothing this process inherited may point a command at
+// another repository, index or working tree, and nothing may make it wait for
+// a person), and whether a path or a branch name is usable at all (see
+// branchProblem and checkWorktreePath).
 package gitops
 
 import (
@@ -47,6 +53,33 @@ var (
 	// ErrGitUnavailable means the git binary could not be started.
 	ErrGitUnavailable = errors.New("gitops: git is unavailable")
 )
+
+// problem is one refusal with a stable reason code beside the sentence. The
+// code is what a record can carry and a test can compare; the sentence is for
+// the person reading the evidence. It wraps the sentinel callers classify by,
+// so errors.Is(err, ErrPathRefused) keeps working.
+type problem struct {
+	code string
+	with error
+	msg  string
+}
+
+func (p *problem) Error() string { return p.with.Error() + ": " + p.msg }
+func (p *problem) Unwrap() error { return p.with }
+
+// refused is a path, branch or request field this package will not use.
+func refused(code, format string, args ...any) error {
+	return &problem{code: code, with: ErrPathRefused, msg: fmt.Sprintf(format, args...)}
+}
+
+// problemCode is the reason code of an error, or "" when it carries none.
+func problemCode(err error) string {
+	var p *problem
+	if errors.As(err, &p) {
+		return p.code
+	}
+	return ""
+}
 
 // Result is one command result. Stdout and Stderr are bounded by the runner.
 type Result struct {
@@ -91,15 +124,15 @@ func (e Executor) Run(ctx context.Context, dir string, argv []string) (Result, e
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	// Git must behave the same for every caller and touch no network and no
-	// prompt: no terminal interaction, no credential helper, no shared config
-	// that could redirect the operation.
-	cmd.Env = append(os.Environ(),
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_ASKPASS=true",
-		"LC_ALL=C",
-	)
+	// No terminal is attached and none may be opened: stdin stays on the null
+	// device, and the environment carries nothing that makes git ask a person
+	// for anything (see gitEnv).
+	cmd.Stdin = nil
+	cmd.Env = gitEnv(os.Environ())
+	// A hook or a helper that outlives git must not hold the pipes open: once
+	// the command has ended, or its time is up, Wait returns anyway instead of
+	// waiting for a process this package never started.
+	cmd.WaitDelay = waitDelay
 	var stdout, stderr boundedBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -114,6 +147,74 @@ func (e Executor) Run(ctx context.Context, dir string, argv []string) (Result, e
 		return res, fmt.Errorf("%w: %v", ErrGitUnavailable, err)
 	}
 	return res, nil
+}
+
+// waitDelay bounds how long one command's pipes may stay open after git itself
+// has ended or its time is up.
+const waitDelay = 2 * time.Second
+
+// gitEnv is the environment every git command runs with: this process's own
+// environment with everything git reads as a redirection or as a prompt
+// removed, plus the settings that make a command behave the same for every
+// caller.
+//
+// Inheriting a redirection is the dangerous part. GIT_DIR, GIT_COMMON_DIR,
+// GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY and
+// GIT_ALTERNATE_OBJECT_DIRECTORIES each send a command at another repository,
+// working tree, index or object store than the one this attempt is about, and
+// git reports success either way: the worktree would be created in someone
+// else's repository and every word of the evidence would be true of the wrong
+// place. GIT_CEILING_DIRECTORIES and GIT_DISCOVERY_ACROSS_FILESYSTEM change
+// which repository is found at all, and GIT_CONFIG_COUNT with its
+// GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* pairs injects configuration nothing else
+// in the record shows. So every GIT_* variable is dropped, and the ones this
+// package needs are set again from scratch.
+//
+// Inheriting a credential path is the other: GIT_ASKPASS, SSH_ASKPASS and a
+// user's credential helper would have git try to ask for a password, and the
+// control service has no terminal to ask on — the command would not fail, it
+// would wait until its time was up.
+//
+// What is set again, and why:
+//
+//	GIT_TERMINAL_PROMPT=0   a credential operation fails instead of prompting
+//	GCM_INTERACTIVE=never   no credential manager may open its own prompt
+//	GIT_CONFIG_NOSYSTEM=1   the machine's /etc/gitconfig does not decide
+//	GIT_CONFIG_GLOBAL=null  the user's gitconfig does not decide: a core.hooksPath,
+//	                        core.fsmonitor, core.sshCommand or credential.helper
+//	                        there is not part of the repository being read
+//	GIT_OPTIONAL_LOCKS=0    reading `git status` must not refresh and rewrite the
+//	                        main copy's index: the main copy is only ever read
+//	LC_ALL=C                one output language, so the output parses the same
+//
+// Duplicates are never left behind: os/exec would keep the last value of a key,
+// which would make the answer depend on the order these settings are appended.
+func gitEnv(parent []string) []string {
+	env := make([]string, 0, len(parent)+6)
+	for _, kv := range parent {
+		key, _, _ := strings.Cut(kv, "=")
+		switch {
+		case hasPrefixFold(key, "GIT_"):
+		case strings.EqualFold(key, "SSH_ASKPASS"), strings.EqualFold(key, "SSH_ASKPASS_REQUIRE"):
+		case strings.EqualFold(key, "LC_ALL"), strings.EqualFold(key, "LANGUAGE"):
+		default:
+			env = append(env, kv)
+		}
+	}
+	return append(env,
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_OPTIONAL_LOCKS=0",
+		"LC_ALL=C",
+	)
+}
+
+// hasPrefixFold is a case insensitive prefix test: environment names are case
+// insensitive on Windows, and git reads GIT_DIR there as readily as GIT_dir.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // maxOutput bounds one command's captured output.
@@ -166,7 +267,12 @@ func oneLine(s string) string {
 // fixed baseline commit, so uncommitted work in the main copy cannot leak into
 // it, and the main copy itself is never modified.
 type RepositoryState struct {
-	MainPath     string
+	MainPath string
+	// TopLevel is the root of the working tree the binding lives in. A binding
+	// names a directory; the repository may be larger than that directory, and
+	// the path rules need the whole working tree to know what is inside the
+	// repository (see checkWorktreePath).
+	TopLevel     string
 	CommonDir    string
 	HeadOID      string
 	Branch       string
@@ -175,12 +281,25 @@ type RepositoryState struct {
 }
 
 // InspectMain reads the main copy without writing to it.
+//
+// Writing is excluded in both directions: git runs without optional locks
+// (see gitEnv), so the index refresh a plain `git status` would write back into
+// the main copy does not happen here, and nothing else in this function writes.
+//
+// The status is the whole working tree's, not only the bound directory's: git
+// reports every path of the tree whatever directory it runs in, which is what
+// makes "did the main copy change?" answerable from the binding it was given.
 func InspectMain(ctx context.Context, r Runner, mainPath string) (RepositoryState, error) {
 	state := RepositoryState{MainPath: mainPath}
 	res, err := git(ctx, r, mainPath, "rev-parse", "--is-inside-work-tree")
 	if err != nil || strings.TrimSpace(res.Stdout) != "true" {
 		return state, ErrNotARepository
 	}
+	top, err := git(ctx, r, mainPath, "rev-parse", "--path-format=absolute", "--show-toplevel")
+	if err != nil {
+		return state, err
+	}
+	state.TopLevel = strings.TrimSpace(top.Stdout)
 	common, err := git(ctx, r, mainPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return state, err
@@ -214,7 +333,9 @@ func InspectMain(ctx context.Context, r Runner, mainPath string) (RepositoryStat
 // the path is built from the allowed root and the run id, the branch name from
 // the task/assignment/run ids, and the baseline is a complete commit object id.
 type PrepareRequest struct {
-	// NodeOS selects the case folding rule of the path key.
+	// NodeOS selects the case folding rule of the path key, which the
+	// conservative comparisons use (overlap, "same place"). The allowed-root
+	// authorization is exact whatever this says: see withinExact.
 	NodeOS string
 	// AllowedRoot is the node's allowed root directory.
 	AllowedRoot string
@@ -233,7 +354,8 @@ type PrepareRequest struct {
 // Prepared is what a worktree directory has to verify as before it may be
 // treated as this attempt's own scene, and what was actually observed. The
 // caller fills the expectation (Branch, CanonicalPath, HeadOID, MainHeadOID,
-// MainDirty); VerifyWorktree fills the observation (CommonDir, HeadOID, ...).
+// MainDirty, MainDirtyEntries); VerifyWorktree fills the observation
+// (CommonDir, HeadOID, ...).
 type Prepared struct {
 	Branch        string
 	CanonicalPath string
@@ -242,6 +364,13 @@ type Prepared struct {
 	CommonDir     string
 	MainHeadOID   string
 	MainDirty     bool
+	// MainDirtyEntries is the main copy's uncommitted entries as they were when
+	// the attempt started. It is recorded as a list, not only as "was dirty",
+	// because the same answer to "is it dirty" can hide one more uncommitted
+	// file in the main copy: the boolean cannot tell those apart, the entries
+	// can. Nil means the expectation was built without the list, and only the
+	// boolean is compared.
+	MainDirtyEntries []string
 }
 
 // PrepareWorktree creates one branch and one worktree for one attempt.
@@ -250,14 +379,15 @@ type Prepared struct {
 //  1. the main copy is a Git work tree and the baseline object exists there and
 //     really is a commit;
 //  2. the wanted directory resolves inside the allowed root (symlinks are
-//     resolved, so a link that leaves the root is refused) and is either absent
-//     or empty — an existing directory is never overwritten;
+//     resolved, so a link that leaves the root is refused), does not overlap the
+//     main copy or the repository around it, and is either absent or empty — an
+//     existing directory is never overwritten;
 //  3. the branch name does not exist yet.
 //
 // After `git worktree add` the result is verified: common dir, HEAD and branch
 // must all be the ones this attempt asked for, and the main copy's HEAD and
-// dirty state must be unchanged. A failure returns the evidence and never
-// removes the directory.
+// uncommitted entries must be unchanged. A failure returns the evidence and
+// never removes the directory.
 func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepared, []string, error) {
 	var prepared Prepared
 	var evidence []string
@@ -271,6 +401,9 @@ func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepare
 	}
 	evidence = append(evidence, "main_head="+main.HeadOID, "main_branch="+main.Branch,
 		"main_dirty="+boolText(main.Dirty))
+	if main.TopLevel != "" {
+		evidence = append(evidence, "main_top_level="+main.TopLevel)
+	}
 	if main.Dirty {
 		// Kept for the record only: the main copy is not touched, and the
 		// worktree is created from the baseline commit, not from this state.
@@ -297,13 +430,15 @@ func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepare
 	}
 
 	// The directory must stay inside the allowed root after resolving links,
-	// and it must not overlap the main copy in either direction.
-	canonicalPath, pathKey, err := checkWorktreePath(req.AllowedRoot, req.MainPath, req.WorktreePath, req.NodeOS)
+	// and it must not overlap the main copy or the repository in either
+	// direction.
+	target, err := checkWorktreePath(osPathView{}, req, main.TopLevel)
 	if err != nil {
+		evidence = append(evidence, "worktree_path_refused="+problemCode(err))
 		return prepared, evidence, err
 	}
-	prepared.CanonicalPath = canonicalPath
-	prepared.PathKey = pathKey
+	prepared.CanonicalPath = target.Canonical
+	prepared.PathKey = target.Key
 
 	// An existing branch is never reused: every attempt gets its own.
 	branchRes, err := r.Run(ctx, req.MainPath, []string{"show-ref", "--verify", "--quiet",
@@ -316,7 +451,7 @@ func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepare
 	}
 
 	if _, err := git(ctx, r, req.MainPath, "worktree", "add", "--no-track", "-b", req.Branch,
-		canonicalPath, baseline); err != nil {
+		target.Canonical, baseline); err != nil {
 		evidence = append(evidence, "worktree_add_failed="+oneLine(err.Error()))
 		return prepared, evidence, err
 	}
@@ -324,14 +459,24 @@ func PrepareWorktree(ctx context.Context, r Runner, req PrepareRequest) (Prepare
 	prepared.Branch = req.Branch
 	prepared.MainHeadOID = main.HeadOID
 	prepared.MainDirty = main.Dirty
+	prepared.MainDirtyEntries = cloneEntries(main.DirtyEntries)
 	want := Prepared{
-		Branch: req.Branch, CanonicalPath: canonicalPath, HeadOID: baseline,
+		Branch: req.Branch, CanonicalPath: target.Canonical, HeadOID: baseline,
 		MainHeadOID: main.HeadOID, MainDirty: main.Dirty,
+		MainDirtyEntries: cloneEntries(main.DirtyEntries),
 	}
 	if err := VerifyWorktree(ctx, r, req.MainPath, want, &prepared, &evidence); err != nil {
 		return prepared, evidence, err
 	}
 	return prepared, evidence, nil
+}
+
+// cloneEntries copies a status list, keeping "clean" (an empty list) distinct
+// from "not recorded" (nil).
+func cloneEntries(entries []string) []string {
+	out := make([]string, len(entries))
+	copy(out, entries)
+	return out
 }
 
 // VerifyWorktree re-checks an existing directory against what this attempt
@@ -356,6 +501,12 @@ func VerifyWorktree(ctx context.Context, r Runner, mainPath string,
 	if main.Dirty != want.MainDirty {
 		add("main_dirty_changed=" + boolText(main.Dirty))
 		return fmt.Errorf("%w: the main copy's working state changed", ErrVerificationFailed)
+	}
+	if want.MainDirtyEntries != nil && !slices.Equal(main.DirtyEntries, want.MainDirtyEntries) {
+		// "Dirty" is still true, and the main copy has gained or lost an
+		// uncommitted entry: the old conclusion no longer describes it.
+		add("main_dirty_entries_changed=" + fmt.Sprint(len(main.DirtyEntries)))
+		return fmt.Errorf("%w: the main copy's uncommitted entries changed", ErrVerificationFailed)
 	}
 
 	commonRes, err := r.Run(ctx, want.CanonicalPath, []string{"rev-parse", "--path-format=absolute", "--git-common-dir"})
@@ -402,6 +553,7 @@ func VerifyWorktree(ctx context.Context, r Runner, mainPath string,
 		observed.CanonicalPath = want.CanonicalPath
 		observed.MainHeadOID = main.HeadOID
 		observed.MainDirty = main.Dirty
+		observed.MainDirtyEntries = cloneEntries(main.DirtyEntries)
 	}
 	add("worktree_head=" + head)
 	add("worktree_branch=" + want.Branch)
@@ -470,39 +622,96 @@ func CommitExists(ctx context.Context, r Runner, path, oid string) (bool, string
 func validatePrepare(req PrepareRequest) error {
 	switch {
 	case strings.TrimSpace(req.MainPath) == "":
-		return fmt.Errorf("%w: no main copy given", ErrPathRefused)
+		return refused("no-main-copy", "no main copy given")
 	case strings.TrimSpace(req.AllowedRoot) == "":
-		return fmt.Errorf("%w: no allowed root given", ErrPathRefused)
+		return refused("no-allowed-root", "no allowed root given")
 	case strings.TrimSpace(req.WorktreePath) == "":
-		return fmt.Errorf("%w: no worktree directory given", ErrPathRefused)
+		return refused("no-worktree-directory", "no worktree directory given")
 	case strings.TrimSpace(req.Branch) == "":
-		return fmt.Errorf("%w: no branch given", ErrPathRefused)
+		return refused("no-branch", "no branch given")
 	case !validBranch(req.Branch):
-		return fmt.Errorf("%w: %q is not a usable branch name", ErrPathRefused, req.Branch)
+		return refused("branch-name", "%q is not a usable branch name (%s)", req.Branch, branchProblem(req.Branch))
 	}
 	if !validOID(req.BaselineAlgorithm, req.BaselineOID) {
-		return ErrBaselineMissing
+		return &problem{code: "baseline-oid", with: ErrBaselineMissing,
+			msg: fmt.Sprintf("%q is not a complete %s object id", req.BaselineOID, req.BaselineAlgorithm)}
 	}
 	return nil
 }
 
-// validBranch accepts the branch names this service builds and nothing else: no
-// leading dash (which git would read as an option), no whitespace, no path
-// escapes.
-func validBranch(name string) bool {
-	if name == "" || strings.HasPrefix(name, "-") || strings.Contains(name, "..") {
-		return false
+// maxRefComponent is the longest single component a ref may have. A branch is
+// stored as a path under refs/heads/, so a longer component is refused by the
+// file system rather than by git — after the worktree directory has been made.
+const maxRefComponent = 255
+
+// branchProblem reports why a name cannot be the branch of an attempt; "" means
+// it can.
+//
+// The rule is git's own rule for a ref name — the one `git check-ref-format`
+// applies — with this service's narrower alphabet on top. Names are built here
+// from task, assignment and run ids, so the alphabet only ever needs letters,
+// digits and "/._". What matters is the part that is not about the alphabet:
+// the name is checked component by component, because git judges a ref as a
+// path, not as a string.
+//
+//   - "task//run" has an empty component, and git refuses it;
+//   - "/task/run" and "task/run/" are the same thing spelled at the ends;
+//   - ".task/run" and "task/run.lock" name refs git refuses to create, since a
+//     component may not start with a dot or end in ".lock";
+//   - "task/run." ends in a dot, and "task/.." or "a..b" carries two dots;
+//   - "HEAD" and "@" are not names a branch may take;
+//   - a leading dash is read as an option by anything that takes the name as an
+//     argument, git included.
+//
+// Without these, a name like "task/run/" or "task//run" would be called into
+// git's own hands: it fails after the request has been recorded, or — for a
+// name that resolves to a different ref than the caller meant — it succeeds
+// and the branch the receipt names is not the branch that exists.
+//
+// A name that is refused is refused, never repaired: two spellings of one name
+// must not quietly become one branch.
+func branchProblem(name string) string {
+	switch {
+	case name == "":
+		return "empty"
+	case name == "HEAD", name == "@":
+		return "reserved-name"
+	case strings.HasPrefix(name, "-"):
+		return "leading-dash"
+	case strings.HasPrefix(name, "/"):
+		return "leading-slash"
+	case strings.HasSuffix(name, "/"):
+		return "trailing-slash"
+	case strings.Contains(name, ".."):
+		return "two-dots"
 	}
-	for _, r := range name {
+	for _, part := range strings.Split(name, "/") {
 		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '/' || r == '-' || r == '_' || r == '.':
-		default:
-			return false
+		case part == "":
+			return "empty-component"
+		case strings.HasPrefix(part, "."):
+			return "component-starts-with-dot"
+		case strings.HasSuffix(part, "."):
+			return "component-ends-with-dot"
+		case strings.HasSuffix(part, ".lock"):
+			return "component-ends-with-lock"
+		case len(part) > maxRefComponent:
+			return "component-too-long"
+		}
+		for _, r := range part {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			case r == '-' || r == '_' || r == '.':
+			default:
+				return "byte-not-allowed"
+			}
 		}
 	}
-	return true
+	return ""
 }
+
+// validBranch accepts the branch names this service builds and nothing else.
+func validBranch(name string) bool { return branchProblem(name) == "" }
 
 func validOID(algorithm, oid string) bool {
 	switch algorithm {
@@ -525,79 +734,151 @@ func isHex(s string) bool {
 	return len(s) > 0
 }
 
+// pathView is the file system the path rules read. Production reads the disk
+// (osPathView); the golden cases describe a tree instead, so the rules can be
+// exercised on layouts and on node platforms no single machine hosts.
+type pathView interface {
+	// Resolve names the real location of a path: the longest existing ancestor
+	// is followed through symlinks and the remaining components are kept as
+	// given. It fails when no ancestor exists at all.
+	Resolve(p string) (string, error)
+	// Look describes what is at a path, without following a final symlink —
+	// a link is not a directory even when it points at one.
+	Look(p string) (found, error)
+}
+
+// found is what a path is: absent, a directory with this many entries, or
+// something that is not a directory.
+type found struct {
+	Absent  bool
+	Dir     bool
+	Entries int
+}
+
+// osPathView is the pathView over the real disk.
+type osPathView struct{}
+
+func (osPathView) Resolve(p string) (string, error) { return resolveExisting(p) }
+
+func (osPathView) Look(p string) (found, error) {
+	info, err := os.Lstat(p)
+	switch {
+	case os.IsNotExist(err):
+		return found{Absent: true}, nil
+	case err != nil:
+		return found{}, err
+	case !info.IsDir():
+		return found{}, nil
+	}
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return found{}, err
+	}
+	return found{Dir: true, Entries: len(entries)}, nil
+}
+
+// worktreeTarget is the directory an attempt will get: the path as it really
+// is, with links resolved, and its comparison key under the node's case rule.
+type worktreeTarget struct {
+	Canonical string
+	Key       string
+}
+
 // checkWorktreePath validates the target directory structurally: it must sit
 // inside the allowed root, its existing ancestor must resolve (through
 // symlinks) to a location still inside the root, it must not overlap the main
-// copy, and the directory itself must be absent or empty. A plain string prefix
-// comparison is not used: the resolved path is compared, so a symlink pointing
-// outside is refused.
+// copy or the repository around it, and the directory itself must be absent or
+// empty. A plain string prefix comparison is not used: the resolved path is
+// compared, so a symlink pointing outside is refused.
 //
-// The main copy is checked in both directions: a worktree inside it would show
-// up in its status, and a main copy inside the worktree would make that
-// directory someone else's checkout. Overlap is refused rather than resolved.
+// The repository is checked in both directions: a worktree inside it would show
+// up in its own `git status`, and a main copy inside the worktree would make
+// that directory someone else's checkout. Overlap is refused rather than
+// resolved. Both the bound directory and the working tree's root are compared:
+// a binding may name a directory of a larger clone, and a worktree placed in
+// that clone but outside the bound directory is still inside the repository.
+//
+// The two questions are answered by two different comparisons, and that is
+// deliberate. "Is it inside the allowed root?" is an authorization: it is
+// answered by withinExact, component by component with case told apart, because
+// the node's case rule cannot be assumed — macOS and Windows can both be case
+// sensitive, and /Users/A and /Users/a can be two different real directories.
+// Folding case there would widen the allowed root on a guess about the node and
+// hand out a directory nobody authorized. "Does it overlap the main copy or the
+// repository?" is a conflict: it is answered conservatively by withinFolded, so
+// two spellings that a case-folding node would treat as one place are refused
+// rather than resolved. Neither answer is ever widened by an assumption; the
+// declared node OS decides the folding, not the machine this happens to run on.
 //
 // The returned canonical path is the resolved parent joined with the final
 // component, and the path key follows the node's case rule.
-func checkWorktreePath(allowedRoot, mainPath, worktreePath, nodeOS string) (string, string, error) {
-	root, err := resolveExisting(allowedRoot)
+func checkWorktreePath(v pathView, req PrepareRequest, repoTop string) (worktreeTarget, error) {
+	var target worktreeTarget
+	root, err := v.Resolve(req.AllowedRoot)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: allowed root %q cannot be resolved: %v", ErrPathRefused, allowedRoot, err)
+		return target, refused("allowed-root-unresolved", "allowed root %q cannot be resolved: %v",
+			req.AllowedRoot, err)
 	}
-	abs, err := filepath.Abs(worktreePath)
+	abs, err := filepath.Abs(req.WorktreePath)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: %v", ErrPathRefused, err)
+		return target, refused("worktree-path-unusable", "%v", err)
 	}
 	parent := filepath.Dir(abs)
 	base := filepath.Base(abs)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
-		return "", "", fmt.Errorf("%w: %q has no usable final component", ErrPathRefused, worktreePath)
+		return target, refused("no-final-component", "%q has no usable final component", req.WorktreePath)
 	}
-	resolvedParent, err := resolveExisting(parent)
+	resolvedParent, err := v.Resolve(parent)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: parent of %q cannot be resolved: %v", ErrPathRefused, worktreePath, err)
+		return target, refused("parent-unresolved", "parent of %q cannot be resolved: %v",
+			req.WorktreePath, err)
 	}
 	canonical := filepath.Join(resolvedParent, base)
-	if !within(root, canonical) {
-		return "", "", fmt.Errorf("%w: %q is outside the allowed root", ErrPathRefused, worktreePath)
+	// The authorization is exact: a node that folds case in its file system is
+	// not a promise that two spellings are one place, so the root is never
+	// widened by that assumption.
+	if !withinExact(root, canonical) {
+		return target, refused("outside-allowed-root", "%q is outside the allowed root", req.WorktreePath)
 	}
-	if canonical == root {
-		return "", "", fmt.Errorf("%w: the allowed root itself is not a worktree", ErrPathRefused)
+	if sameKey(root, canonical, req.NodeOS) {
+		return target, refused("allowed-root-itself", "the allowed root itself is not a worktree")
 	}
 
-	// The attempt's directory and the main copy may not overlap: neither a
-	// worktree inside the main copy nor a main copy inside the worktree. Both
-	// would make "did the main copy change?" unanswerable from its own status.
-	if strings.TrimSpace(mainPath) != "" {
-		resolvedMain, merr := resolveExisting(mainPath)
-		if merr != nil {
-			return "", "", fmt.Errorf("%w: main copy %q cannot be resolved: %v", ErrPathRefused, mainPath, merr)
+	// Neither a worktree inside the main copy nor a main copy inside the
+	// worktree: both would make "did the main copy change?" unanswerable from
+	// its own status.
+	for _, other := range []struct {
+		code string
+		path string
+	}{
+		{"overlaps-main-copy", req.MainPath},
+		{"overlaps-repository", repoTop},
+	} {
+		if strings.TrimSpace(other.path) == "" {
+			continue
 		}
-		if overlaps(resolvedMain, canonical) {
-			return "", "", fmt.Errorf("%w: %q overlaps the main copy %q",
-				ErrPathRefused, worktreePath, mainPath)
+		resolved, rerr := v.Resolve(other.path)
+		if rerr != nil {
+			return target, refused(other.code+"-unresolved", "%q cannot be resolved: %v", other.path, rerr)
+		}
+		if overlaps(resolved, canonical, req.NodeOS) {
+			return target, refused(other.code, "%q overlaps %q", req.WorktreePath, other.path)
 		}
 	}
 
 	// The directory must be absent or empty; an existing directory is never
-	// taken over.
-	info, statErr := os.Lstat(canonical)
+	// taken over, and neither is a link someone left pointing at one.
+	what, lookErr := v.Look(canonical)
 	switch {
-	case statErr == nil:
-		if !info.IsDir() {
-			return "", "", fmt.Errorf("%w: %q exists and is not a directory", ErrPathRefused, canonical)
-		}
-		entries, readErr := os.ReadDir(canonical)
-		if readErr != nil {
-			return "", "", fmt.Errorf("%w: %q cannot be read: %v", ErrPathRefused, canonical, readErr)
-		}
-		if len(entries) > 0 {
-			return "", "", fmt.Errorf("%w: %q is not empty", ErrPathRefused, canonical)
-		}
-	case os.IsNotExist(statErr):
-	default:
-		return "", "", fmt.Errorf("%w: %q cannot be examined: %v", ErrPathRefused, canonical, statErr)
+	case lookErr != nil:
+		return target, refused("worktree-path-unreadable", "%q cannot be examined: %v", canonical, lookErr)
+	case what.Absent:
+	case !what.Dir:
+		return target, refused("exists-not-a-directory", "%q exists and is not a directory", canonical)
+	case what.Entries > 0:
+		return target, refused("not-empty", "%q is not empty", canonical)
 	}
-	return canonical, pathKey(canonical, nodeOS), nil
+	return worktreeTarget{Canonical: canonical, Key: pathKey(canonical, req.NodeOS)}, nil
 }
 
 // resolveExisting resolves the longest existing ancestor of a path through
@@ -629,35 +910,126 @@ func resolveExisting(p string) (string, error) {
 	}
 }
 
-// within reports whether path is inside root (case folding is applied by pathKey
-// where the node requires it, not here).
-func within(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
+// foldCase reports whether a node with this OS compares paths without regard to
+// case. An OS this package does not know is treated as case sensitive: assuming
+// two spellings are one place would accept two places that really are different.
+func foldCase(nodeOS string) bool {
+	switch strings.ToLower(strings.TrimSpace(nodeOS)) {
+	case "darwin", "windows":
+		return true
+	}
+	return false
+}
+
+// pathKey is the comparison key of a path on a node: where the file system does
+// not tell case apart, two spellings of one directory are one place, so the key
+// folds the case. The canonical path itself is never folded — the directory
+// keeps the spelling it has on disk.
+//
+// The key is for the conservative questions only (do these two paths name one
+// place? do they overlap?). It is never the basis of the allowed-root
+// authorization: that one is exact (see withinExact).
+func pathKey(canonical, nodeOS string) string {
+	if foldCase(nodeOS) {
+		return strings.ToLower(canonical)
+	}
+	return canonical
+}
+
+// sameKey reports whether two canonical paths name the same place on a node
+// with this OS.
+func sameKey(a, b, nodeOS string) bool { return pathKey(a, nodeOS) == pathKey(b, nodeOS) }
+
+// pathComponents splits a canonical path into its volume and its components, so
+// two paths can be compared component by component with case told apart. The
+// volume is kept as a component of its own: on Windows "C:" and "c:" are two
+// spellings of a drive name, and this comparison does not assume they are the
+// same drive. Empty components (a leading separator, a doubled one) and "."
+// are dropped; ".." is kept as an ordinary component, so a path that climbs is
+// never reported as being inside anything.
+func pathComponents(p string) []string {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p, vol)
+	comps := make([]string, 0, 8)
+	if vol != "" {
+		comps = append(comps, vol)
+	}
+	for _, c := range strings.Split(rest, string(filepath.Separator)) {
+		if c == "" || c == "." {
+			continue
+		}
+		comps = append(comps, c)
+	}
+	return comps
+}
+
+// withinExact reports whether path is root or lives inside it, compared
+// component by component with case told apart.
+//
+// This is the comparison the allowed root is authorized with. It does not fold
+// case and it does not go through filepath.Rel, for two separate reasons. A
+// node whose file system folds case is not a promise that two spellings are one
+// place: macOS and Windows can both be case sensitive, and /Users/A and
+// /Users/a can be two different real directories — folding here would widen
+// the allowed root and hand out a directory nobody authorized. And
+// filepath.Rel cannot be trusted with the question even on a folding node,
+// because on Windows it compares case-insensitively by itself: it would report
+// a path as inside a root that only matches when case is ignored. Comparing
+// the components here gives the same answer on every machine.
+//
+// A plain string prefix is not enough either: "/srv/luwu-2" has "/srv/luwu" as
+// a prefix and is not inside it.
+func withinExact(root, path string) bool {
+	rootComps := pathComponents(root)
+	pathComps := pathComponents(path)
+	if len(pathComps) < len(rootComps) {
 		return false
 	}
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
+	// A path that climbs is not inside anything: it is refused rather than
+	// normalized, so a component list that still has ".." in it can never be
+	// read as living under the root.
+	for _, c := range pathComps {
+		if c == ".." {
+			return false
+		}
+	}
+	for i, c := range rootComps {
+		if pathComps[i] != c {
+			return false
+		}
 	}
 	return true
 }
 
-// overlaps reports whether two canonical paths share any part: one is the other,
-// or one contains the other.
-func overlaps(a, b string) bool {
-	if a == b {
-		return true
+// withinFolded reports whether path is root or lives inside it, compared whole
+// segments under the node's case rule. It is the conservative comparison: it
+// answers "could these two be the same place on this node?", which is the right
+// question for a conflict and the wrong one for an authorization (see
+// withinExact). A plain string prefix is not enough: "/srv/luwu-2" has
+// "/srv/luwu" as a prefix and is not inside it.
+func withinFolded(root, path, nodeOS string) bool {
+	rel, err := filepath.Rel(pathKey(root, nodeOS), pathKey(path, nodeOS))
+	if err != nil {
+		return false
 	}
-	return within(a, b) || within(b, a)
+	switch rel {
+	case ".", "":
+		return true
+	case "..":
+		return false
+	}
+	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return !filepath.IsAbs(rel)
 }
 
-// pathKey folds the case of a path on nodes whose file system does not
-// distinguish case, so two spellings of one directory cannot both be used.
-func pathKey(canonical, nodeOS string) string {
-	if nodeOS == "windows" || nodeOS == "darwin" {
-		return strings.ToLower(canonical)
-	}
-	return canonical
+// overlaps reports whether two canonical paths share any part: one is the other,
+// or one contains the other. Both directions are compared under the node's case
+// rule, so two spellings that a folding node would treat as one place count as
+// an overlap: a conflict is refused, never resolved by assuming they differ.
+func overlaps(a, b, nodeOS string) bool {
+	return withinFolded(a, b, nodeOS) || withinFolded(b, a, nodeOS)
 }
 
 func boolText(b bool) string {
