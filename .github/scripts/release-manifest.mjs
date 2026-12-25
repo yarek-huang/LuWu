@@ -68,6 +68,23 @@ export function serverBinaryName(target) {
   return target.goos === 'windows' ? 'luwu.exe' : 'luwu';
 }
 
+// 离线说明文档包的名字。五个平台的内容完全相同（同版本、同提交的 docs/），所以名字里只有
+// 版本号，不带平台与架构：每个平台的 artifact 都带一份同名包，汇总时按内容核对后只留一份。
+export const GUIDE_PREFIX = 'luwu-guide-';
+
+export function guideArchiveName(version) {
+  return `${GUIDE_PREFIX}${version}.tar.gz`;
+}
+
+export function isGuideArchive(name) {
+  return name.startsWith(GUIDE_PREFIX) && name.endsWith('.tar.gz');
+}
+
+// 每个平台上传的 artifact 名字（build.yml 里的 `name: luwu-${{ matrix.os }}-${{ matrix.arch }}`）。
+export function platformArtifactName(target) {
+  return `luwu-${target.os}-${target.arch}`;
+}
+
 // electron-builder 的 artifactName 模板。
 //
 // 版本号、平台、架构全部在这里写死成字面量，只留 ${ext} 给 electron-builder 填：
@@ -87,12 +104,20 @@ export function desktopArtifactNames(target, version) {
   });
 }
 
+// 单个平台应当产出的全部文件（服务包 + 安装器），按名字排序。
+export function platformFileNames(target, version) {
+  return [serverArchiveName(target, version), ...desktopArtifactNames(target, version)].sort();
+}
+
 // 一次发布应当齐套的全部产物（不含 SHA256SUMS），按名字排序。
+//
+// 15 件平台产物（5 个平台 × 3 件）+ 1 件通用离线说明包：说明包里只有 docs/，
+// 五个平台内容一致，所以只在汇总后的发布里留一份。
 export function releaseFileNames(version) {
   const names = [];
   for (const target of RELEASE_TARGETS) {
-    names.push(serverArchiveName(target, version));
-    names.push(...desktopArtifactNames(target, version));
+    names.push(...platformFileNames(target, version));
   }
+  names.push(guideArchiveName(version));
   return names.sort();
 }

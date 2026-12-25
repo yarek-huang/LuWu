@@ -31,14 +31,23 @@ test('发布矩阵只有五个平台组合，全部是公开标准运行器', ()
   }
 });
 
-test('15 件产物名字互不重复，且每件都带架构', () => {
+test('15 件平台产物名字互不重复，且每件都带架构；外加一份通用说明包', () => {
   const names = manifest.releaseFileNames('0.1.0');
-  assert.equal(names.length, 15);
-  assert.equal(new Set(names).size, 15, '产物名必须唯一，否则汇总时会互相覆盖');
-  for (const name of names) {
+  assert.equal(names.length, 16, '15 件平台产物 + 1 件同版本离线说明包');
+  assert.equal(new Set(names).size, 16, '产物名必须唯一，否则汇总时会互相覆盖');
+  const platformFiles = names.filter((name) => !manifest.isGuideArchive(name));
+  assert.equal(platformFiles.length, 15);
+  for (const name of platformFiles) {
     assert.match(name, /0\.1\.0/, `${name} 必须带版本号`);
     assert.match(name, /-(arm64|x64|amd64)\./, `${name} 必须带架构：electron-builder 默认会对 x64 省略它`);
   }
+  // 说明包是通用的：只有版本号，不带平台与架构，五个平台同名同内容，汇总时只留一份。
+  assert.deepEqual(names.filter((name) => manifest.isGuideArchive(name)), ['luwu-guide-0.1.0.tar.gz']);
+  assert.deepEqual(manifest.platformFileNames(manifest.findTarget('mac', 'x64'), '0.1.0'), [
+    'LuWu-0.1.0-mac-x64.dmg',
+    'LuWu-0.1.0-mac-x64.zip',
+    'luwu-0.1.0-darwin-amd64.tar.gz',
+  ]);
   // 桌面端安装器与独立服务各自齐套。
   assert.deepEqual(manifest.desktopArtifactNames(manifest.findTarget('mac', 'x64'), '1.0.0'), [
     'LuWu-1.0.0-mac-x64.dmg',
