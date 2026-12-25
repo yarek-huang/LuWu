@@ -90,7 +90,10 @@ jobs:
             macOS / Linux 归档保留可执行位，解包即用；服务仍由你自己启动，参数与账号照旧。
           - 桌面包：macOS 为 dmg + zip，Windows 为 nsis + zip，Linux 为 AppImage + deb，
             每个架构的文件名都带 -<架构>，不会互相覆盖。
-          - SHA256SUMS：上面两类的全部产物的 SHA-256，按文件名排序。
+          - 同版本离线说明：luwu-guide-<版本>.tar.gz，收 docs/installation、docs/usage、
+            docs/operations 三个目录下的全部 .md（保持相对路径，入口 docs/installation/README.md）。
+            说明与平台无关，五个平台同内容一份；解包用 tar -xzf 或 7-Zip 都行。
+          - SHA256SUMS：上面全部产物的 SHA-256，按文件名排序。
 
           未签名、未公证意味着系统会拦：macOS 首次打开需要放行，Windows 会提示未知发布者，
           Linux 需要自行确认可执行权限。签名、公证与公开发布都不在本工作流范围内，

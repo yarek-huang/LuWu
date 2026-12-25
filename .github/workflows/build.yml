@@ -1,7 +1,7 @@
 name: Build
 
-# 跨平台构建与打包：先跑完整 CI，再按矩阵构建独立 Web 服务与桌面包，最后汇总校验并生成
-# SHA256SUMS。三个入口：
+# 跨平台构建与打包：先跑完整 CI，再按矩阵构建独立 Web 服务、桌面包与同版本离线说明，最后
+# 汇总校验（同名说明包安全去重）并生成 SHA256SUMS。三个入口：
 #   - workflow_call：由 release.yml 在版本标签校验之后调用；
 #   - workflow_dispatch：手动验证；
 #   - push 到 build/**：默认分支还没合入时也能先验证打包。
@@ -153,6 +153,14 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
         run: node desktop/scripts/pack-release.mjs
 
+      # 同版本离线说明：docs/installation、docs/usage、docs/operations 下的全部 .md 打成
+      # luwu-guide-<版本>.tar.gz（保持相对路径，入口 docs/installation/README.md）。
+      # 说明包与平台无关，五个平台的 artifact 都带一份同名包，汇总时按内容核对后只留一份。
+      - name: 打包同版本离线说明
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/pack-guide.mjs
+
       - name: 列出本平台产物
         run: ls build/release
 
@@ -180,14 +188,22 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # 五个平台的产物全部下载到同一个目录：merge-multiple 后文件名必须互不冲突。
+      # 按平台分开下载（不 merge-multiple）：每个平台都必须带着自己那三件产物和一份
+      # 同版本离线说明，再由脚本并入 build/release 并对同名说明包做内容核对的安全去重。
+      # 用 merge-multiple 直接兜在一起的话，五份同名说明包会在解包时互相覆盖，谁最后解出来
+      # 就留谁——内容对不对没人看。
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: luwu-*
-          merge-multiple: true
-          path: build/release
+          path: build/platforms
 
-      # 精确齐套：少一件、多一件、名字不对、不是那个格式、归档里没有可执行的 luwu 都失败。
+      - name: 并入汇总目录并对说明包安全去重
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/collect-release-files.mjs --from build/platforms --dir build/release
+
+      # 精确齐套：少一件、多一件、名字不对、不是那个格式、归档里没有可执行的 luwu、
+      # 说明包里缺 docs/installation|usage|operations 或入口 docs/installation/README.md 都失败。
       - id: verify
         name: 校验齐套并生成 SHA256SUMS
         env:

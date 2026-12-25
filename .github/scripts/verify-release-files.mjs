@@ -8,7 +8,9 @@
 //
 // 除存在性之外还看三件事：
 //   1. 文件头/尾的格式签名（gzip、zip、dmg 的 koly 尾、PE、ELF、ar）——确认不是空壳或错格式；
-//   2. 归档里的成员与权限：tar.gz 里必须有带可执行位的 luwu，zip 里要有 luwu.exe 或 LuWu.app；
+//   2. 归档里的成员与权限：tar.gz 里必须有带可执行位的 luwu，zip 里要有 luwu.exe 或 LuWu.app，
+//      通用说明包必须收齐 docs/installation、docs/usage、docs/operations 三个目录且带入口
+//      docs/installation/README.md；
 //   3. SHA256SUMS 写完立刻按它自己再核一遍。
 
 import fs from 'node:fs';
@@ -18,7 +20,8 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { assertSemver } from './semver.mjs';
-import { CHECKSUM_FILE, releaseFileNames } from './release-manifest.mjs';
+import { CHECKSUM_FILE, isGuideArchive, releaseFileNames } from './release-manifest.mjs';
+import { assertGuideArchive } from './pack-guide.mjs';
 
 // 每个后缀应有的格式签名（size 是小于这个字节数就算可疑的下限）。
 const FORMATS = {
@@ -31,6 +34,9 @@ const FORMATS = {
 };
 
 const MIN_SIZE = 1024;
+// 说明包里只有几篇 .md，压完就是几百字节到几 KB，不能按二进制的下限要求它；
+// 它的真正门槛是内容：三个目录、只收 .md、入口在位（见 assertArchiveMembers）。
+const MIN_GUIDE_SIZE = 64;
 
 function run(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf8' });
@@ -55,7 +61,8 @@ function extensionOf(name) {
 export function assertFormat(dir, name) {
   const file = path.join(dir, name);
   const size = fs.statSync(file).size;
-  if (size < MIN_SIZE) {
+  const minimum = isGuideArchive(name) ? MIN_GUIDE_SIZE : MIN_SIZE;
+  if (size < minimum) {
     throw new Error(`${name} 只有 ${size} 字节，不像一个可用的产物`);
   }
   const extension = extensionOf(name);
@@ -82,9 +89,14 @@ export function assertFormat(dir, name) {
   return format.label;
 }
 
-// 归档里的成员：服务包必须有可执行的 luwu（tar 要保住可执行位），桌面 zip 必须装得下 app。
+// 归档里的成员：服务包必须有可执行的 luwu（tar 要保住可执行位），桌面 zip 必须装得下 app，
+// 通用说明包必须收齐三个 docs 目录、只收 .md、入口在位。
 export function assertArchiveMembers(dir, name) {
   const file = path.join(dir, name);
+  if (isGuideArchive(name)) {
+    assertGuideArchive(fs.readFileSync(file), name);
+    return;
+  }
   if (name.endsWith('.tar.gz')) {
     const verbose = run('tar', ['-tvzf', file]);
     const lines = verbose.split('\n').filter((line) => line.trim() !== '');

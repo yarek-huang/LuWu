@@ -5,7 +5,7 @@
 | 工作流 | 触发 | 做什么 | 权限 |
 | --- | --- | --- | --- |
 | `ci.yml` | push 到 `main` / `dev/**` / `integration/**`、所有 `pull_request`、被下面两个工作流复用调用（`workflow_call`） | 前端测试与构建、桌面端 mock 测试、`go vet`、`go test -race` | `contents: read` |
-| `build.yml` | `workflow_call`、`workflow_dispatch`、push 到 `build/**` | 先跑完整 CI，再按矩阵构建五种平台的独立 Web 服务与桌面包，最后汇总校验齐套并生成 `SHA256SUMS` | `contents: read` |
+| `build.yml` | `workflow_call`、`workflow_dispatch`、push 到 `build/**` | 先跑完整 CI，再按矩阵构建五种平台的独立 Web 服务、桌面包与同版本离线说明，最后汇总校验齐套（同名说明包安全去重）并生成 `SHA256SUMS` | `contents: read` |
 | `release.yml` | push 到版本标签 `v*` | 严格校验 semver 标签 → 调用 `build.yml` → 只有全部成功才用一个最小权限作业创建**草稿** Release | 顶层 `contents: read`；只有发布作业 `contents: write` |
 
 ## 1. 为什么不会双跑
@@ -71,8 +71,9 @@ mock 替换 `electron`，不需要下载 Electron 二进制）。
 
 ## 5. 产物清单
 
-一次构建产出 15 件产物，加 `SHA256SUMS` 共 16 件进草稿 Release。文件名由
-`.github/scripts/release-manifest.mjs` 一处决定：
+一次构建产出 16 件产物：15 件平台产物（5 个平台 × 3 件）+ 1 件通用离线说明包；加
+`SHA256SUMS` 共 17 件进草稿 Release。文件名由 `.github/scripts/release-manifest.mjs`
+一处决定：
 
 | 平台-架构 | 独立 Web 服务 | 桌面端安装器 |
 | --- | --- | --- |
@@ -83,6 +84,21 @@ mock 替换 `electron`，不需要下载 Electron 二进制）。
 | linux-arm64 | `luwu-<版本>-linux-arm64.tar.gz` | `LuWu-<版本>-linux-arm64.AppImage`、`LuWu-<版本>-linux-arm64.deb` |
 
 服务包用 Go 的 `goos/goarch` 三元组命名，桌面包用 electron 的平台/架构叫法，两者一眼可分。
+
+### 同版本离线说明包
+
+每个平台都额外带一件 `luwu-guide-<版本>.tar.gz`（`.github/scripts/pack-guide.mjs`）：
+
+- **收哪些文件**：`docs/installation`、`docs/usage`、`docs/operations` 三个目录下的**全部 `.md`**
+  （递归，跳过隐藏文件），归档里保持仓库中的相对路径，例如 `docs/usage/nested/deep.md`。
+  三个目录一个都不能少，每个目录至少一篇 `.md`，否则打包直接失败。
+- **入口**：`docs/installation/README.md`，必须在包里且不是空文件。
+- **名字只有版本号**，不带平台与架构：说明与平台无关，五个平台打出来的是同一份内容。
+- **只用 Node 内置 zlib**，自己在 Node 里写 tar 头（ustar 格式、0644、mtime 归零、成员按路径
+  排序、gzip 头写死字面量），不调 `tar` / `7z` / PowerShell——五个运行器走同一份代码，
+  同一个提交打出来的字节完全相同（`zlib.deflateRawSync` + 自算 CRC32 与 ISIZE 尾）。
+- **每个平台的 artifact 都带一份同名包**：平台 Actions 产物里也能直接取到同版本说明；
+  汇总时这五份同名包**安全去重**只留一份（见 §7）。
 
 ### 独立 Web 服务（内嵌前端）
 
@@ -146,16 +162,27 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 ## 7. 汇总校验
 
 每个平台的产物先传成一份 artifact（`luwu-<平台>-<架构>`，保留 7 天），汇总作业把它们
-下载到同一个目录（`pattern: luwu-*` + `merge-multiple: true`），再逐条核对：
+**按平台分目录**下载下来（`pattern: luwu-*`，**不用** `merge-multiple`），再由
+`.github/scripts/collect-release-files.mjs` 并入 `build/release` 并做安全去重，最后逐条核对：
 
-- **精确齐套**：预期 15 件，少一件、多一件、名字不符都失败。预期清单来自
-  `release-manifest.mjs`，不是从产物反推出来的。
+- **安全去重**：五个平台各带一份同名的 `luwu-guide-<版本>.tar.gz`。并入时先核对每个平台
+  目录都带着自己那三件产物和一份说明包（少一件、多一件都失败）；同名说明包逐份**比内容**
+  （解包后按条目名与字节比对），一致才只留一份（去重掉四份），**不一致直接失败**——
+  绝不会「谁最后解出来就留谁」。用 `merge-multiple` 一步兜在一起就没有这道核对了，
+  同名包会在解包时互相覆盖。压缩后的字节哈希不参与判断：zlib 版本不同可能压出不同字节，
+  但条目内容必须一致。
+- **精确齐套**：预期 16 件（15 件平台产物 + 1 件说明包），少一件、多一件、名字不符都失败。
+  预期清单来自 `release-manifest.mjs`，不是从产物反推出来的。
 - **格式签名**：gzip、zip、PE（`MZ`）、ELF、ar（deb）按文件头核对，dmg 核对文件尾的
   `koly` 签名——空壳或错格式过不去。
 - **归档内容**：`tar -tzf` / `tar -tvzf` 确认服务包里 `luwu` 带可执行位、`LICENSE` 在；
-  `unzip -Z1` 确认 Windows 服务包里有 `luwu.exe`，桌面 zip 里有 `LuWu.app/` 或 `LuWu.exe`。
-- **`SHA256SUMS`**：按文件名排序生成，写完立刻按它自己再核一遍（行数、文件名集合、
-  每一条摘要重新算）。发布作业在上传前还会再跑一次 `sha256sum -c --strict SHA256SUMS`。
+  `unzip -Z1` 确认 Windows 服务包里有 `luwu.exe`，桌面 zip 里有 `LuWu.app/` 或 `LuWu.exe`；
+  说明包按 tar 逐条解出来核对——只许有 `docs/installation`、`docs/usage`、`docs/operations`
+  三个目录之下的 `.md`，三个目录都要有内容，入口 `docs/installation/README.md` 必须在且非空。
+  说明包只有几百字节到几 KB，所以不套二进制产物那 1024 字节的下限，它的门槛是内容本身。
+- **`SHA256SUMS`**：按文件名排序生成（16 行，说明包也在内），写完立刻按它自己再核一遍
+  （行数、文件名集合、每一条摘要重新算）。发布作业在上传前还会再跑一次
+  `sha256sum -c --strict SHA256SUMS`。
 
 汇总产物传成 `luwu-<版本>-bundle`，**保留 7 天**（`retention-days: 7`）：正式产物只在
 草稿 Release 里，Artifacts 只是这次发布的短期中转。
@@ -193,6 +220,9 @@ go test ./internal/ci/
 
 # 桌面端脚本与清单的静态/单元校验（不需要安装 Electron）
 npm --prefix desktop test
+
+# 说明包与汇总去重的单元校验（临时夹具，不需要 docs/ 三个目录在位）
+node --test desktop/test/guide.test.js
 
 # 工作流语法与语义检查（需要网络取 actionlint，走 go 的工具链）
 export PATH="/Users/huangyk/private/github/LuWu/.git/luwu-dev/go/bin:$PATH" GOTELEMETRY=off

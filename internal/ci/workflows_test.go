@@ -265,8 +265,12 @@ func TestBuildWorkflowTriggersAndPermissions(t *testing.T) {
 	mustContain(t, "build.yml 的 aggregate 作业", aggregate,
 		"verify-release-files.mjs",
 		"pattern: luwu-*",
-		"merge-multiple: true",
+		"collect-release-files.mjs",
+		"path: build/platforms",
 	)
+	// 平台 artifact 必须分开下载再并入：merge-multiple 会让五份同名说明包互相覆盖，
+	// 谁最后解出来就留谁，内容对不对没人核对。
+	mustNotContain(t, "build.yml 的 aggregate 作业", aggregate, "merge-multiple: true")
 
 	// 每个上传都要求存在预期文件，并短期保存。
 	if got := strings.Count(content, "retention-days: 7"); got != 2 {
@@ -286,6 +290,58 @@ func TestBuildWorkflowTriggersAndPermissions(t *testing.T) {
 		"TARGET_ARCH: ${{ matrix.arch }}",
 	)
 	mustContain(t, "pack-server.mjs", readFile(t, ".github", "scripts", "pack-server.mjs"), "'-tags', 'webui'")
+}
+
+// 每个平台的 artifact 都带一份同版本的离线说明；说明与平台无关，汇总里只留一份。
+func TestEveryPlatformArtifactCarriesTheSameVersionGuide(t *testing.T) {
+	content := workflow(t, "build")
+	build := jobSection(content, "build")
+
+	// 打包步骤在 build 作业里，且排在桌面包之后、上传之前——本平台 artifact 因此自带说明。
+	mustContain(t, "build.yml 的 build 作业", build, "node .github/scripts/pack-guide.mjs")
+	packGuide := strings.Index(build, "pack-guide.mjs")
+	packDesktop := strings.Index(build, "pack-release.mjs")
+	upload := strings.Index(build, "upload-artifact")
+	if packGuide < 0 || packDesktop < 0 || upload < 0 || packGuide < packDesktop || packGuide > upload {
+		t.Errorf("pack-guide.mjs 必须排在 pack-release.mjs 之后、upload-artifact 之前")
+	}
+	// 上传的 artifact 名字与清单里的 platformArtifactName 是同一个叫法。
+	mustContain(t, "build.yml 的 build 作业", build, "name: luwu-${{ matrix.os }}-${{ matrix.arch }}")
+
+	// 汇总先按平台下载并去重，再跑精确齐套校验：顺序反过来就查不到同名包的去重。
+	aggregate := jobSection(content, "aggregate")
+	collectStep := strings.Index(aggregate, "collect-release-files.mjs")
+	verifyStep := strings.Index(aggregate, "verify-release-files.mjs")
+	if collectStep < 0 || verifyStep < 0 || collectStep > verifyStep {
+		t.Errorf("汇总必须先并入（collect-release-files.mjs）再校验（verify-release-files.mjs）")
+	}
+
+	// 说明包的名字在清单里一处定义：只有版本号，不带平台与架构。
+	manifest := readFile(t, ".github", "scripts", "release-manifest.mjs")
+	mustContain(t, "release-manifest.mjs", manifest,
+		"GUIDE_PREFIX = 'luwu-guide-'",
+		"export function guideArchiveName",
+		"export function isGuideArchive",
+		"export function platformArtifactName",
+	)
+
+	// 收哪三个目录、入口是谁写死在脚本里；只用 Node 内置 zlib，不调任何外部打包命令，
+	// 五种平台（含 Windows 运行器）因此走同一份代码。
+	pack := readFile(t, ".github", "scripts", "pack-guide.mjs")
+	mustContain(t, "pack-guide.mjs", pack,
+		"'docs/installation', 'docs/usage', 'docs/operations'",
+		"GUIDE_ENTRY = 'docs/installation/README.md'",
+		"zlib.deflateRawSync",
+		"ustar",
+	)
+	mustNotContain(t, "pack-guide.mjs", pack, "child_process", "powershell", "spawnSync")
+	// 汇总去重按内容比对，同名包内容不一致必须失败，不悄悄留一份。
+	mustContain(t, "collect-release-files.mjs", readFile(t, ".github", "scripts", "collect-release-files.mjs"),
+		"sameGuideContent",
+		"isGuideArchive",
+		"拒绝去重",
+		"产物名撞车",
+	)
 }
 
 // The matrix in the workflow and the artifact manifest in the scripts are two
@@ -464,7 +520,14 @@ func TestDocumentationIsWrittenAndCurrent(t *testing.T) {
 		"ubuntu-24.04", "windows-2025", "macos-26-intel",
 		"-tags webui", "--publish never",
 		"SHA256SUMS", "草稿", "npmjs", "actionlint",
+		// 同版本离线说明包：名字、三个目录、入口、去重都得写清楚。
+		"luwu-guide-", "docs/installation", "docs/usage", "docs/operations",
+		"docs/installation/README.md", "pack-guide.mjs", "collect-release-files.mjs", "安全去重",
 	)
 	record := readFile(t, "docs", "acceptance", "31.md")
 	mustContain(t, "docs/acceptance/31.md", record, "#31", "L1")
+	guideRecord := readFile(t, "docs", "acceptance", "33.md")
+	mustContain(t, "docs/acceptance/33.md", guideRecord,
+		"#33", "L1", "luwu-guide-", "docs/installation/README.md",
+	)
 }
