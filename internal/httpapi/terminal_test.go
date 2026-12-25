@@ -401,11 +401,9 @@ func TestInboxDedupReadAndRecurrenceThroughTheAPI(t *testing.T) {
 	h, _, term := newTerminalHarness(t, nil)
 	csrf := h.mustBootstrap()
 
-	// Facts of the four kinds are recorded separately.
-	term.Report("connection", terminal.StatusConnectionOnline, "", "node_observed")
-	term.Report("process", terminal.StatusProcessRunning, "", "node_observed")
-	term.Report("agent", terminal.StatusAgentBlocked, "permission", "program_report")
-	term.Report("delivery", terminal.StatusDeliveryNone, "", "human")
+	// 四类事实与阻塞报告走两条独立通道（Source.Facts 与 Source.Blocks），
+	// 桥接端按到达顺序落库，跨通道先后没有保证：先报的事实可能后于阻塞落库。
+	// 所以先报阻塞、等它成为待处理项，再补四类事实，并等它们收敛到这条收件箱项上。
 	term.Block("agent_permission", "occ-1", "等待权限确认")
 
 	waitFor(t, func() bool {
@@ -415,6 +413,46 @@ func TestInboxDedupReadAndRecurrenceThroughTheAPI(t *testing.T) {
 		}
 		items, _ := resp.data()["items"].([]any)
 		return len(items) == 1
+	})
+
+	// Facts of the four kinds are recorded separately.
+	term.Report("connection", terminal.StatusConnectionOnline, "", "node_observed")
+	term.Report("process", terminal.StatusProcessRunning, "", "node_observed")
+	term.Report("agent", terminal.StatusAgentBlocked, "permission", "program_report")
+	term.Report("delivery", terminal.StatusDeliveryNone, "", "human")
+
+	// The four kinds converge on the same inbox item the block sits on.
+	waitFor(t, func() bool {
+		resp := h.do(http.MethodGet, "/api/v1/inbox", nil, nil)
+		if resp.status != http.StatusOK {
+			return false
+		}
+		items, _ := resp.data()["items"].([]any)
+		if len(items) != 1 {
+			return false
+		}
+		item, ok := items[0].(map[string]any)
+		if !ok {
+			return false
+		}
+		session, ok := item["session"].(map[string]any)
+		if !ok {
+			return false
+		}
+		facts, ok := session["facts"].(map[string]any)
+		if !ok {
+			return false
+		}
+		agent, ok := facts["agent"].(map[string]any)
+		if !ok {
+			return false
+		}
+		process, ok := facts["process"].(map[string]any)
+		if !ok {
+			return false
+		}
+		return agent["status"] == terminal.StatusAgentBlocked &&
+			process["status"] == terminal.StatusProcessRunning
 	})
 
 	inbox := h.do(http.MethodGet, "/api/v1/inbox", nil, nil)
