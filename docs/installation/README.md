@@ -1,0 +1,34 @@
+# LuWu 个人版 v0.1 安装与运维手册
+
+首次试用建议先让浏览器显示收件箱，再加桌面端。这样可以分别确认服务、网络和客户端是否正常。当前为未签名的测试构建，尚未完成三平台实机安装和真实派发验收。
+
+## 选包
+
+登录 GitHub，打开 [LuWu Actions](https://github.com/yarek-huang/LuWu/actions)，在成功的 **Build** 页面底部找 **Artifacts**。核对分支、提交和构建日期。下载后先解压 GitHub 外层 ZIP。构建产物通常保留 7 天，过期后需要重新构建。`CI` 只做检查，不产生安装包。
+
+| 主机 | 平台包 | 其中的控制服务 | 桌面端任选一种 |
+| --- | --- | --- | --- |
+| Ubuntu 等 Linux，Intel / AMD 64 位 | `luwu-linux-x64` | `luwu-0.1.0-linux-amd64.tar.gz` | AppImage、DEB |
+| Linux，ARM64 | `luwu-linux-arm64` | `luwu-0.1.0-linux-arm64.tar.gz` | AppImage、DEB |
+| Mac，Apple 芯片 | `luwu-mac-arm64` | `luwu-0.1.0-darwin-arm64.tar.gz` | DMG、ZIP |
+| Mac，Intel | `luwu-mac-x64` | `luwu-0.1.0-darwin-amd64.tar.gz` | DMG、ZIP |
+| Windows，x64 | `luwu-win-x64` | `luwu-0.1.0-windows-amd64.zip` | EXE、ZIP |
+
+文件名以 0.1.0 举例，其他版本换成实际版本号。`amd64` 与 `x64` 指同一架构。**只装一套控制服务**。在服务器上不需要安装桌面端，客户端机器也不需要再开一套服务。需要一次下载全部平台及 `SHA256SUMS` 时选同次运行的 `luwu-0.1.0-bundle`。校验和能发现文件损坏，不能代替开发者签名。
+
+## Ubuntu 服务器与 Mac 客户端示例
+
+| 在哪台机器 | 要做什么 | 成功标志 |
+| --- | --- | --- |
+| Ubuntu | [核对架构](requirements.md)，按 [Linux 安装](server-linux.md) 启动服务 | 本机健康检查返回 `ok`，首页返回 HTML |
+| Mac | [转发端口](ssh.md)，保持 SSH 窗口打开 | Mac 上能读到与服务器相同的 `installation_id` |
+| Mac 浏览器 | 打开 [Web 页面](web.md)，输入服务启动时给出的引导凭据 | 看到收件箱，首次可为空 |
+| Mac 桌面 | [安装 Electron](desktop.md)，用浏览器生成的配对凭据登录 | 两端独立登录，退出一端后另一端仍可用 |
+| 计划中的执行节点 | 见 [多机示例与接入限制](node.md) | 真实节点联调另行验证，安装到登录即可结束本轮试用 |
+
+如果在同一台电脑上试用，直接打开 `http://127.0.0.1:7777/`，跳过 SSH。其他服务主机见 [macOS 服务](server-macos.md) 和 [Windows 服务](server-windows.md)。
+
+## 使用与维护
+
+- [首次使用](../usage/quick-start.md) · [项目与仓库](../usage/project.md) · [Bot 与编码程序](../usage/bot.md) · [任务与验收](../usage/task.md)
+- [备份与只读恢复](../operations/backup.md) · [升级与回退](../operations/upgrade.md) · [安全配置](../operations/security.md) · [故障排查](../operations/troubleshooting.md)

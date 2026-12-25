@@ -1,0 +1,17 @@
+# LuWu 个人版
+
+LuWu 把项目、分工和编码终端放在同一个工作台。浏览器和 Electron 客户端连接同一套 Go 控制服务，数据保存在服务主机的本地 SQLite 中。
+
+**v0.1 内部测试**。已有预编译包、登录与双端配对、收件箱和任务详情。完整管理界面及真实节点执行仍在验证中。请用独立测试目录，暂勿托管生产任务。
+
+## 从安装包开始
+
+1. 在 [GitHub Actions](https://github.com/yarek-huang/LuWu/actions) 中选择成功的 **Build**，下载对应平台的压缩包。需要校验文件时选 `luwu-版本-bundle`。
+2. 在常开主机上启动一份服务。见 [Ubuntu / Linux](docs/installation/server-linux.md)、[macOS](docs/installation/server-macos.md) 或 [Windows](docs/installation/server-windows.md)。服务已内嵌 Web 页面。
+3. 跨机器使用时先开 [SSH 隧道](docs/installation/ssh.md)，然后用 [浏览器](docs/installation/web.md) 或 [桌面客户端](docs/installation/desktop.md) 完成 [首次登录](docs/usage/quick-start.md)。
+
+[安装与运维手册](docs/installation/README.md) · [备份与恢复](docs/operations/backup.md) · [故障排查](docs/operations/troubleshooting.md)
+
+## 参与开发
+
+[领域术语](GLOSSARY.md) · [个人版实施方案](docs/implementation/个人版实施方案-v0.1.md) · [桌面端开发](desktop/README.md) · [构建和发布](docs/ci.md) · [工单](https://github.com/yarek-huang/LuWu/issues) · [许可证](LICENSE)
