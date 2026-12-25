@@ -1,0 +1,72 @@
+# LuWu 个人版 v0.1 的 Compose 部署（Ubuntu / Linux）。
+#
+# 用法与离线步骤见 docs/installation/docker.md。这里只写「为什么这么写」。
+#
+# 只用宿主网络：服务本身只监听回环（cmd/luwu 的 requireLoopback 拒绝非回环地址），
+# 而端口发布转发到的是容器 IP，回环监听收不到。network_mode: host 让容器里的
+# 127.0.0.1:7777 就是宿主的 127.0.0.1:7777，docs/installation/ssh.md 的 SSH 隧道
+# 因此照常可用，也不用为了发布端口去放宽监听地址。
+# 这一条只在 Linux 上成立：Docker Desktop 的 host 网络不等于宿主回环，macOS 与
+# Windows 请按 server-macos.md / server-windows.md 安装原生服务。
+#
+# 镜像默认指向 GHCR。推送已经接线（#42 的 publish-image.yml 只在人把 Release 正式
+# 发布之后才推），但这个仓库还没有发布过任何 Release，所以 GHCR 上现在没有这个标签
+# （见 docker.md 第 12 节）。离线安装把 LUWU_IMAGE 覆盖成本地 docker load 出来的镜像，
+# 写进同目录的 .env 里，后面的 docker compose run 才会用同一个镜像：
+#   LUWU_IMAGE=luwu:0.1.0-amd64 docker compose up -d
+name: luwu
+
+services:
+  luwu:
+    image: ${LUWU_IMAGE:-ghcr.io/yarek-huang/luwu:0.1.0}
+    container_name: luwu
+    restart: unless-stopped
+    # 只监听回环的服务 + 宿主网络（仅 Linux，见文件头）。
+    network_mode: host
+    # 固定非 root 账户。镜像里已经声明过，这里再写一次：谁在跑、数据目录归谁，
+    # 打开文件就能看见，不用去翻镜像。
+    user: "10001:10001"
+    # 根文件系统只读：可写的只有数据卷、备份卷和两块 tmpfs。
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # 数据目录可以用宿主环境变量顶掉：只读恢复演练就是这样把恢复副本（在备份卷
+      # 里）临时当数据目录跑起来核对的，见 docker.md 第 9 节。平时不用动它。
+      LUWU_DATA_DIR: ${LUWU_DATA_DIR:-/var/lib/luwu}
+      LUWU_LISTEN: ${LUWU_LISTEN:-127.0.0.1:7777}
+      LUWU_LOG_LEVEL: ${LUWU_LOG_LEVEL:-info}
+      # 凭据文件不在 environment 里：它写死在入口脚本里的 /run/luwu/bootstrap，
+      # 没有可调的环境变量（换成别处就等于把凭据写到宿主目录或可写卷上）。
+    volumes:
+      # 数据目录。宿主必须先建好：0700、属主 10001（docker.md 第 3 节）。
+      - ./data:/var/lib/luwu
+      # 备份与恢复演练的输出目录，同样由宿主预创建（0700、属主 10001）。
+      - ./backups:/var/backups/luwu
+    tmpfs:
+      # 私密运行时目录：一次性引导凭据只落在这里的 bootstrap 文件。
+      # 选项原样传给内核的 tmpfs：uid/gid 让目录属于容器用户，0700 让别的进程进不来。
+      - /run/luwu:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=10001,gid=10001
+      # SQLite 排序与 VACUUM 要临时文件，只读根文件系统下得给它一块。
+      - /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777
+    healthcheck:
+      # 打 /api/v1/health。exec 形式（没有 shell），GET 而不是 --spider。
+      # 端口跟着 LUWU_LISTEN 走：宿主改了监听端口，健康检查一起跟过去。
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://${LUWU_LISTEN:-127.0.0.1:7777}/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # 正常关闭：entrypoint 用 exec 换成 luwu，SIGTERM 直接到进程，服务自己的
+    # 关闭预算是 15 秒，这里留到 30 秒。
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # 普通日志走标准错误进 docker logs（凭据不会），给它加上限，免得日志把盘写满。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["serve"]

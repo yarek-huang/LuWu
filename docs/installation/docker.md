@@ -1,0 +1,219 @@
+# 用 Docker 在 Ubuntu 上运行中央控制服务
+
+[手册目录](README.md) · [Ubuntu 原生安装](server-linux.md) · [SSH 隧道](ssh.md) · [备份与只读恢复](../operations/backup.md) · [故障排查](../operations/troubleshooting.md)
+
+这一页按 Ubuntu 22.04 / 24.04、Docker Engine 与 `docker compose` 插件编写，**离线优先**：安装全程只用一次从 GitHub Actions 下载来的文件，不需要外网、不需要 Go、Node.js 或数据库服务。当前是未签名的测试构建，**容器里的这一套还没有实机验证**（第 13 节）。
+
+镜像里是：Alpine 3.25.1（多架构，amd64 / arm64 同一个索引）加已内嵌 Web 的 linux `luwu` 二进制，再加 `ca-certificates`、`git`、`openssh-client`、`wget` 四个系统包。进程以固定的非 root 账户 `10001:10001` 运行，只监听回环，数据在 `/var/lib/luwu`，一次性引导凭据只落在 tmpfs 的 `/run/luwu/bootstrap`。镜像里没有编译器、没有 Go 和 Node.js，也不下载任何源码——二进制是预编译好的。
+
+**只在 Linux 上用。** 服务只监听回环地址（`--listen` 传非回环地址会直接报错），所以 `compose.yaml` 用宿主网络（`network_mode: host`）：容器里的 `127.0.0.1:7777` 就是宿主机的 `127.0.0.1:7777`。Docker Desktop 的 host 网络不等于宿主回环，macOS 与 Windows 请按 [macOS 服务](server-macos.md)、[Windows 服务](server-windows.md) 安装原生服务。
+
+## 1. 取包与核对
+
+登录 GitHub，打开 [LuWu Actions](https://github.com/yarek-huang/LuWu/actions)，在成功的 **Build** 页面底部 **Artifacts** 下载 `docker-luwu-0.1.0`（产物保留 7 天，过期需要重新构建；`CI` 只做检查，不产出安装包）。解开 GitHub 外层 ZIP，里面是五件：
+
+| 文件 | 用途 |
+| --- | --- |
+| `luwu-0.1.0-docker-amd64.tar.gz` | x86_64 镜像归档；`docker load` 之后是 `luwu:0.1.0-amd64` |
+| `luwu-0.1.0-docker-arm64.tar.gz` | ARM64 镜像归档；`docker load` 之后是 `luwu:0.1.0-arm64` |
+| `compose.yaml` | 就是仓库里的 `deploy/docker/compose.yaml` |
+| `DOCKER-SHA256SUMS` | 上面四件（两个归档、`compose.yaml`、本页）的校验和 |
+| `docker.md` | 本页 |
+
+把这五件放到服务器上的同一个空目录，在该目录打开终端。文件名以 0.1.0 举例，其他版本换成实际版本号。
+
+这一页在 `docker-luwu-0.1.0` 里单独带一份 `docker.md`，只有本页，所以页内指向别的章节的相对链接在那一份里打不开；要跳转请用同一次构建的 `luwu-0.1.0-bundle` 里的离线手册（`luwu-guide-0.1.0.tar.gz`，见 [手册目录](README.md)），或直接看仓库在线版。
+
+```bash
+uname -m
+# x86_64 → amd64；aarch64 或 arm64 → arm64
+```
+
+校验分两种。五件都在同一目录时一次校完：
+
+```bash
+sha256sum --check --strict DOCKER-SHA256SUMS
+```
+
+只留下了其中一两件时，按文件名过滤那一行再校：
+
+```bash
+awk '$2 == "luwu-0.1.0-docker-amd64.tar.gz" {print}' DOCKER-SHA256SUMS | sha256sum --check --strict -
+awk '$2 == "compose.yaml" {print}' DOCKER-SHA256SUMS | sha256sum --check --strict -
+```
+
+只有看到所选文件名与 `OK` 才继续。缺条目、校验失败或文件来自不同构建，停下重新核对来源。校验和只能发现文件损坏，**不能代替开发者签名**——这些产物没有签名。
+
+## 2. 导入镜像（离线）
+
+```bash
+docker load -i luwu-0.1.0-docker-amd64.tar.gz
+docker image ls luwu
+```
+
+预期看到 `luwu` 与标签 `0.1.0-amd64`（ARM64 换成 `-arm64`，标签是 `0.1.0-arm64`）。`docker load` 不需要外网；镜像里的系统包已经打好，运行期不再下载任何东西。
+
+## 3. 预创建宿主目录（一次性）
+
+在放 `compose.yaml` 的目录里执行：
+
+```bash
+sudo install -d -m 0700 -o 10001 -g 10001 ./data ./backups
+```
+
+- `./data` 是数据目录，挂到容器的 `/var/lib/luwu`。服务要求数据目录 0700、库与备份文件 0600。
+- `./backups` 只用于备份与只读恢复演练的输出，挂到容器的 `/var/backups/luwu`。
+- **必须由宿主预创建**：容器以 `10001:10001` 运行且根文件系统只读，它不会（也不该）去 `chown` 宿主目录。属主或权限不对时容器会在启动服务之前停下，并打印该执行的那条命令。
+
+数据目录放在本地磁盘，不要放进云同步目录或共享盘；不要两个容器指向同一个 `./data`。
+
+## 4. 启动
+
+**首选把镜像标签写进同目录的 `.env`**：`docker compose` 的 `up`、`run`、`logs` 每次都会读它，写一次，第 9 节的 `docker compose run --rm luwu backup` 也就跟着用同一个镜像。
+
+```bash
+grep -q '^LUWU_IMAGE=' .env 2>/dev/null || printf 'LUWU_IMAGE=luwu:0.1.0-amd64\n' >> .env
+docker compose up -d
+```
+
+- **不要用 `>` 覆盖已有的 `.env`**（`echo … > .env` 会把你之前写在里面的别的设置一起抹掉）。上面那一行只在还没有 `LUWU_IMAGE` 时追加；已经有这一行就打开文件把值改成当前标签，同一份 `.env` 里只留一行。
+- `compose.yaml` 默认镜像写的是 `ghcr.io/yarek-huang/luwu:0.1.0`（能不能拉到见第 12 节），离线安装就是用 `LUWU_IMAGE` 把它覆盖成本地 `docker load` 出来的镜像；ARM64 写 `luwu:0.1.0-arm64`。
+- 只在前台写一次也可以：`LUWU_IMAGE=luwu:0.1.0-amd64 docker compose up -d`。但那个变量只跟着这一条命令——**后面每一条 `docker compose run` 都要自己再带上同样的前缀**，否则它回到 `compose.yaml` 的默认镜像（还没发布时就是拉不到）。写进 `.env` 就没有这个坑。
+
+查看状态与日志：
+
+```bash
+docker compose ps
+docker compose logs --tail 20 luwu
+```
+
+日志走标准错误，里面只有服务日志。**一次性引导凭据不会出现在 `docker logs` 里**——入口脚本把带凭据的标准输出直接写进了 tmpfs 上的文件，`serve` 与 `restore` 两条路径都是如此。
+
+## 5. 取一次性引导凭据
+
+```bash
+docker compose exec luwu cat /run/luwu/bootstrap
+```
+
+凭据文件在 tmpfs 上、权限 0600、只有容器用户 `10001` 可读；这个路径写死在入口脚本里，没有可调的环境变量（换掉它就等于把凭据写到宿主目录或可写卷上）。**就在终端里看、当场用，不要再往别处存一份**：复制到宿主上的文件、粘进聊天或工单、写进命令行参数，都会让它多留一份（宿主文件、shell 历史、屏幕录制）。
+
+引导凭据默认 30 分钟有效、只能用一次；**每次启动都会作废旧的、发一个新的**，所以重启后要重新取。**已经用过的那一串，再 `cat` 一次还是同一串**——文件里放的是这次启动签发的值，读它不会签新的。凭据作废了只有两条路：在已经登录的一端「生成配对凭据」接入另一端（5 分钟、一次性），或者安排重启后再取（重启会让现有会话失效）。不要用 `docker logs` 找凭据——那里没有。
+
+## 6. 确认服务与页面
+
+```bash
+curl -fsS http://127.0.0.1:7777/api/v1/health
+curl -fsS -o /dev/null -w '%{http_code} %{content_type}\n' http://127.0.0.1:7777/
+docker compose ps
+```
+
+健康检查打的就是 `/api/v1/health`（容器内用 `wget` 每 30 秒一次），`docker compose ps` 应显示 `healthy`。首次正常安装应看到 `data.status` 为 `ok`、`read_only` 为 `false`，首页为 `200 text/html`。健康只说明控制服务可访问：`recovery` 表示 [只读恢复](../operations/backup.md) 副本。
+
+## 7. 从 Mac 或其他电脑登录（SSH 转发）
+
+容器用宿主网络，所以宿主机上的 `127.0.0.1:7777` 就是它。隧道命令与原生安装完全一样，见 [SSH 隧道](ssh.md)：
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7777:127.0.0.1:7777 your-user@your-server
+```
+
+保持这个窗口开着，在客户端访问 `http://127.0.0.1:7777/api/v1/health`，对比 `installation_id`，再打开 `http://127.0.0.1:7777/` 用第 5 节的凭据登录。不需要给 `docker compose` 加端口发布，也不必开放服务器防火墙的 7777。
+
+## 8. 版本切换与升级
+
+换版本就是换镜像标签。数据在 `./data` 的 bind mount 里，`docker compose down`、`up -d` 都不会动它——这里没有匿名卷或命名卷需要清理。
+
+```bash
+docker load -i luwu-0.1.1-docker-amd64.tar.gz     # 新版本归档
+docker compose stop luwu                          # 停机
+# 备份与校验见第 9 节；这一步不要省
+echo 'LUWU_IMAGE=luwu:0.1.1-amd64' > .env
+docker compose up -d
+docker compose ps                                 # 应为 healthy
+```
+
+- 回退：把 `.env` 里的标签换回旧版本再 `up -d`。数据库迁移**只向前**，回退前请用第 9 节从旧版本做的那份备份恢复到新目录核对。
+- 换版本、重启都会让已登录的会话与未用引导凭据作废（会话密钥只在内存里），重新取凭据即可。
+- 不要为了「不中断」而同时起两个容器指向同一个 `./data`：数据目录锁会拒绝第二个实例（「数据目录已被另一个控制服务实例占用」）。
+
+## 9. 备份、校验与只读恢复
+
+与原生安装一样，备份期间服务必须停。`docker compose run --rm` 用同一份配置（只读根文件系统、非 root、同一批挂载）起一个一次性容器，镜像取自同一份 `.env` 里的 `LUWU_IMAGE`（第 4 节）——换版本时改的是那一行，`up` 与 `run` 一起换；只在命令行上临时给 `up` 换标签的话，这里的 `run` 会用回默认镜像。
+
+```bash
+docker compose stop luwu
+stamp=$(date +%Y%m%d-%H%M%S)
+docker compose run --rm luwu backup --out "/var/backups/luwu/$stamp"
+docker compose run --rm luwu verify --from "/var/backups/luwu/$stamp"
+docker compose start luwu
+```
+
+- `/var/backups/luwu` 就是宿主的 `./backups`，所以备份落在 `./backups/<stamp>`；目录必须不存在，`luwu backup` 自己建。
+- 未给 `--data-dir` 时入口脚本用 `$LUWU_DATA_DIR`（默认 `/var/lib/luwu`）；要给别的目录就显式加 `--data-dir`。
+- 只有 `verify` 通过才算备份可用。备份可能包含私有代码，放受限存储、按需加密并保留异机副本。
+- 备份期间服务是停的；如果这次只做备份，`docker compose start luwu` 之后要重新取引导凭据。
+
+只读恢复演练（**目标必须是新目录，不要覆盖原库**）：
+
+```bash
+docker compose stop luwu
+stamp=20260101-120000                                   # 换成上一步的 $stamp
+docker compose run --rm luwu restore \
+  --from "/var/backups/luwu/$stamp" \
+  --data-dir "/var/backups/luwu/restore-$stamp"
+LUWU_DATA_DIR="/var/backups/luwu/restore-$stamp" LUWU_LISTEN=127.0.0.1:17778 docker compose up -d
+docker compose exec luwu cat /run/luwu/bootstrap
+curl -fsS http://127.0.0.1:17778/api/v1/health
+```
+
+- `restore` 也会打印一次性引导凭据，它同样只进容器里的 `/run/luwu/bootstrap`；`run --rm` 的容器一结束，那块 tmpfs 就没了。所以演练接下来用 `serve` 把恢复副本跑起来，用**那一次**启动的凭据登录。
+- `restore` 的目标目录由它自己创建（0700、属主 10001），父目录 `./backups` 必须可写。
+- 健康检查里 `installation_id` 应已变化、`mode` 为 `recovery`、`read_only` 为 `true`。用最近的引导凭据和独立的浏览器配置文件登录，抽查任务与交付记录。
+- 核对完回到正式数据：`docker compose up -d`（不带那两个环境变量即可，容器会按默认配置重建）。
+
+**恢复演练到只读核对为止。** 正式切换需要先确认原服务已停、没有残余执行、写入来源唯一，并由人确认激活；当前页面没有激活向导。不要直接改数据库，也不要把凭据写进命令行参数、历史或日志。
+
+## 10. 安全重启与停止
+
+```bash
+docker compose restart luwu     # 重启：会话与未用凭据全部作废，需重新取凭据
+docker compose stop luwu        # 停止
+docker compose start luwu       # 再启动
+docker compose down             # 删除容器（不删 ./data 与 ./backups）
+```
+
+- 入口脚本最后一行是 `exec`，容器里的 PID 1 就是 `luwu` 本身，`docker stop` 的 SIGTERM 直接送到服务：它停止接受新请求、让已开始的短事务收尾、释放数据目录锁，预算 15 秒；compose 给了 30 秒（`stop_grace_period`）。
+- 不要用 `docker kill`、`docker rm -f` 代替正常停止，也不要在服务运行时直接复制 `./data` 当备份。
+- 不要删除 `.luwu.lock` 来「解锁」数据目录；进程退出时操作系统自己会释放它。
+- 怀疑凭据泄漏时按这个顺序：`docker compose restart luwu`（作废所有会话与未用引导凭据）→ 看 `docker compose logs luwu` 与审计里的 `session.*`、`installation.*` → 需要时按第 9 节从干净备份恢复到新目录。
+
+## 11. 常见错误
+
+| 现象 | 原因与下一步 |
+| --- | --- |
+| 容器启动即退出，日志说「数据目录 … 不存在」或属主不是 UID 10001 | 宿主目录没建或属主不对。执行第 3 节的 `sudo install -d -m 0700 -o 10001 -g 10001 ./data ./backups`。 |
+| 日志说「私密运行时目录 /run/luwu 的属主/权限不对」 | `compose.yaml` 里的 tmpfs 挂载选项被改过：`/run/luwu` 需要 `mode=0700,uid=10001,gid=10001`。不要改成 1777 之类的宽权限——凭据就放在那里。 |
+| `docker compose up` 卡在拉镜像 / `pull access denied` | 默认镜像在 GHCR，推送虽然已经接线（第 12 节），但还没有发布过任何 Release，所以那里现在没有这个标签。离线安装把 `LUWU_IMAGE=luwu:0.1.0-amd64` 写进 `.env`（第 4 节）指向本地导入的镜像。 |
+| `Exec format error` | 镜像架构与宿主 CPU 不符（`uname -m`）。amd64 宿主用 `-amd64` 归档，ARM64 宿主用 `-arm64`。 |
+| `docker load` 后找不到镜像标签 | 用 `docker image ls luwu` 核对实际标签；镜像归档自带的标签就是 `luwu:0.1.0-amd64` / `luwu:0.1.0-arm64`。 |
+| 健康状态 `unhealthy`，但日志看起来正常 | 先 `curl -fsS http://127.0.0.1:7777/api/v1/health`。若 `LUWU_LISTEN` 换过端口，健康检查会跟着走；若 `data.status` 是 `degraded`，看日志里的存储错误。 |
+| 端口被占用 / `bind: address already in use` | 宿主机上已有程序占着 7777：`ss -ltnp \| grep 7777`。不要停未知进程，改用 `LUWU_LISTEN=127.0.0.1:17777` 并同步改隧道端口。 |
+| 「数据目录已被另一个控制服务实例占用」 | 有另一个实例（原生安装或另一个容器）在用同一个 `./data`。停掉其中一个，保留锁文件。 |
+| 健康正常但首页 503 | 镜像里应是内嵌 Web 的构建；确认用的是本页的 Docker 归档而不是自己编的 `luwu`。 |
+| `403 HOST_NOT_ALLOWED` / Origin 被拒 | 直接访问回环 HTTP 地址，不要在中间放改写 `Host` 的反向代理，也不要为了「方便」加 `--allow-origin`。 |
+| 401，引导凭据被拒 | 引导凭据 30 分钟、一次性，且每次启动都会作废旧凭据。**再 `cat` 一次还是同一串，不会变成新的**（文件里是这次启动签发的那一个）：要么在已登录的一端「生成配对凭据」接入另一端，要么安排重启后再取（`docker compose restart luwu`；重启会让现有会话失效）。 |
+| 容器说「未知子命令 …」或「第一个参数 … 是选项」 | 入口脚本只接受 `serve`、`restore`、`backup`、`verify`、`version`、`help`，而且第一个参数必须是子命令，选项写在它后面（`docker compose run --rm luwu backup --out /var/backups/luwu/20260101-120000`）。不写子命令时 luwu 会默认 `serve` 并把一次性引导凭据打到标准输出，所以这类调用一律拒绝。 |
+| `docker compose exec` 说容器没在运行 | 服务已退出或被停掉；先 `docker compose ps`，再看 `docker compose logs luwu`。 |
+| 备份或恢复报权限错误 | `./backups` 也必须是 0700、属主 10001；恢复的目标目录必须是新目录。 |
+
+## 12. GHCR 镜像：已经接线，但还没有发布过
+
+`compose.yaml` 的默认镜像是 `ghcr.io/yarek-huang/luwu:0.1.0`。**推送这条路已经接线**（#42 的 `publish-image.yml`），触发方式只有一种：**人工发布** GitHub Release（`release: published`）。人把草稿 Release 正式发布之后，它才核对同一个版本 Release 里的两架构归档，再合成多架构清单推 `ghcr.io/yarek-huang/luwu`（先推精确版本标签，只有当前正式最新发布才另打浮动标签）。草稿、标签推送、分支推送、PR 都触发不了它；`ci.yml`、`build.yml`、`release.yml` 拿不到 `packages` 权限，一个字节都推不出去。
+
+**但到本页写下的时候，还没有正式发布过任何 Release，所以 GHCR 上没有 `ghcr.io/yarek-huang/luwu:0.1.0` 这个标签**——现在照着默认镜像做，`docker compose up` 会停在拉镜像那一步。现在的安装路径就是第 1、2 节的离线导入，`LUWU_IMAGE`（写进 `.env`，第 4 节）是这条路唯一的开关。第一次正式发布之后，这条默认路径才算真的可用；多架构清单在 GHCR 上的样子与包的可见性，要由那次发布核对。
+
+## 13. 还没验证的部分
+
+- 上面每一步都是按源码、镜像定义与 Docker / compose 的公开行为写的，**没有在真机上跑过**：没有 `docker build`、没有 `docker load`、没有 `docker compose up`、没有真实 SSH 隧道联调。本轮只做静态校验（`internal/ci/docker_runtime_test.go`）。
+- 宿主网络与 tmpfs 选项（`uid`/`gid`/`mode`）是按内核与 compose 的传递行为写的，Docker Desktop 上不成立，因此只声明支持 Linux。
+- 真实的多机、真实节点与编码工具执行仍未验证，见 [多机与节点接入](node.md) 与 [安全配置](../operations/security.md)。

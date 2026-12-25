@@ -3,3 +3,7 @@
 docs/installation/**/*.md text eol=lf
 docs/usage/**/*.md text eol=lf
 docs/operations/**/*.md text eol=lf
+
+# 容器入口脚本与镜像定义同样按 LF 入库与检出：Windows 检出会把 `#!/bin/sh` 变成
+# `#!/bin/sh\r`，那个脚本在 Alpine 里连第一行都过不去（#42 把它们平铺进构建上下文）。
+deploy/docker/** text eol=lf
