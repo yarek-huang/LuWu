@@ -30,6 +30,9 @@ import (
 
 	"github.com/yarek-huang/LuWu/internal/app/control"
 	"github.com/yarek-huang/LuWu/internal/audit"
+	"github.com/yarek-huang/LuWu/internal/blob"
+	"github.com/yarek-huang/LuWu/internal/dispatch"
+	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -69,6 +72,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `luwu — 个人中央控制服务
 
   luwu serve   --data-dir DIR [--listen 127.0.0.1:7777] [--allow-origin URL ...]
+               [--runtime-config FILE]
   luwu backup  --data-dir DIR --out DIR
   luwu restore --from DIR --data-dir DIR
   luwu verify  --from DIR
@@ -97,6 +101,8 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	dataDir := fs.String("data-dir", "", "控制服务数据目录（必填）")
 	listen := fs.String("listen", "127.0.0.1:7777", "监听地址，必须回环")
 	level := fs.String("log-level", "info", "日志级别")
+	runtimeConfig := fs.String("runtime-config", "",
+		"节点运行时配置（JSON）；不给出时不连接任何节点")
 	var origins stringList
 	fs.Var(&origins, "allow-origin", "额外允许的 Origin（可重复）")
 	if err := fs.Parse(args); err != nil {
@@ -116,14 +122,57 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	ctrl, err := control.Open(ctx, control.Config{
+	// The node side exists only when an operator handed over a configuration.
+	// A configuration that cannot be read or does not hold up is a start that
+	// fails: a service running with a configuration it could not use would look
+	// wired and reach nothing.
+	var wiring *nodeWiring
+	if *runtimeConfig != "" {
+		cfg, err := nodeprobe.LoadRuntimeConfig(*runtimeConfig)
+		if err != nil {
+			fmt.Fprintf(stderr, "运行时配置不可用：%v\n", err)
+			return 1
+		}
+		wiring, err = wireNodes(cfg, defaultTransports(), log)
+		if err != nil {
+			fmt.Fprintf(stderr, "运行时配置不可用：%v\n", err)
+			return 1
+		}
+		// Registered before the control service so that it is released after it:
+		// the terminal bridge detaches first, then the connections it read from.
+		defer func() {
+			if err := wiring.Close(); err != nil {
+				fmt.Fprintf(stderr, "关闭节点连接失败：%v\n", err)
+			}
+		}()
+	}
+
+	ctrlCfg := control.Config{
 		DataDir:        *dataDir,
 		ListenAddr:     *listen,
 		AllowedOrigins: origins.values,
 		Logger:         log,
 		// The bootstrap credential goes to the trusted local terminal only.
 		CredentialSink: stdout,
-	})
+	}
+	if wiring != nil {
+		ctrlCfg.NodeProbe = wiring.probe
+		ctrlCfg.TerminalSource = wiring.source
+		// Dispatch needs the control service's own store and blobs, which exist
+		// only once it has opened; the factory is called then, and the service
+		// is registered against that one store instance.
+		ports := wiring.ports
+		ctrlCfg.Dispatch = func(store *sqlite.Store, blobs *blob.Store) *dispatch.Service {
+			return dispatch.New(dispatch.Options{
+				Store:  store,
+				Ports:  ports,
+				Blobs:  blobs,
+				Logger: log,
+			})
+		}
+	}
+
+	ctrl, err := control.Open(ctx, ctrlCfg)
 	if err != nil {
 		if errors.Is(err, sqlite.ErrDataDirLocked) {
 			fmt.Fprintf(stderr, "数据目录已被另一个控制服务实例占用：%s\n", *dataDir)

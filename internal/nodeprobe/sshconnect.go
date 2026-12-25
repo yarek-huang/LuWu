@@ -164,6 +164,13 @@ func (s *SSHConnect) Bind(connectionRef string, target SSHTarget) error {
 	return nil
 }
 
+// bound reports whether this adapter was authorised for one reference. It is
+// what lets a probe route a reference to the one transport it was bound to.
+func (s *SSHConnect) bound(connectionRef string) bool {
+	_, ok := s.target(connectionRef)
+	return ok
+}
+
 // target returns the pre-authorised binding of one reference. An unknown
 // reference is not a failed observation: nothing was ever authorised there.
 func (s *SSHConnect) target(connectionRef string) (SSHTarget, bool) {
