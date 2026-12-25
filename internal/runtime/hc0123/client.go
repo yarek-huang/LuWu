@@ -97,6 +97,18 @@ func Dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser) (*Cli
 
 // dial 是 Dial 的实现。limit 是握手的独立上限，<=0 时用默认值。
 func dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit time.Duration) (*Client, runtime.CapabilitySnapshot, error) {
+	c, snap, err, _ := dialOwned(ctx, node, tr, limit)
+	return c, snap, err
+}
+
+// dialOwned 是 dial 的实现，并额外报告传输归了谁：owned 为真表示连接已经接管
+// 传输——它要么已经关掉了它（握手超时、协议违规），要么会在 Close 时关掉它；
+// 关闭幂等，因此这条路径上传输总共只关一次。owned 为假表示连接没有接管：
+// 读循环没有启动，没有任何阻塞需要解除，传输仍在调用方手里。
+//
+// 这个报告只对“把传输从别人手里取走、自己又不留句柄”的调用方有意义
+// （DialEndpoint 就是）：owned 为假时它必须自己收回传输，否则就漏掉了。
+func dialOwned(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit time.Duration) (*Client, runtime.CapabilitySnapshot, error, bool) {
 	if limit <= 0 {
 		limit = HandshakeTimeout
 	}
@@ -114,10 +126,11 @@ func dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit
 	// 动手之前就已经取消的 ctx：一个字节都不读、不写，也不启动读循环——
 	// 没有读者的连接不能再承载后续 RPC，所以按本地逻辑关闭收拢（见 closeLocal）。
 	// 没有任何请求在等待，也就没有需要解除的阻塞，因此不关底层传输（连接归调用方关闭）。
+	// 这是唯一一条连接没有接管传输的路径。
 	if err := ctx.Err(); err != nil {
 		reason := handshakeError(ctx, limit)
 		c.closeLocal(reason)
-		return c, snap, reason
+		return c, snap, reason, false
 	}
 
 	go c.readLoop()
@@ -137,18 +150,19 @@ func dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit
 	if expired := !c.settleHandshake() || hsCtx.Err() != nil; expired {
 		// shutdown 幂等：看门狗可能已经在关了，这里只是确保结论一致。
 		_ = c.shutdown(handshakeError(ctx, limit))
-		return c, snap, handshakeError(ctx, limit)
+		return c, snap, handshakeError(ctx, limit), true
 	}
 	if err != nil {
-		return c, snap, err
+		// 读循环已经起来了：传输归连接（Close 会关掉它），即使这条连接已经断了。
+		return c, snap, err, true
 	}
 	if snap.Report.Decision == runtime.Rejected {
 		return c, snap, &runtime.Error{
 			Kind:    runtime.ErrLuwuIncompatible,
 			Message: "runtime rejected: " + firstReason(snap.Report.Reasons),
-		}
+		}, true
 	}
-	return c, snap, nil
+	return c, snap, nil, true
 }
 
 // handshakeContext 把握手的独立上限叠在调用方的 ctx 上：两者取更短的。

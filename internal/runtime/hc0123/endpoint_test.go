@@ -196,6 +196,7 @@ func TestSelectEndpointPriorityIsSingleAddress(t *testing.T) {
 
 	t.Run("windows explicit pipe is not replaced by the discovered one", func(t *testing.T) {
 		in := windowsInput()
+		in.HC_SESSION = "work"
 		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-work.sock`
 		ep, err := SelectEndpoint(in)
 		if err != nil {
@@ -204,9 +205,25 @@ func TestSelectEndpointPriorityIsSingleAddress(t *testing.T) {
 		if ep.Address != `\\.\pipe\herdr-core-ana-work.sock` || ep.Source != SourceExplicit {
 			t.Fatalf("address = %q (%s)", ep.Address, ep.Source)
 		}
-		if ep.Session != "default" {
-			// 地址由调用方指定时，地址本身就是会话选择；这里不改写它。
-			t.Errorf("session = %q", ep.Session)
+		if ep.Session != "work" {
+			t.Errorf("session = %q, want the session the address names", ep.Session)
+		}
+	})
+
+	t.Run("windows explicit pipe for another session is refused", func(t *testing.T) {
+		// 同一个账户下每个会话各有一条 core：地址写着 work，选定的会话却是
+		// default，那这条地址代表的就不是这次选定的会话。
+		in := windowsInput()
+		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-work.sock`
+		ep, err := SelectEndpoint(in)
+		if err == nil {
+			t.Fatalf("address = %q, want a refusal for another session's core", ep.Address)
+		}
+		if !strings.Contains(err.Error(), `session "work"`) || !strings.Contains(err.Error(), `not "default"`) {
+			t.Errorf("error = %v, want the two sessions named", err)
+		}
+		if ep.Address != "" {
+			t.Errorf("refusal still returned an address: %q", ep.Address)
 		}
 	})
 }
@@ -305,6 +322,7 @@ func TestSelectEndpointWindowsAccountAndSessionBoundaries(t *testing.T) {
 
 	t.Run("our own account's pipe is accepted", func(t *testing.T) {
 		in := base
+		in.HC_SESSION = "work"
 		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-work.sock`
 		ep, err := SelectEndpoint(in)
 		if err != nil {
@@ -329,6 +347,174 @@ func TestSelectEndpointWindowsAccountAndSessionBoundaries(t *testing.T) {
 		in.HC_SOCKET = `\\.\pipe\custom-core.sock`
 		if _, err := SelectEndpoint(in); err != nil {
 			t.Fatalf("select: %v", err)
+		}
+	})
+}
+
+// 验收：Windows 管道名不分大小写。同一根管道的另一种写法不能被当成“自定义名字”
+// 放过去——前缀、后缀、.holder. 与账户段/会话段的比较一律不分大小写。
+func TestSelectEndpointWindowsPipesAreCaseInsensitive(t *testing.T) {
+	base := windowsInput()
+
+	// 同一条管道（本账户本会话）的大小写变体：都必须认出来。
+	for _, address := range []string{
+		`\\.\pipe\herdr-core-ana-default.sock`,
+		`\\.\PIPE\herdr-core-ana-default.sock`,
+		`\\.\pipe\HERDR-CORE-ANA-DEFAULT.SOCK`,
+		`\\.\Pipe\Herdr-Core-Ana-Default.Sock`,
+	} {
+		t.Run("own pipe "+address, func(t *testing.T) {
+			in := base
+			in.HC_SOCKET = address
+			ep, err := SelectEndpoint(in)
+			if err != nil {
+				t.Fatalf("select: %v", err)
+			}
+			if ep.Address != address {
+				t.Errorf("address = %q, want it kept as given", ep.Address)
+			}
+		})
+	}
+
+	// 别人的账户与 holder 管道：换了大小写一样要挡下来。
+	refused := []struct{ address, want string }{
+		{`\\.\pipe\herdr-core-someoneelse-default.sock`, "another account"},
+		{`\\.\pipe\HERDR-CORE-SOMEONEELSE-DEFAULT.SOCK`, "another account"},
+		{`\\.\pipe\Herdr-Core-SomeoneElse-Default.Sock`, "another account"},
+		{`\\.\pipe\herdr-core-ana-default.holder.sock`, "holder pipe"},
+		{`\\.\pipe\herdr-core-ana-default.HOLDER.SOCK`, "holder pipe"},
+		{`\\.\PIPE\HERDR-CORE-ANA-DEFAULT.Holder.Sock`, "holder pipe"},
+	}
+	for _, tc := range refused {
+		t.Run("refuse "+tc.address, func(t *testing.T) {
+			in := base
+			in.HC_SOCKET = tc.address
+			ep, err := SelectEndpoint(in)
+			if err == nil {
+				t.Fatalf("address = %q, want a refusal", ep.Address)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v, want %q", err, tc.want)
+			}
+			if ep.Address != "" {
+				t.Errorf("refusal still returned an address: %q", ep.Address)
+			}
+		})
+	}
+
+	// 会话段也按不分大小写比较：同一账户下同一个会话的另一种写法仍是本会话。
+	t.Run("own session in another case is accepted", func(t *testing.T) {
+		in := base
+		in.HC_SESSION = "work"
+		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-WORK.sock`
+		ep, err := SelectEndpoint(in)
+		if err != nil {
+			t.Fatalf("select: %v", err)
+		}
+		if ep.Address != in.HC_SOCKET {
+			t.Errorf("address = %q", ep.Address)
+		}
+	})
+}
+
+// 验收：保留命名 herdr-core-<账户>-<会话>.sock 的畸形写法一律拒绝——它们长得像
+// herdr-core 的管道却指不出一个具体的账户与会话，既不能当自定义名字放行，
+// 也不能当成本账户的管道。
+func TestSelectEndpointWindowsMalformedReservedNames(t *testing.T) {
+	base := windowsInput()
+
+	malformed := []string{
+		`\\.\pipe\herdr-core-.sock`,             // 空
+		`\\.\pipe\herdr-core-default.sock`,      // 没有账户段
+		`\\.\pipe\herdr-core--default.sock`,     // 账户段为空
+		`\\.\pipe\herdr-core-ana-.sock`,         // 会话段为空
+		`\\.\pipe\herdr-core-an.a-default.sock`, // 账户段不是 ASCII 字母数字
+		`\\.\pipe\HERDR-CORE-DEFAULT.SOCK`,      // 大小写变了也还是保留名
+		`\\.\pipe\Herdr-Core-Ana-.Sock`,         // 同上，会话段为空
+		`\\.\pipe\herdr-core-ana-..sock`,        // 会话段是 ..
+		`\\.\pipe\herdr-core-ana-a:b.sock`,      // 会话段里有非法字符
+	}
+	for _, address := range malformed {
+		t.Run("refuse "+address, func(t *testing.T) {
+			in := base
+			in.HC_SOCKET = address
+			ep, err := SelectEndpoint(in)
+			if err == nil {
+				t.Fatalf("address = %q, want a refusal for a malformed reserved name", ep.Address)
+			}
+			if !strings.Contains(err.Error(), "malformed") {
+				t.Errorf("error = %v, want it to name the malformed name", err)
+			}
+			if ep.Address != "" {
+				t.Errorf("refusal still returned an address: %q", ep.Address)
+			}
+		})
+	}
+
+	// 不是保留命名的自定义管道照旧放行：本包不替它们决定账户与会话。
+	for _, address := range []string{
+		`\\.\pipe\custom-core.sock`,
+		`\\.\pipe\lwu-pipe`,
+		`\\.\pipe\herdr-core-ana-default.pipe`, // 后缀不是 .sock：不是 herdr-core 的管道
+	} {
+		t.Run("custom "+address, func(t *testing.T) {
+			in := base
+			in.HC_SOCKET = address
+			if _, err := SelectEndpoint(in); err != nil {
+				t.Fatalf("select: %v", err)
+			}
+		})
+	}
+
+	// 账户名解析不出账户段时，保留命名里的账户段无从比较，一样拒绝。
+	t.Run("no account name to compare with", func(t *testing.T) {
+		in := base
+		in.Username = "..."
+		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-default.sock`
+		_, err := SelectEndpoint(in)
+		if err == nil || !strings.Contains(err.Error(), "no account name") {
+			t.Fatalf("err = %v, want a refusal: 认不出是不是本账户的管道", err)
+		}
+	})
+}
+
+// 验收：地址里不能有 NUL。底层地址都是 NUL 结尾的 C 字符串，中间的 NUL 会把地址
+// 截断成另一个名字：核对过的和连上去的就不是同一个地址了。
+func TestSelectEndpointRejectsNULInAddress(t *testing.T) {
+	t.Run("unix explicit address", func(t *testing.T) {
+		in := linuxInput()
+		in.HC_SOCKET = "/tmp/core\x00.sock"
+		ep, err := SelectEndpoint(in)
+		if err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Fatalf("err = %v, want a NUL refusal", err)
+		}
+		if ep.Address != "" {
+			t.Errorf("refusal still returned an address: %q", ep.Address)
+		}
+	})
+
+	t.Run("unix config address", func(t *testing.T) {
+		in := linuxInput()
+		in.ConfigSocket = "/tmp/core.sock\x00.other"
+		if _, err := SelectEndpoint(in); err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Fatalf("err = %v, want a NUL refusal", err)
+		}
+	})
+
+	t.Run("unix derived address", func(t *testing.T) {
+		// 运行目录里带 NUL：算出来的地址一样不能用。
+		in := linuxInput()
+		in.XDG_RUNTIME_DIR = "/run/user/1000\x00x"
+		if _, err := SelectEndpoint(in); err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Fatalf("err = %v, want a NUL refusal", err)
+		}
+	})
+
+	t.Run("windows pipe name", func(t *testing.T) {
+		in := windowsInput()
+		in.HC_SOCKET = `\\.\pipe\herdr-core-ana-default.sock` + "\x00" + `.evil`
+		if _, err := SelectEndpoint(in); err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Fatalf("err = %v, want a NUL refusal", err)
 		}
 	})
 }
@@ -595,6 +781,181 @@ func TestDialEndpointNeedsAConnector(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no connector") {
 		t.Fatalf("err = %v, want a missing-connector refusal", err)
 	}
+}
+
+// 验收：预取消的 ctx 一次都不连接。连接器是这条路径上唯一有副作用的一步，
+// 取消了还去开，等于替调用方建一条他马上要放弃、又没有任何句柄的连接。
+func TestDialEndpointPreCanceledDoesNotConnect(t *testing.T) {
+	conn := &fakeConnector{connect: func(context.Context, Endpoint) (io.ReadWriteCloser, error) {
+		t.Error("the connector was called with a pre-canceled context")
+		return nil, errors.New("must not connect")
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	in := linuxInput()
+	in.HC_SOCKET = "/tmp/explicit.sock"
+	client, snap, ep, err := DialEndpoint(ctx, "node-a", in, conn)
+	if err == nil {
+		t.Fatal("want a refusal: nothing must be dialed with a pre-canceled ctx")
+	}
+	if client != nil {
+		t.Fatalf("a pre-canceled dial returned a client: %v", client)
+	}
+	if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
+		t.Errorf("kind = %v, want luwu_timeout", runtime.KindOf(err))
+	}
+	var luwu *runtime.Error
+	if !errors.As(err, &luwu) {
+		t.Fatalf("err = %T, want *runtime.Error", err)
+	}
+	if !errors.Is(luwu.Cause, context.Canceled) {
+		t.Errorf("cause = %v, want the caller's cancellation", luwu.Cause)
+	}
+	if seen := conn.seen(); len(seen) != 0 {
+		t.Fatalf("connector called %d times, want 0", len(seen))
+	}
+	// 端点仍然解析出来了：调用方看得出这条结论是针对哪个地址的。
+	if ep.Address != "/tmp/explicit.sock" {
+		t.Errorf("endpoint = %q", ep.Address)
+	}
+	if snap.Node != "node-a" {
+		t.Errorf("snapshot node = %q", snap.Node)
+	}
+}
+
+// 验收：失败时传输被收回**恰好一次**。
+//
+// 调用方从来看不到连接器交出的传输，所以“收回”这件事只能由 DialEndpoint 做：
+// 漏了就是泄漏，重了就是把别人的传输关第二次。两条失败路径都要对上——
+// Dial 没有接管传输（ctx 恰好在 Connect 与 Dial 之间到期）时由这里关一次；
+// Dial 已经接管（握手超时、握手被拒）时由连接自己关，这里只是收拢。
+func TestDialEndpointReclaimsTheTransportExactlyOnce(t *testing.T) {
+	// dialThrough 用注入的连接器走 DialEndpoint：交出的传输与地址无关，
+	// 全部是内存管道，没有真实地址。
+	dialThrough := func(t *testing.T, ctx context.Context, tr io.ReadWriteCloser) (*Client, runtime.CapabilitySnapshot, error) {
+		t.Helper()
+		conn := &fakeConnector{connect: func(context.Context, Endpoint) (io.ReadWriteCloser, error) {
+			return tr, nil
+		}}
+		in := linuxInput()
+		in.HC_SOCKET = "/tmp/explicit.sock"
+		client, snap, _, err := DialEndpoint(ctx, "node-a", in, conn)
+		if n := len(conn.seen()); n != 1 {
+			t.Fatalf("connector called %d times, want exactly 1", n)
+		}
+		return client, snap, err
+	}
+
+	t.Run("ctx ends between Connect and Dial", func(t *testing.T) {
+		tr, _ := dialPipe(t, coreAnswer)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		conn := &fakeConnector{connect: func(context.Context, Endpoint) (io.ReadWriteCloser, error) {
+			// 连接已经开好，ctx 恰好在 Dial 动手之前到期：Dial 按本地逻辑收拢，
+			// 不接管传输（它没有读者，也没有阻塞要解除）。
+			cancel()
+			return tr, nil
+		}}
+		in := linuxInput()
+		in.HC_SOCKET = "/tmp/explicit.sock"
+		client, _, ep, err := DialEndpoint(ctx, "node-a", in, conn)
+		if err == nil {
+			t.Fatal("want a timeout: the ctx ended before the handshake started")
+		}
+		if client != nil {
+			t.Fatal("a failed dial must not return a client")
+		}
+		if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
+			t.Errorf("kind = %v, want luwu_timeout", runtime.KindOf(err))
+		}
+		if ep.Address != "/tmp/explicit.sock" {
+			t.Errorf("endpoint = %q", ep.Address)
+		}
+		if n := len(conn.seen()); n != 1 {
+			t.Fatalf("connector called %d times, want 1", n)
+		}
+		// 没有读者：一个字节都不读写，传输却被收回了一次——不能漏。
+		time.Sleep(50 * time.Millisecond)
+		if reads, read := tr.readCounts(); reads != 0 || read != 0 {
+			t.Errorf("reads = %d (%d bytes), want none", reads, read)
+		}
+		if writes, written, closes := tr.counts(); writes != 0 || written != 0 || closes != 1 {
+			t.Fatalf("writes = %d (%d bytes), closes = %d, want 0/0/1", writes, written, closes)
+		}
+	})
+
+	t.Run("handshake times out", func(t *testing.T) {
+		tr, _ := dialPipe(t, coreSilent)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		client, snap, err := dialThrough(t, ctx, tr)
+		if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
+			t.Fatalf("err = %v, want luwu_timeout", err)
+		}
+		if client != nil {
+			t.Fatal("a timed out dial must not return a client")
+		}
+		if snap.Node != "node-a" {
+			t.Errorf("snapshot node = %q", snap.Node)
+		}
+		// 连接已经关过传输：这里不能再关第二次。
+		if _, _, closes := tr.counts(); closes != 1 {
+			t.Fatalf("transport closes = %d, want exactly 1", closes)
+		}
+	})
+
+	t.Run("handshake is rejected", func(t *testing.T) {
+		clientSide, coreSide := net.Pipe()
+		tr := newCountingTransport(clientSide)
+		core := newScriptCore(t, coreSide)
+		core.helloBody = `{"jsonrpc":"2.0","id":1,"error":{"code":32000,` +
+			`"message":"protocol generation 2 not supported",` +
+			`"data":{"kind":"unsupported_generation","hint":"this core speaks generation 1"}}}`
+		core.stayPlain = true
+		core.serve()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, snap, err := dialThrough(t, ctx, tr)
+		if err == nil {
+			t.Fatal("a refused hello must not dial successfully")
+		}
+		if client != nil {
+			t.Fatal("a rejected dial must not return a client")
+		}
+		if !runtime.IsKind(err, runtime.ErrLuwuIncompatible) {
+			t.Errorf("kind = %v, want luwu_incompatible", runtime.KindOf(err))
+		}
+		// 拒绝的握手留下的是可用的能力快照；连接本身不再交给调用方。
+		if snap.Report.Decision != runtime.Rejected {
+			t.Errorf("decision = %s, want rejected", snap.Report.Decision)
+		}
+		// 握手被拒时连接还活着，收拢它的正是 DialEndpoint 这一次 Close。
+		if _, _, closes := tr.counts(); closes != 1 {
+			t.Fatalf("transport closes = %d, want exactly 1", closes)
+		}
+	})
+
+	t.Run("the peer disappears during the handshake", func(t *testing.T) {
+		clientSide, coreSide := net.Pipe()
+		tr := newCountingTransport(clientSide)
+		// 对端一个字节都不答就消失：握手写不出去，连接按不可达收拢。
+		_ = coreSide.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client, _, err := dialThrough(t, ctx, tr)
+		if err == nil {
+			t.Fatal("a vanished peer must not dial successfully")
+		}
+		if client != nil {
+			t.Fatal("a failed dial must not return a client")
+		}
+		if _, _, closes := tr.counts(); closes != 1 {
+			t.Fatalf("transport closes = %d, want exactly 1", closes)
+		}
+	})
 }
 
 // 验收：端点的错误是可判定的运行时错误，不是裸字符串。

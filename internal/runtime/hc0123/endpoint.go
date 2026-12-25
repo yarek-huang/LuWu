@@ -58,8 +58,16 @@ const holderIDHexLen = 8
 // defaultSession 是没有 HC_SESSION 时的会话名（固定发行版的取值）。
 const defaultSession = "default"
 
-// endpointNamePrefix 是 Windows 管道名的固定前缀段。
-const endpointNamePrefix = "herdr-core-"
+// Windows 管道名里固定的那几段：保留命名是 `<前缀><账户>-<会话><后缀>`，
+// holder 一侧是 `<…><holder 后缀>`。
+const (
+	endpointNamePrefix = "herdr-core-"
+	pipeSuffix         = ".sock"
+	// holderInfix 是 holder 端点名字里那一段（含两端的点），用来认出一个 holder 名字；
+	// holderSuffix 是 holder 端点的固定后缀，用来把 holder 名字折回 core 名字。
+	holderInfix  = ".holder."
+	holderSuffix = ".holder.sock"
+)
 
 func (p Platform) valid() bool {
 	return p == Darwin || p == Linux || p == Windows
@@ -217,7 +225,7 @@ func SelectEndpoint(in EndpointInput) (Endpoint, error) {
 			// 本实现拒绝猜测，而不是试一个可能属于别人的名字。
 			return Endpoint{}, endpointErr("windows endpoint needs an account name; USERNAME resolved to no ascii letters or digits")
 		}
-		ep.Address = pipeRoot + endpointNamePrefix + user + "-" + session + ".sock"
+		ep.Address = pipeRoot + endpointNamePrefix + user + "-" + session + pipeSuffix
 		ep.Source = SourceNamedPipe
 	default:
 		ep.Address, ep.Source, err = unixDefaultEndpoint(in, session)
@@ -306,29 +314,40 @@ func pipeUser(username string) string {
 
 // holderAddress 是同一节点 holder 端点的名字：把 .sock 换成 .holder.sock，
 // 与固定发行版 `socket.with_extension("holder.sock")` 对 `<session>.sock` 的结果一致。
+// 后缀不分大小写：`with_extension` 换掉的是“扩展名”，`X.SOCK` 换出来也是 `X.holder.sock`，
+// 而且 Windows 的管道名本来就不分大小写。
 func holderAddress(address string) string {
-	if strings.HasSuffix(address, ".sock") {
-		return strings.TrimSuffix(address, ".sock") + ".holder.sock"
+	if hasSuffixFold(address, pipeSuffix) {
+		return address[:len(address)-len(pipeSuffix)] + holderSuffix
 	}
-	return address + ".holder.sock"
+	return address + holderSuffix
 }
 
 // checkEndpoint 复核选定的地址，把“不是连接目标”的地址挡在开连接之前：
 //
+//   - 地址里不能有 NUL：底层地址都是 NUL 结尾的 C 字符串，中间的 NUL 会把
+//     地址截断成另一个名字；
 //   - 地址必须是确定的绝对地址（Unix 绝对路径 / Windows 命名管道），
 //     不按调用进程的工作目录解析；
 //   - holder 端点永远不是连接目标：它属于节点进程内部，不是 JSON-RPC 入口；
-//   - Windows 上，形如 herdr-core-<账户>-<会话>.sock 的管道必须属于本账户——
-//     别人的账户段意味着别人的 core；
+//   - Windows 上，形如 herdr-core-<账户>-<会话>.sock 的保留命名必须属于
+//     本账户本会话——别人的账户段是别人的 core，别的会话段是另一条 core；
 //   - 地址（含 holder 一侧的最长形式）不得超过该平台的路径上限。
 func checkEndpoint(ep Endpoint, in EndpointInput) error {
+	if err := checkNoNUL(ep.Address, "endpoint"); err != nil {
+		return err
+	}
+	if err := checkNoNUL(ep.HolderAddress, "holder endpoint"); err != nil {
+		return err
+	}
 	switch ep.Platform {
 	case Windows:
-		if err := checkPipe(ep.Address, in, "socket", false); err != nil {
+		user := pipeUser(in.Username)
+		if err := checkPipe(ep.Address, user, ep.Session, "socket", false); err != nil {
 			return err
 		}
 		// holder 端点是记下来的，不是连接目标：它本来就是 holder 的管道名。
-		if err := checkPipe(ep.HolderAddress, in, "holder socket", true); err != nil {
+		if err := checkPipe(ep.HolderAddress, user, ep.Session, "holder socket", true); err != nil {
 			return err
 		}
 	default:
@@ -345,9 +364,21 @@ func checkEndpoint(ep Endpoint, in EndpointInput) error {
 	return checkEndpointLength(ep)
 }
 
+// checkNoNUL 拒绝地址里的 NUL 字节。
+//
+// 两种底层地址都是 NUL 结尾的 C 字符串：Unix 的 sockaddr_un 在第一个 NUL 处结束，
+// Windows 的管道名同理。地址中间夹一个 NUL，连接器实际打开的就是截断后的**另一个**
+// 名字——这里核对过的和连上去的就不是同一个地址了，所以一律拒绝。
+func checkNoNUL(address, what string) error {
+	if strings.IndexByte(address, 0) >= 0 {
+		return endpointErr("%s %q contains a NUL byte", what, address)
+	}
+	return nil
+}
+
 // isHolderEndpoint 报告一个地址是不是 holder 一侧的名字。
 func isHolderEndpoint(address string) bool {
-	return strings.Contains(endpointBase(address), ".holder.")
+	return strings.Contains(endpointBase(address), holderInfix)
 }
 
 // endpointBase 返回地址的最后一段（Unix 是文件名，Windows 是管道名）。
@@ -358,44 +389,111 @@ func endpointBase(address string) string {
 	return address
 }
 
-// checkPipe 复核 Windows 管道名：必须是本机管道命名空间里的单个名字，
-// 并且（当它按 herdr-core 的命名规则带账户段时）账户段就是本账户。
+// checkPipe 复核 Windows 管道名：必须是本机管道命名空间里的单个名字；
+// 按保留命名 herdr-core-<账户>-<会话>.sock 给出时，账户段与会话段必须就是
+// 本账户本会话；显式给出的自定义名字（不按保留命名）可以独立，本包不替它
+// 决定账户与会话。
+//
+// 管道名在 Windows 上**不分大小写**：`\\.\PIPE\HERDR-CORE-Ana-Default.SOCK`
+// 与 `\\.\pipe\herdr-core-ana-default.sock` 是同一条管道。所以这里的前缀、后缀、
+// .holder. 以及账户段与会话段的比较一律不分大小写——按大小写比较会把同一条管道的
+// 另一种写法当成“自定义名字”放过去，那正是这道检查要挡的。
 //
 // allowHolder 为真表示这个名字是记下来的 holder 端点本身；为假时 holder 管道
 // 一律拒绝——holder 不是 JSON-RPC 入口，连接它什么也得不到。
-func checkPipe(address string, in EndpointInput, what string, allowHolder bool) error {
-	if !strings.HasPrefix(address, pipeRoot) {
+func checkPipe(address, wantUser, wantSession, what string, allowHolder bool) error {
+	if !hasPrefixFold(address, pipeRoot) {
 		return endpointErr("%s %q is not a named pipe (want %s…)", what, address, pipeRoot)
 	}
-	name := strings.TrimPrefix(address, pipeRoot)
+	name := address[len(pipeRoot):]
 	if name == "" || strings.ContainsAny(name, `/\`) {
 		return endpointErr("%s %q is not a single named pipe name", what, address)
 	}
-	if !allowHolder && strings.Contains(name, ".holder.") {
-		return endpointErr("%s %q is a holder pipe, not a core pipe", what, address)
-	}
-	if user, ok := pipeAccountSegment(name); ok {
-		// 管道名里的账户段只有 ASCII 字母数字（见 pipeUser）。这一段不等于本账户，
-		// 就是另一个账户的 core：连接它会跨账户。
-		if want := pipeUser(in.Username); user != want {
-			return endpointErr("%s %q belongs to another account, not %q", what, address, in.Username)
+	if strings.Contains(strings.ToLower(name), holderInfix) {
+		if !allowHolder {
+			return endpointErr("%s %q is a holder pipe, not a core pipe", what, address)
 		}
+		// 记下来的 holder 端点本身：它由地址算出来（见 holderAddress），账户与会话
+		// 已经在地址那一步核对过了。这里不再当保留名重拆一遍——`.holder.sock`
+		// 折回去可能是 `<x>.sock`，也可能是 `<x>`（地址本来就不以 .sock 结尾），
+		// 两种都合法，硬拆会把合法名字误判成畸形。
+		return nil
+	}
+	user, session, reserved, err := pipeAccountSegment(name, what, address)
+	if err != nil {
+		return err
+	}
+	if !reserved {
+		// 不是保留命名：调用方自己起的管道名，不替它决定账户与会话。
+		return nil
+	}
+	// 管道名里的账户段只有 ASCII 字母数字（见 pipeUser）。这一段不等于本账户，
+	// 就是另一个账户的 core：连接它会跨账户。
+	if wantUser == "" {
+		return endpointErr("%s %q names the account %q, but this host has no account name to compare it with", what, address, user)
+	}
+	if !strings.EqualFold(user, wantUser) {
+		return endpointErr("%s %q belongs to another account, not %q", what, address, wantUser)
+	}
+	// 同一个账户下每个会话各有一条 core：会话段对不上就是另一条 core，
+	// 不是这次选定会话的端点。
+	if !strings.EqualFold(session, wantSession) {
+		return endpointErr("%s %q is for session %q, not %q", what, address, session, wantSession)
 	}
 	return nil
 }
 
-// pipeAccountSegment 取出 `herdr-core-<账户>-<会话>.sock` 里的账户段。
-// 不符合这个命名规则的名字（例如调用方自己指定的管道）返回 ok=false。
-func pipeAccountSegment(name string) (string, bool) {
-	if !strings.HasPrefix(name, endpointNamePrefix) || !strings.HasSuffix(name, ".sock") {
-		return "", false
+// pipeAccountSegment 取出保留命名 `herdr-core-<账户>-<会话>.sock` 里的账户段与
+// 会话段。前缀与后缀不分大小写识别（管道名在 Windows 上不分大小写）。
+//
+// reserved 为假表示这个名字根本不是保留命名（调用方自己起的管道名）。
+// reserved 为真却拆不出合法的账户段或会话段时是**畸形保留名**：它长得像
+// herdr-core 的管道，却指不出一个具体的账户与会话——既不能当自定义名字放行，
+// 也不能当成本账户的管道，因此直接拒绝。
+func pipeAccountSegment(name, what, address string) (user, session string, reserved bool, err error) {
+	if !hasPrefixFold(name, endpointNamePrefix) || !hasSuffixFold(name, pipeSuffix) {
+		return "", "", false, nil
 	}
-	rest := strings.TrimSuffix(strings.TrimPrefix(name, endpointNamePrefix), ".sock")
+	rest := name[len(endpointNamePrefix) : len(name)-len(pipeSuffix)]
 	i := strings.IndexByte(rest, '-')
-	if i <= 0 {
-		return "", false
+	if i <= 0 || i == len(rest)-1 {
+		return "", "", true, endpointErr("%s %q is a malformed %s<account>-<session>%s name",
+			what, address, endpointNamePrefix, pipeSuffix)
 	}
-	return rest[:i], true
+	user, session = rest[:i], rest[i+1:]
+	if !isPipeUser(user) {
+		return "", "", true, endpointErr("%s %q has a malformed account segment %q (want ascii letters and digits)",
+			what, address, user)
+	}
+	if _, err := sessionName(session); err != nil {
+		return "", "", true, endpointErr("%s %q has a malformed session segment %q", what, address, session)
+	}
+	return user, session, true, nil
+}
+
+// isPipeUser 报告一段文字是不是管道名里账户段的合法取值：非空且只有 ASCII
+// 字母数字（与 pipeUser 保留的字符集一致）。
+func isPipeUser(segment string) bool {
+	if segment == "" {
+		return false
+	}
+	for _, r := range segment {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// hasPrefixFold 不分大小写地比较前缀。管道名与 Windows 的设备名前缀都不分大小写。
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// hasSuffixFold 不分大小写地比较后缀。
+func hasSuffixFold(s, suffix string) bool {
+	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
 }
 
 // checkEndpointLength 复核路径上限：地址本身，以及 holder 一侧最长的监听点
@@ -418,6 +516,7 @@ func checkEndpointLength(ep Endpoint) error {
 // 也不读本机配置、不枚举管道、不建立网络连接。测试给内存实现，生产由调用方接上真实传输。
 type Connector interface {
 	// Connect 在 ctx 内打开 ep 上的传输。返回的传输交给 Dial，由连接负责关闭。
+	// 返回错误时不转移所有权：这时没有连接会接管它，连接器自己负责关闭。
 	Connect(ctx context.Context, ep Endpoint) (io.ReadWriteCloser, error)
 }
 
@@ -437,6 +536,13 @@ func (f ConnectorFunc) Connect(ctx context.Context, ep Endpoint) (io.ReadWriteCl
 // hello，不重试、不重发（与 Dial 的契约一致）。
 //
 // 跨节点会被拒绝：输入里的 Node 与要连的节点不一致时立即返回，不会连接。
+//
+// 预取消的 ctx 一次都不连接：连接器是这条路径上唯一有副作用的一步，取消了还去开，
+// 等于替调用方建一条他马上要放弃、又没有任何句柄的连接。
+//
+// **传输的归属**：连接器交出的传输由 DialEndpoint 取走，调用方从来看不到它。
+// 成功时传输归返回的连接，由连接的 Close 关闭。失败时传输在返回前被收回**恰好一次**，
+// 并且不返回连接：调用方既没有句柄可以关，也没有可用的连接。
 func DialEndpoint(ctx context.Context, node runtime.NodeID, in EndpointInput, conn Connector) (*Client, runtime.CapabilitySnapshot, Endpoint, error) {
 	ep := Endpoint{}
 	if node == "" {
@@ -459,6 +565,12 @@ func DialEndpoint(ctx context.Context, node runtime.NodeID, in EndpointInput, co
 		return nil, runtime.CapabilitySnapshot{Node: node}, ep,
 			endpointErr("dial %s: no connector was injected", ep.Address)
 	}
+	// 动手之前就已经结束的 ctx：连接器一次都不调用。端点的核对在上面做完，
+	// 因此不合格的输入仍然按输入错误报，不因为 ctx 的时序换一个说法。
+	if err := ctx.Err(); err != nil {
+		return nil, runtime.CapabilitySnapshot{Node: node}, ep,
+			&runtime.Error{Kind: runtime.ErrLuwuTimeout, Message: "dial " + ep.Address, Cause: err}
+	}
 	tr, err := conn.Connect(ctx, ep)
 	if err != nil {
 		return nil, runtime.CapabilitySnapshot{Node: node}, ep,
@@ -468,6 +580,20 @@ func DialEndpoint(ctx context.Context, node runtime.NodeID, in EndpointInput, co
 		return nil, runtime.CapabilitySnapshot{Node: node}, ep,
 			endpointErr("connect %s: connector returned no transport", ep.Address)
 	}
-	client, snap, err := Dial(ctx, node, tr)
-	return client, snap, ep, err
+	// Connect 与 Dial 之间有一段窗口：ctx 可能正好在这里到期。那时 Dial 按本地逻辑
+	// 收拢而不接管传输（它没有读者，也没有阻塞要解除），而调用方手里从来没有 tr 句柄。
+	// 所以由 dialOwned 报告传输归了谁，失败时在这里收回恰好一次。
+	client, snap, derr, owned := dialOwned(ctx, node, tr, HandshakeTimeout)
+	if derr != nil {
+		// owned 为假：Dial 没有接管传输，这里关一次，不漏。
+		// owned 为真：连接已经接管（握手超时与协议违规时它自己关过了），
+		// 用 Close 让它收拢——已经关过就是幂等的空操作，不会关第二次。
+		if !owned {
+			_ = tr.Close()
+		} else if client != nil {
+			_ = client.Close()
+		}
+		return nil, snap, ep, derr
+	}
+	return client, snap, ep, nil
 }
