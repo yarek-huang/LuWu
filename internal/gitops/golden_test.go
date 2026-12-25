@@ -127,11 +127,23 @@ func pathCases() []struct {
 		{"main-copy-inside-worktree", "linux", "/Users/x/root", "/Users/x/root/worktrees/backend", "/Users/x/root/worktrees/backend", "/Users/x/root/worktrees"},
 		{"in-repository-outside-binding", "linux", "/Users/x/root", "/Users/x/root/backend/sub", "/Users/x/root/backend", "/Users/x/root/backend/elsewhere/run-1"},
 		{"bound-subdirectory-is-not-the-repository", "linux", "/Users/x/root", "/Users/x/root/backend/sub", "/Users/x/root/backend", "/Users/x/root/worktrees/run-1"},
-		{"darwin-two-spellings-are-one-place", "darwin", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root/worktrees/run-1"},
+		// 授权：包含关系精确到组件，不折大小写。节点的文件系统折大小写不等于两个写法是
+		// 一个地方——Mac 与 Windows 都可能区分大小写，/Users/x/Root 与 /Users/x/root 可以是
+		// 两个真实目录，折了就等于凭猜测扩大允许根。
+		{"darwin-differing-case-root-is-not-authorized", "darwin", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root/worktrees/run-1"},
+		{"windows-differing-case-root-is-not-authorized", "windows", "/Users/x/ROOT", "/Users/x/ROOT/backend", "/Users/x/ROOT/backend", "/Users/x/root/Worktrees/Run-1"},
 		{"linux-two-spellings-are-two-places", "linux", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root/worktrees/run-1"},
-		{"darwin-main-copy-spelled-differently", "darwin", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root/backend/run-1"},
-		{"windows-case-not-told-apart", "windows", "/Users/x/ROOT", "/Users/x/ROOT/backend", "/Users/x/ROOT/backend", "/Users/x/root/Worktrees/Run-1"},
 		{"unknown-os-is-case-sensitive", "plan9", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root/worktrees/run-1"},
+		{"darwin-differing-case-prefix-trap", "darwin", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/Users/x/root-2/worktrees/run-1"},
+		{"windows-differing-case-component", "windows", "/Users/x/Root", "/Users/x/Root/Backend", "/Users/x/Root/Backend", "/users/x/Root/worktrees/run-1"},
+		// 授权精确，但通过之后的重叠判定仍按保守规则：折了大小写算重叠就拒绝，
+		// 两个写法在折大小写的节点上可能是同一个地方。
+		{"darwin-main-copy-spelled-differently", "darwin", "/Users/x/Root", "/Users/x/root/Backend", "/Users/x/Root/Backend", "/Users/x/Root/Backend/run-1"},
+		{"windows-main-copy-spelled-differently", "windows", "/Users/x/ROOT", "/Users/x/root/Backend", "/Users/x/ROOT/Backend", "/Users/x/ROOT/Backend/run-1"},
+		{"darwin-repository-spelled-differently", "darwin", "/Users/x/Root", "/Users/x/Root/Backend/sub", "/Users/x/root/Backend", "/Users/x/Root/Backend/elsewhere/run-1"},
+		// 授权与重叠都过了之后，折大小写的比较键照旧只用于比较，规范路径保留磁盘上的写法。
+		{"darwin-exact-spelling-inside-root", "darwin", "/Users/x/root", "/Users/x/root/backend", "/Users/x/root/backend", "/Users/x/root/worktrees/run-1"},
+		{"windows-exact-spelling-inside-root", "windows", "/Users/x/ROOT", "/Users/x/ROOT/backend", "/Users/x/ROOT/backend", "/Users/x/ROOT/Worktrees/Run-1"},
 	}
 }
 

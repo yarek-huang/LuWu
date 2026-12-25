@@ -333,7 +333,9 @@ func InspectMain(ctx context.Context, r Runner, mainPath string) (RepositoryStat
 // the path is built from the allowed root and the run id, the branch name from
 // the task/assignment/run ids, and the baseline is a complete commit object id.
 type PrepareRequest struct {
-	// NodeOS selects the case folding rule of the path key.
+	// NodeOS selects the case folding rule of the path key, which the
+	// conservative comparisons use (overlap, "same place"). The allowed-root
+	// authorization is exact whatever this says: see withinExact.
 	NodeOS string
 	// AllowedRoot is the node's allowed root directory.
 	AllowedRoot string
@@ -796,11 +798,17 @@ type worktreeTarget struct {
 // a binding may name a directory of a larger clone, and a worktree placed in
 // that clone but outside the bound directory is still inside the repository.
 //
-// Every comparison uses the node's case rule (see within): on a node whose file
-// system does not tell case apart, two spellings are one place, and a check
-// that compares case against case would call the same directory "outside the
-// allowed root". The declared node OS decides, not the machine this happens to
-// run on: the two can differ, and the node is the one that will hold the files.
+// The two questions are answered by two different comparisons, and that is
+// deliberate. "Is it inside the allowed root?" is an authorization: it is
+// answered by withinExact, component by component with case told apart, because
+// the node's case rule cannot be assumed — macOS and Windows can both be case
+// sensitive, and /Users/A and /Users/a can be two different real directories.
+// Folding case there would widen the allowed root on a guess about the node and
+// hand out a directory nobody authorized. "Does it overlap the main copy or the
+// repository?" is a conflict: it is answered conservatively by withinFolded, so
+// two spellings that a case-folding node would treat as one place are refused
+// rather than resolved. Neither answer is ever widened by an assumption; the
+// declared node OS decides the folding, not the machine this happens to run on.
 //
 // The returned canonical path is the resolved parent joined with the final
 // component, and the path key follows the node's case rule.
@@ -826,7 +834,10 @@ func checkWorktreePath(v pathView, req PrepareRequest, repoTop string) (worktree
 			req.WorktreePath, err)
 	}
 	canonical := filepath.Join(resolvedParent, base)
-	if !within(root, canonical, req.NodeOS) {
+	// The authorization is exact: a node that folds case in its file system is
+	// not a promise that two spellings are one place, so the root is never
+	// widened by that assumption.
+	if !withinExact(root, canonical) {
 		return target, refused("outside-allowed-root", "%q is outside the allowed root", req.WorktreePath)
 	}
 	if sameKey(root, canonical, req.NodeOS) {
@@ -914,6 +925,10 @@ func foldCase(nodeOS string) bool {
 // not tell case apart, two spellings of one directory are one place, so the key
 // folds the case. The canonical path itself is never folded — the directory
 // keeps the spelling it has on disk.
+//
+// The key is for the conservative questions only (do these two paths name one
+// place? do they overlap?). It is never the basis of the allowed-root
+// authorization: that one is exact (see withinExact).
 func pathKey(canonical, nodeOS string) string {
 	if foldCase(nodeOS) {
 		return strings.ToLower(canonical)
@@ -925,10 +940,74 @@ func pathKey(canonical, nodeOS string) string {
 // with this OS.
 func sameKey(a, b, nodeOS string) bool { return pathKey(a, nodeOS) == pathKey(b, nodeOS) }
 
-// within reports whether path is root or lives inside it, compared whole
-// segments under the node's case rule. A plain string prefix is not enough:
-// "/srv/luwu-2" has "/srv/luwu" as a prefix and is not inside it.
-func within(root, path, nodeOS string) bool {
+// pathComponents splits a canonical path into its volume and its components, so
+// two paths can be compared component by component with case told apart. The
+// volume is kept as a component of its own: on Windows "C:" and "c:" are two
+// spellings of a drive name, and this comparison does not assume they are the
+// same drive. Empty components (a leading separator, a doubled one) and "."
+// are dropped; ".." is kept as an ordinary component, so a path that climbs is
+// never reported as being inside anything.
+func pathComponents(p string) []string {
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p, vol)
+	comps := make([]string, 0, 8)
+	if vol != "" {
+		comps = append(comps, vol)
+	}
+	for _, c := range strings.Split(rest, string(filepath.Separator)) {
+		if c == "" || c == "." {
+			continue
+		}
+		comps = append(comps, c)
+	}
+	return comps
+}
+
+// withinExact reports whether path is root or lives inside it, compared
+// component by component with case told apart.
+//
+// This is the comparison the allowed root is authorized with. It does not fold
+// case and it does not go through filepath.Rel, for two separate reasons. A
+// node whose file system folds case is not a promise that two spellings are one
+// place: macOS and Windows can both be case sensitive, and /Users/A and
+// /Users/a can be two different real directories — folding here would widen
+// the allowed root and hand out a directory nobody authorized. And
+// filepath.Rel cannot be trusted with the question even on a folding node,
+// because on Windows it compares case-insensitively by itself: it would report
+// a path as inside a root that only matches when case is ignored. Comparing
+// the components here gives the same answer on every machine.
+//
+// A plain string prefix is not enough either: "/srv/luwu-2" has "/srv/luwu" as
+// a prefix and is not inside it.
+func withinExact(root, path string) bool {
+	rootComps := pathComponents(root)
+	pathComps := pathComponents(path)
+	if len(pathComps) < len(rootComps) {
+		return false
+	}
+	// A path that climbs is not inside anything: it is refused rather than
+	// normalized, so a component list that still has ".." in it can never be
+	// read as living under the root.
+	for _, c := range pathComps {
+		if c == ".." {
+			return false
+		}
+	}
+	for i, c := range rootComps {
+		if pathComps[i] != c {
+			return false
+		}
+	}
+	return true
+}
+
+// withinFolded reports whether path is root or lives inside it, compared whole
+// segments under the node's case rule. It is the conservative comparison: it
+// answers "could these two be the same place on this node?", which is the right
+// question for a conflict and the wrong one for an authorization (see
+// withinExact). A plain string prefix is not enough: "/srv/luwu-2" has
+// "/srv/luwu" as a prefix and is not inside it.
+func withinFolded(root, path, nodeOS string) bool {
 	rel, err := filepath.Rel(pathKey(root, nodeOS), pathKey(path, nodeOS))
 	if err != nil {
 		return false
@@ -946,9 +1025,11 @@ func within(root, path, nodeOS string) bool {
 }
 
 // overlaps reports whether two canonical paths share any part: one is the other,
-// or one contains the other.
+// or one contains the other. Both directions are compared under the node's case
+// rule, so two spellings that a folding node would treat as one place count as
+// an overlap: a conflict is refused, never resolved by assuming they differ.
 func overlaps(a, b, nodeOS string) bool {
-	return within(a, b, nodeOS) || within(b, a, nodeOS)
+	return withinFolded(a, b, nodeOS) || withinFolded(b, a, nodeOS)
 }
 
 func boolText(b bool) string {
