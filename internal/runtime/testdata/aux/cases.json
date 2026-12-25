@@ -1,0 +1,1018 @@
+{
+  "note": "辅助观测的脱敏 golden 输入。全部是合成数据：路径、标识、进程号都是编的，不含任何真实用户的目录、账号、会话或正文。字段名与 internal/runtime 的 AuxSample / AuxTurnInput 一致（Go 的 JSON 解码按字段名匹配）。依据与局限见 docs/acceptance/38.md。",
+  "cases": [
+    {
+      "name": "claude_pid_match_is_certain",
+      "note": "终端里的 claude 进程 pid 就是会话文件的文件名，且文件写在进程启动之后。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "PathAliases": [["/home/dev", "/private/home/dev"]],
+        "Home": "/home/dev",
+        "RealHome": "/private/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0001\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_pid_reuse_is_rejected",
+      "note": "会话文件最后写入远早于这个 pid 的启动时间：它是上一个同 pid 进程留下的，不能认。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1699999000000, "Text": "{\"sessionId\":\"ses-claude-0002\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_pid_start_unknown_is_unknown",
+      "note": "进程启动时间未知，pid 重用无法排除：不给会话。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 0, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0003\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_folder_unique_candidate",
+      "note": "节点知道有一个 claude 在跑，但 pid 与终端的对应未知（原生 Windows 的情况）：同目录唯一候选。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4102, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4102, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0004\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_folder_shared_by_two_terminals",
+      "note": "同目录两个都还没有会话的 claude 终端：谁都可能认领，谁都不给。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          },
+          {
+            "Record": {"Address": "t2", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t2", "CreatedMs": 1700000010000, "Pid": 102},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4102, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app"},
+          {"Pid": 4103, "StartedMs": 1700000011000, "CLI": "claude", "Cwd": "/proj/app"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4102, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0005\",\"cwd\":\"/proj/app\"}"},
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4103, "MtimeMs": 1700000015000, "Text": "{\"sessionId\":\"ses-claude-0006\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_session_file_torn_by_rewrite",
+      "note": "Claude 原地重写会话文件，短版本盖在长版本上留下尾部残余：仍按第一个完整对象读出会话。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0007\",\"cwd\":\"/proj/app\"}{\"sessionId\":\"ses-claude-0008\",\"cwd\":\"/proj/app\",\"status\":\"idle\"}}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_two_config_dirs_disagree",
+      "note": "同一 pid 在两个配置目录里给出不同会话：样本自相矛盾，两个都不采信。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude", "/home/dev/.claude-alt"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4104, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4104, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0009\",\"cwd\":\"/proj/app\"}"},
+          {"ConfigDir": "/home/dev/.claude-alt", "Pid": 4104, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0010\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_folder_alias_match",
+      "note": "会话写的目录是真实路径、终端记录的是软链路径，节点声明了两者是同一个目录；工作目录取终端记录的前台目录。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "PathAliases": [["/tmp", "/private/tmp"]],
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live", "Foreground": {"Pid": 101, "Name": "claude", "Cwd": "/tmp/w"}},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4105, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/private/tmp/w"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4105, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0011\",\"cwd\":\"/private/tmp/w\"}"}
+        ]
+      }
+    },
+    {
+      "name": "claude_folder_alias_not_declared",
+      "note": "同样的软链路径，但节点没有声明等值关系：目录对不上就是没有候选，不猜。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/tmp/w", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4105, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/private/tmp/w"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4105, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0012\",\"cwd\":\"/private/tmp/w\"}"}
+        ]
+      }
+    },
+    {
+      "name": "codex_open_rollout_wins",
+      "note": "进程打开着的那条 rollout 就是它的线程。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5101, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1",
+           "OpenFiles": ["/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0001.jsonl"]}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0001.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0001\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:14:00Z\",\"originator\":\"codex-tui\",\"source\":\"cli\",\"thread_source\":\"user\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "codex_argv_resume_pins_thread",
+      "note": "命令行写死了 resume <id>：会话文件还没落盘也认这个线程。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5102, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1",
+           "Argv": ["codex", "resume", "3f0c9a1e-1111-4222-8333-444455556666"]}
+        ]
+      }
+    },
+    {
+      "name": "codex_side_thread_is_not_a_terminal_session",
+      "note": "目录里只有一条旁路（子代理/审批复核）线程：那是 Codex 在聊天旁边自己跑的，不是终端所在的那条。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5103, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0002.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0002\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:14:00Z\",\"originator\":\"codex-tui\",\"source\":{\"subagent\":{\"other\":\"guardian\"}},\"thread_source\":\"guardian_review\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "codex_meta_torn_is_unknown",
+      "note": "rollout 的首行还在写（没有换行符）：半行不给结论。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5104, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0003.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0003\",\"cwd\":\"/proj"}
+        ]
+      }
+    },
+    {
+      "name": "codex_two_panes_one_folder_both_unknown",
+      "note": "同目录两个 codex 终端，两条都可能是那条线程的主人：谁都不给。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          },
+          {
+            "Record": {"Address": "t2", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t2", "CreatedMs": 1700000010000, "Pid": 102},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5105, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"},
+          {"Pid": 5106, "StartedMs": 1700000002000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t2"}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0004.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0004\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:14:00Z\",\"originator\":\"codex-tui\",\"source\":\"cli\",\"thread_source\":\"user\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "codex_rollout_not_registered_is_a_leftover",
+      "note": "登记表核对过、里面没有它，而且它早于这个终端的 codex 启动：旧文件。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "RegistryKnown": true,
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5107, "StartedMs": 1700000010000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-12-45-th0005.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0005\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:12:45Z\",\"originator\":\"codex-tui\",\"source\":\"cli\",\"thread_source\":\"user\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "codex_rollout_outside_looked_roots",
+      "note": "这条 rollout 不在这次完整枚举过的目录里：定位不到，不给结论。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5108, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Rollouts": [
+          {"Path": "/mnt/other-home/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0006.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0006\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:14:00Z\",\"originator\":\"codex-tui\",\"source\":\"cli\",\"thread_source\":\"user\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "codex_exec_thread_is_not_a_pane",
+      "note": "codex exec 起的那条线程永远不在终端里跑。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.codex/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "codex"
+          }
+        ],
+        "Procs": [
+          {"Pid": 5109, "StartedMs": 1700000001000, "CLI": "codex", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Rollouts": [
+          {"Path": "/home/dev/.codex/sessions/2023/11/14/rollout-2023-11-14T22-14-00-th0007.jsonl", "MtimeMs": 1700000010000,
+           "Head": "{\"type\":\"session_meta\",\"payload\":{\"id\":\"th-0007\",\"cwd\":\"/proj/app\",\"timestamp\":\"2023-11-14T22:14:00Z\",\"originator\":\"codex_exec\",\"source\":\"exec\"}}\n"}
+        ]
+      }
+    },
+    {
+      "name": "pi_alone_takes_last_written",
+      "note": "目录里只有它一个 pi，两份会话都是它起来之前开的局：取它起来之后动过的最近写入那一份（可能是 /resume 接着写的旧会话）。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6101, "StartedMs": 1700000050000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-12-00-000Z_ses-pi-0001.jsonl", "MtimeMs": 1700000055000},
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0002.jsonl", "MtimeMs": 1700000060000}
+        ]
+      }
+    },
+    {
+      "name": "pi_unique_begun_session_wins",
+      "note": "目录里只有它一个 pi，恰好有一份会话是它起来之后开局：那一份就是它，比“最近写入”更硬。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6101, "StartedMs": 1700000050000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0013.jsonl", "MtimeMs": 1700000015000},
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-14-20-000Z_ses-pi-0014.jsonl", "MtimeMs": 1700000062000}
+        ]
+      }
+    },
+    {
+      "name": "pi_argv_session_pins_file",
+      "note": "命令行 --session 指名了会话文件：不用猜。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6102, "StartedMs": 1700000010000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1",
+           "Argv": ["pi", "--session", "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0007.jsonl"]}
+        ]
+      }
+    },
+    {
+      "name": "pi_two_instances_each_own_boot",
+      "note": "同目录两个 pi：每份会话文件名的时刻落在各自实例的开局窗口里，各得各的。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          },
+          {
+            "Record": {"Address": "t2", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t2", "CreatedMs": 1700000010000, "Pid": 102},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6103, "StartedMs": 1700000100000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"},
+          {"Pid": 6104, "StartedMs": 1700000300000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t2"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-15-01-000Z_ses-pi-0003.jsonl", "MtimeMs": 1700000105000},
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-18-21-000Z_ses-pi-0004.jsonl", "MtimeMs": 1700000305000}
+        ]
+      }
+    },
+    {
+      "name": "pi_two_instances_same_start_is_unknown",
+      "note": "同目录两个 pi 同时起来，一份会话文件落在两者的开局窗口里：判不清，谁都不给。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          },
+          {
+            "Record": {"Address": "t2", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t2", "CreatedMs": 1700000010000, "Pid": 102},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6105, "StartedMs": 1700000100000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"},
+          {"Pid": 6106, "StartedMs": 1700000100000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t2"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-15-01-000Z_ses-pi-0005.jsonl", "MtimeMs": 1700000105000}
+        ]
+      }
+    },
+    {
+      "name": "pi_subagent_file_is_not_the_pane_session",
+      "note": "会话目录下面深一层的文件是它派生的子代理会话，不是这个终端的会话。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6107, "StartedMs": 1700000010000, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0006.jsonl", "MtimeMs": 1700000015000},
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/sub/2023-11-14T22-13-59-000Z_ses-pi-0010.jsonl", "MtimeMs": 1700000020000}
+        ]
+      }
+    },
+    {
+      "name": "pi_since_unknown_is_unknown",
+      "note": "既不知道进程什么时候起来、也没有可换算的首次观测时间：无法把新会话与旧文件分开。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6108, "StartedMs": 0, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0008.jsonl", "MtimeMs": 1700000015000}
+        ]
+      }
+    },
+    {
+      "name": "omp_session_dir_uses_its_own_naming",
+      "note": "omp 的会话目录按真实路径命名：临时目录下是 -tmp-w，不是 pi 的 --tmp-w--。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.omp/agent/sessions"],
+        "Home": "/home/dev",
+        "RealHome": "/private/home/dev",
+        "Tmp": "/tmp",
+        "RealTmp": "/private/tmp",
+        "PathAliases": [["/tmp", "/private/tmp"], ["/home/dev", "/private/home/dev"]],
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/tmp/w", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "omp"
+          }
+        ],
+        "Procs": [
+          {"Pid": 6201, "StartedMs": 1700000010000, "CLI": "omp", "Cwd": "/tmp/w", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.omp/agent/sessions/-tmp-w/2023-11-14T22-13-29-000Z_ses-omp-0001.jsonl", "MtimeMs": 1700000015000},
+          {"Path": "/home/dev/.omp/agent/sessions/--tmp-w--/2023-11-14T22-13-29-000Z_ses-omp-0002.jsonl", "MtimeMs": 1700000030000}
+        ]
+      }
+    },
+    {
+      "name": "truncated_sample_blocks_the_guess",
+      "note": "样本被截断：没看到的那个可能正是候选，所以“唯一候选”不成立。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Bounds": {"Truncated": true, "Reasons": ["transcript_tail_over_bound"]},
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4102, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4102, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0013\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "reported_session_is_not_overwritten",
+      "note": "钩子或运行时已经给出了会话：辅助观测只补位，不顶替。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude",
+            "ReportedSession": "ses-claude-0099"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0014\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "finished_terminal_is_stale",
+      "note": "终端进程已经结束：那条关联不是“当前”的依据。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "finished"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0015\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "incomplete_incarnation_is_stale",
+      "note": "终端实例的要素不齐（缺 pid）：无法证明这次观测仍对应当前那个实例。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0016\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "clock_skew_applied_to_first_seen",
+      "note": "进程启动时间未知，只能用控制服务首次看到它的时间；节点时钟快 5 秒，换算之后才落在候选范围内。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:13:20Z",
+        "Clock": {"SkewMs": 5000, "Known": true},
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi",
+            "SeenMs": 1700000000000
+          }
+        ],
+        "Procs": [
+          {"Pid": 6109, "StartedMs": 0, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0011.jsonl", "MtimeMs": 1700000015000}
+        ]
+      }
+    },
+    {
+      "name": "clock_skew_unknown_is_unknown",
+      "note": "同一个场景，但节点没有给出时钟差：跨时钟的先后判断不成立，退回未知。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:13:20Z",
+        "Clock": {"SkewMs": 0, "Known": false},
+        "Roots": ["/home/dev/.pi/agent/sessions"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "pi",
+            "SeenMs": 1700000000000
+          }
+        ],
+        "Procs": [
+          {"Pid": 6109, "StartedMs": 0, "CLI": "pi", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "PiFiles": [
+          {"Path": "/home/dev/.pi/agent/sessions/--proj-app--/2023-11-14T22-13-29-000Z_ses-pi-0012.jsonl", "MtimeMs": 1700000015000}
+        ]
+      }
+    },
+    {
+      "name": "duplicate_address_is_conflicting",
+      "note": "同一个终端地址出现两条目标：样本自相矛盾，两条都按未知。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          },
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0017\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "cli_unknown_gives_nothing",
+      "note": "终端里跑的是什么都不知道：无从关联。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Roots": ["/home/dev/.claude"],
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101}
+          }
+        ],
+        "Procs": [
+          {"Pid": 4101, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app", "Terminal": "t1"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4101, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0018\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "roots_missing_blocks_the_guess",
+      "note": "采集没有声明任何完整枚举过的目录：不能证明“没有别的候选”。",
+      "associate": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Home": "/home/dev",
+        "Targets": [
+          {
+            "Record": {"Address": "t1", "Cwd": "/proj/app", "State": "live"},
+            "Incarnate": {"CoreID": "c1", "CorePid": 10, "HolderInstance": "h1", "HolderPid": 11, "Address": "t1", "CreatedMs": 1700000000000, "Pid": 101},
+            "CLI": "claude"
+          }
+        ],
+        "Procs": [
+          {"Pid": 4102, "StartedMs": 1700000001000, "CLI": "claude", "Cwd": "/proj/app"}
+        ],
+        "Claude": [
+          {"ConfigDir": "/home/dev/.claude", "Pid": 4102, "MtimeMs": 1700000005000, "Text": "{\"sessionId\":\"ses-claude-0019\",\"cwd\":\"/proj/app\"}"}
+        ]
+      }
+    },
+    {
+      "name": "turn_claude_tool_use_is_working",
+      "note": "Claude 这一轮以一个还没有结果的工具调用结尾：working 且有工具悬着。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"user\",\"content\":\"fix the failing test\"}}",
+            "{\"type\":\"assistant\",\"timestamp\":\"2023-11-14T22:13:40Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"looking\"}]}}",
+            "{\"type\":\"assistant\",\"timestamp\":\"2023-11-14T22:13:50Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_claude_system_turn_duration_is_done",
+      "note": "Claude 自己写下 system/turn_duration：这一轮结束了。本轮结束不等于交付通过。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"user\",\"content\":\"fix the failing test\"}}",
+            "{\"type\":\"assistant\",\"timestamp\":\"2023-11-14T22:13:40Z\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}",
+            "{\"type\":\"system\",\"subtype\":\"turn_duration\",\"timestamp\":\"2023-11-14T22:13:41Z\"}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_claude_ask_user_question_waits_on_person",
+      "note": "悬着的调用是 AskUserQuestion：程序在等人回答，按等待人工给出。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"assistant\",\"timestamp\":\"2023-11-14T22:13:50Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"AskUserQuestion\",\"input\":{}}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_claude_local_command_does_not_start_a_turn",
+      "note": "人自己敲的 /model 写在 user 角色里、后面没有一轮跟着：不读成“开始工作”，上一轮的结束仍然算数。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"user\",\"content\":\"fix the failing test\"}}",
+            "{\"type\":\"assistant\",\"timestamp\":\"2023-11-14T22:13:40Z\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}",
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:45Z\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/model</command-name>\"}}",
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:46Z\",\"message\":{\"role\":\"user\",\"content\":\"<local-command-stdout>Set model</local-command-stdout>\"}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_claude_sidechain_is_skipped",
+      "note": "旁链（子会话）里的一轮不是这个终端屏幕上那一轮：跳过它，结论回到主线。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"user\",\"content\":\"fix the failing test\"}}",
+            "{\"type\":\"system\",\"subtype\":\"turn_duration\",\"timestamp\":\"2023-11-14T22:13:41Z\"}",
+            "{\"type\":\"assistant\",\"isSidechain\":true,\"timestamp\":\"2023-11-14T22:13:55Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_codex_task_complete_is_done",
+      "note": "Codex 的 task_complete 结束一轮。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "codex", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"event_msg\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"payload\":{\"type\":\"task_started\"}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\"}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\"}}",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2023-11-14T22:13:50Z\",\"payload\":{\"type\":\"task_complete\"}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_codex_call_without_output_is_pending",
+      "note": "task_started 之后最新的一条 response_item 是 *_call：有工具悬着（在跑，也可能在等人点同意）。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "codex", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"event_msg\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"payload\":{\"type\":\"task_started\"}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\"}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_pi_tooluse_is_pending",
+      "note": "pi 的 assistant 以 stopReason toolUse 停下：有工具悬着。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "pi", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"message\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"run the tests\"}]}}",
+            "{\"type\":\"message\",\"timestamp\":\"2023-11-14T22:13:40Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"name\":\"bash\"}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_pi_stop_ends_the_turn",
+      "note": "pi 的 assistant 以 stopReason stop 停下：这一轮结束。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "pi", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"message\",\"timestamp\":\"2023-11-14T22:13:30Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"all green\"}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_first_line_partial_is_dropped",
+      "note": "片段从文件中途读起，第一行是残行；它是唯一一行证据，丢掉之后就没有依据了。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000010000, "Truncated": true,
+          "FirstLinePartial": true,
+          "Lines": [
+            "n\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_working_observation_goes_stale",
+      "note": "working 的观测超出窗口还没有新写入：标 stale，不构成当前依据。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:20:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "WrittenMs": 1700000000000,
+          "Lines": [
+            "{\"type\":\"user\",\"timestamp\":\"2023-11-14T22:13:20Z\",\"message\":{\"role\":\"user\",\"content\":\"fix the failing test\"}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_no_evidence_is_unreported",
+      "note": "片段里没有能定论的行：保持 unreported，不猜成 idle 或 done。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "codex", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\"}}",
+            "not json at all"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_omp_reads_as_pi",
+      "note": "omp 的 transcript 与 pi 同格式：按 pi 读，结论里仍是 omp。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "omp", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"message\",\"timestamp\":\"2023-11-14T22:13:40Z\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"content\":[]}}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_cli_unknown_gives_nothing",
+      "note": "不知道是什么程序：不猜它的 transcript 格式。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "", "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"system\",\"subtype\":\"turn_duration\"}"
+          ]
+        }
+      }
+    },
+    {
+      "name": "turn_last_line_unparsed_is_not_reliable",
+      "note": "末尾那一行没写完：读得出的那一行仍给出结论，但记下 last_line_unparsed，因此不足以补位。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "SessionID": "ses-claude-0001",
+          "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"system\",\"subtype\":\"turn_duration\",\"timestamp\":\"2023-11-14T22:13:41Z\"}",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\""
+          ]
+        }
+      }
+    }
+  ]
+}
