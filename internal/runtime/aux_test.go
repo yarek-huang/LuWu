@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -106,64 +107,317 @@ func TestAuxDecisionWeightIsZero(t *testing.T) {
 	}
 }
 
-// 验收：辅助观测不冒充程序自报，也改不动已经有的说法。
-func TestApplyAuxAgentNeverOverridesAProgramReport(t *testing.T) {
-	now := time.Unix(1700000010, 0).UTC()
-	reported := AgentState{Status: AgentWorking, Source: "program_report", ReportedAt: now}
-	aux := AuxTurnReading{
-		CLI: AuxClaude, Status: AgentTurnDone, Basis: "system:turn_duration",
-		WrittenAt: now, ObservedAt: now,
+// auxTestInc 是一份要素齐全的实例标识，供合并用例复用。
+func auxTestInc(addr TerminalAddress) Incarnation {
+	return Incarnation{
+		CoreID: "core-1", CorePid: 100, HolderInstance: "holder-1", HolderPid: 200,
+		Address: addr, CreatedMs: 1700000000000, Pid: 4101,
 	}
+}
+
+// auxTestMerge 是一份身份齐全、可以真的写进去的合并请求。
+// 每个子测试只改一处，看那一处是否足以让合并被拒。
+func auxTestMerge(now time.Time) AuxAgentMerge {
+	inc := auxTestInc("t1")
+	return AuxAgentMerge{
+		Primary: AgentState{Status: AgentUnreported, Source: "runtime", ReportedAt: now},
+		Target: AuxTarget{
+			Record:    TerminalRecord{Address: "t1", State: TerminalLive},
+			Incarnate: inc, CLI: AuxClaude,
+		},
+		Link: AuxSessionLink{
+			CLI: AuxClaude, Address: "t1", SessionID: "ses-claude-0001",
+			Known: true, Basis: AuxBasisFolder, ObservedAt: now,
+		},
+		Turn: AuxTurnReading{
+			Address: "t1", CLI: AuxClaude, SessionID: "ses-claude-0001", Incarnate: inc,
+			Status: AgentTurnDone, Basis: "system:turn_duration",
+			WrittenAt: now, ObservedAt: now,
+		},
+	}
+}
+
+// 验收：辅助观测不冒充程序自报，也改不动已经有的说法。
+func TestAuxAgentMergeNeverOverridesAProgramReport(t *testing.T) {
+	now := time.Unix(1700000010, 0).UTC()
 
 	t.Run("a program report is left alone", func(t *testing.T) {
-		got := ApplyAuxAgent(reported, aux)
-		if got != reported {
-			t.Fatalf("叠加后变了: %+v, 原来是 %+v", got, reported)
+		m := auxTestMerge(now)
+		m.Primary = AgentState{Status: AgentWorking, Source: "program_report", ReportedAt: now}
+		got, ok := m.Apply()
+		if ok || got != m.Primary {
+			t.Fatalf("叠加后变了 (applied=%v): %+v, 原来是 %+v", ok, got, m.Primary)
 		}
 	})
 
 	t.Run("a human mark is left alone", func(t *testing.T) {
-		marked := AgentState{Status: AgentBlocked, Kind: "question", Source: "human_mark", ReportedAt: now}
-		if got := ApplyAuxAgent(marked, aux); got != marked {
-			t.Fatalf("标注被辅助观测改掉了: %+v", got)
+		m := auxTestMerge(now)
+		m.Primary = AgentState{Status: AgentBlocked, Kind: "question", Source: "human_mark", ReportedAt: now}
+		if got, ok := m.Apply(); ok || got != m.Primary {
+			t.Fatalf("标注被辅助观测改掉了 (applied=%v): %+v", ok, got)
 		}
 	})
 
 	t.Run("an unreported state is filled in with an aux source", func(t *testing.T) {
-		empty := AgentState{Status: AgentUnreported, Source: "runtime", ReportedAt: now}
-		got := ApplyAuxAgent(empty, aux)
+		m := auxTestMerge(now)
+		got, ok := m.Apply()
+		if !ok {
+			t.Fatal("身份齐全的合并应当写得进去")
+		}
 		if got.Status != AgentTurnDone {
 			t.Fatalf("状态 = %s, 想要 turn_done", got.Status)
 		}
-		if got.Source != AuxAgentSource {
+		if got.Source != AuxAgentSource || got.Source == "program_report" {
 			t.Fatalf("来源 = %q, 想要 %q：辅助观测不能冒充程序上报", got.Source, AuxAgentSource)
 		}
-		if got.Source == "program_report" {
-			t.Fatal("来源不能是 program_report")
-		}
-	})
-
-	t.Run("an unreadable aux reading changes nothing", func(t *testing.T) {
-		empty := AgentState{Status: AgentUnreported, Source: "runtime", ReportedAt: now}
-		if got := ApplyAuxAgent(empty, AuxTurnReading{Status: AgentUnreported}); got != empty {
-			t.Fatalf("读不出东西时不该改任何字段: %+v", got)
-		}
-	})
-
-	t.Run("stale stays stale", func(t *testing.T) {
-		stale := aux
-		stale.Stale = true
-		got := ApplyAuxAgent(AgentState{Status: AgentUnreported}, stale)
-		if !got.Stale {
-			t.Fatal("过期观测必须以 stale 交出，不能当成当前依据")
+		if got.Stale {
+			t.Fatal("写进去的观测不能是过期的")
 		}
 	})
 
 	t.Run("no transcript text is carried", func(t *testing.T) {
-		if st := aux.AgentState(); st.Message != "" {
+		if st := auxTestMerge(now).Turn.AgentState(); st.Message != "" {
 			t.Fatalf("Message = %q：辅助观测不回传任何正文", st.Message)
 		}
 	})
+}
+
+// 验收：陈旧、末行损坏与不可靠的证据都不补位，也绝不跨会话、跨终端、跨实例附加。
+func TestAuxAgentMergeRefusesUnreliableOrCrossedEvidence(t *testing.T) {
+	now := time.Unix(1700000010, 0).UTC()
+	cases := []struct {
+		name string
+		edit func(*AuxAgentMerge)
+	}{
+		{"an unreadable reading changes nothing", func(m *AuxAgentMerge) {
+			m.Turn.Status, m.Turn.Basis = AgentUnreported, ""
+		}},
+		{"a stale reading is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Stale = true
+			m.Turn.Reasons = []string{"observation_stale"}
+		}},
+		{"a truncated fragment is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Reasons = []string{"transcript_truncated"}
+		}},
+		{"a corrupt tail is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Reasons = []string{"last_line_unparsed", "line_not_json"}
+		}},
+		{"an over-limit fragment is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Reasons = []string{"transcript_lines_over_limit"}
+		}},
+		{"a reading from another session is not applied", func(m *AuxAgentMerge) {
+			m.Turn.SessionID = "ses-claude-0002"
+		}},
+		{"a reading with no session is not applied", func(m *AuxAgentMerge) { m.Turn.SessionID = "" }},
+		{"a reading from another terminal is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Address = "t2"
+		}},
+		{"a reading from another instance is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Incarnate.Pid = 4202
+		}},
+		{"a reading with no instance is not applied", func(m *AuxAgentMerge) {
+			m.Turn.Incarnate = Incarnation{}
+		}},
+		{"a reading from another CLI is not applied", func(m *AuxAgentMerge) {
+			m.Turn.CLI = AuxCodex
+		}},
+		{"an unknown association is not applied", func(m *AuxAgentMerge) {
+			m.Link.Known, m.Link.SessionID, m.Link.Basis = false, "", AuxBasisNone
+		}},
+		{"a stale association is not applied", func(m *AuxAgentMerge) { m.Link.Stale = true }},
+		{"an association for another terminal is not applied", func(m *AuxAgentMerge) {
+			m.Link.Address = "t2"
+		}},
+		{"a finished terminal is not applied", func(m *AuxAgentMerge) {
+			m.Target.Record.State = TerminalFinished
+		}},
+		{"an incomplete incarnation is not applied", func(m *AuxAgentMerge) {
+			m.Target.Incarnate.Pid = 0
+		}},
+		{"a program-confirmed session is not replaced", func(m *AuxAgentMerge) {
+			m.Target.ReportedSession = "ses-claude-0001"
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := auxTestMerge(now)
+			c.edit(&m)
+			if got, ok := m.Apply(); ok || got != m.Primary {
+				t.Fatalf("不该写进去，却写了: applied=%v 结果=%+v", ok, got)
+			}
+		})
+	}
+}
+
+// 验收：解析自己判规模。调用方给的输入没有上限时，越界就不解析、回未知。
+func TestAuxTranscriptBoundsAreSelfEnforced(t *testing.T) {
+	now := time.Unix(1700000010, 0).UTC()
+	line := `{"type":"system","subtype":"turn_duration","timestamp":"2023-11-14T22:13:41Z"}`
+	base := func(lines []string) AuxTurnInput {
+		return AuxTurnInput{ObservedAt: now, Transcript: AuxTranscript{
+			Address: "t1", CLI: AuxClaude, SessionID: "ses-claude-0001",
+			Incarnate: auxTestInc("t1"), Lines: lines, WrittenMs: 1700000010000,
+		}}
+	}
+
+	t.Run("too many lines is unknown", func(t *testing.T) {
+		lines := make([]string, AuxMaxTranscriptLines+1)
+		for i := range lines {
+			lines[i] = line
+		}
+		r := ReadAuxTurn(base(lines))
+		if r.Status != AgentUnreported {
+			t.Fatalf("越界了还给结论: %s", r.Status)
+		}
+		if !slices.Contains(r.Reasons, "transcript_lines_over_limit") {
+			t.Fatalf("依据里没有条目越界: %v", r.Reasons)
+		}
+		if r.Reliable() {
+			t.Fatal("越界的观测不可靠")
+		}
+	})
+
+	t.Run("an over-long line is unknown", func(t *testing.T) {
+		long := `{"type":"assistant","pad":"` + strings.Repeat("x", AuxMaxTranscriptLineBytes) + `"}`
+		r := ReadAuxTurn(base([]string{long}))
+		if r.Status != AgentUnreported || !slices.Contains(r.Reasons, "transcript_line_over_limit") {
+			t.Fatalf("行长越界应当回未知: %s %v", r.Status, r.Reasons)
+		}
+	})
+
+	t.Run("an over-total fragment is unknown", func(t *testing.T) {
+		pad := strings.Repeat("y", AuxMaxTranscriptLineBytes-128)
+		lines := make([]string, 0, AuxMaxTranscriptBytes/AuxMaxTranscriptLineBytes+2)
+		for i := 0; i <= AuxMaxTranscriptBytes/AuxMaxTranscriptLineBytes+1; i++ {
+			lines = append(lines, `{"type":"assistant","pad":"`+pad+`"}`)
+		}
+		r := ReadAuxTurn(base(lines))
+		if r.Status != AgentUnreported || !slices.Contains(r.Reasons, "transcript_bytes_over_limit") {
+			t.Fatalf("总量越界应当回未知: %s %v", r.Status, r.Reasons)
+		}
+	})
+
+	t.Run("a corrupt last line is read but not reliable", func(t *testing.T) {
+		r := ReadAuxTurn(base([]string{line, `{"type":"assistant","message":{"stop_rea`}))
+		if r.Status != AgentTurnDone {
+			t.Fatalf("读得出的那一行仍应给出结论: %s", r.Status)
+		}
+		if !slices.Contains(r.Reasons, "last_line_unparsed") {
+			t.Fatalf("没有记下末行损坏: %v", r.Reasons)
+		}
+		if r.Reliable() {
+			t.Fatal("末行损坏的观测不可靠，不能补位")
+		}
+	})
+
+	t.Run("a clean fragment is reliable", func(t *testing.T) {
+		r := ReadAuxTurn(base([]string{line}))
+		if !r.Reliable() {
+			t.Fatalf("干净片段应当可靠: %v", r.Reasons)
+		}
+		if r.SessionID != "ses-claude-0001" || !r.Incarnate.SameProcess(auxTestInc("t1")) {
+			t.Fatal("观测必须带出它自己的身份")
+		}
+	})
+
+	t.Run("a truncated fragment is not reliable", func(t *testing.T) {
+		in := base([]string{line})
+		in.Transcript.Truncated = true
+		if ReadAuxTurn(in).Reliable() {
+			t.Fatal("截断的片段不足以补位")
+		}
+	})
+}
+
+// 验收：会话文件片段也自己判规模，越界不解析。
+func TestAuxSnippetBoundsAreSelfEnforced(t *testing.T) {
+	if _, ok := auxFirstJSONObject(strings.Repeat("z", AuxMaxSnippetBytes+1)); ok {
+		t.Fatal("超长的会话片段不该被解析")
+	}
+	if _, _, _, _, _, ok := auxRolloutMeta(strings.Repeat("z", AuxMaxSnippetBytes+1)); ok {
+		t.Fatal("超长的 rollout 首行不该被解析")
+	}
+	now := time.Unix(1700000010, 0).UTC()
+	sample := AuxSample{
+		ObservedAt: now,
+		Targets: []AuxTarget{{
+			Record:    TerminalRecord{Address: "t1", State: TerminalLive, Cwd: "/proj/app"},
+			Incarnate: auxTestInc("t1"), CLI: AuxClaude,
+		}},
+		Procs: []AuxProcSample{{
+			Pid: 4101, StartedMs: 1700000000000, CLI: AuxClaude, Cwd: "/proj/app", Terminal: "t1",
+		}},
+		Claude: []AuxClaudeSession{{
+			ConfigDir: "/home/dev/.claude", Pid: 4101, MtimeMs: 1700000005000,
+			Text: strings.Repeat("z", AuxMaxSnippetBytes+1),
+		}},
+		Roots: []string{"/home/dev/.claude"},
+	}
+	for _, l := range AssociateSessions(sample) {
+		if l.Known {
+			t.Fatalf("片段越界却给出了会话: %+v", l)
+		}
+		if !slices.Contains(l.Reasons, "claude_session_text_over_limit") {
+			t.Fatalf("依据里没有片段越界: %v", l.Reasons)
+		}
+	}
+}
+
+// 验收：本包没有“无身份校验的公开合并入口”。导出的函数与方法就是下面这些，多一个都要先改这里。
+func TestAuxExportedSurfaceIsClosed(t *testing.T) {
+	want := []string{
+		"AuxAgentMerge.Apply", "AuxCLI.PiKind", "AuxSessionLink.AuxOnly",
+		"AuxTurnReading.AgentState", "AuxTurnReading.AuxOnly", "AuxTurnReading.Reliable",
+		"AssociateSessions", "ReadAuxTurn",
+	}
+	var got []string
+	for _, f := range auxParseFiles(t) {
+		for _, d := range f.Decls {
+			switch decl := d.(type) {
+			case *ast.FuncDecl:
+				if !decl.Name.IsExported() {
+					continue
+				}
+				name := decl.Name.Name
+				if decl.Recv != nil && len(decl.Recv.List) > 0 {
+					name = auxRecvTypeName(decl.Recv.List[0].Type) + "." + name
+				}
+				got = append(got, name)
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.IsExported() {
+						got = append(got, ts.Name.Name)
+					}
+				}
+			}
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	// 类型名单独比：它们不参与“合并入口”，但必须显式列出。
+	types := []string{"AuxAgentMerge", "AuxBasis", "AuxBounds", "AuxCLI", "AuxClaudeSession",
+		"AuxClock", "AuxPiFile", "AuxProcSample", "AuxRollout", "AuxSample", "AuxSessionLink",
+		"AuxTarget", "AuxTranscript", "AuxTurnInput", "AuxTurnReading"}
+	want = append(want, types...)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("导出的函数/类型与约定不一致：\n实际: %v\n期望: %v", got, want)
+	}
+	// 合并入口只能有一个，而且必须带身份（AuxAgentMerge.Apply）。
+	if slices.Contains(got, "ApplyAuxAgent") {
+		t.Fatal("ApplyAuxAgent 这种无身份校验的公开合并入口不得存在")
+	}
+}
+
+// auxRecvTypeName 取出接收者类型名（指针或值）。
+func auxRecvTypeName(expr ast.Expr) string {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if id, ok := expr.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
 }
 
 // auxGoldenCases 读出 golden 用例文件，供不变量测试复用。

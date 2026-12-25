@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -13,7 +14,9 @@ import (
 // 只有 AskUserQuestion 这类“自己在问人”的调用是例外。
 //
 // 边界：
-//   - 只吃样本：样本之外没有输入；片段有界，超界即截断，残行一律丢弃。
+//   - 只吃样本：样本之外没有输入。片段的行数、单行长度与总字节数都由本文件自己再判一次
+//     （见 AuxMaxTranscriptLines / AuxMaxTranscriptLineBytes / AuxMaxTranscriptBytes），
+//     越界就不解析、直接回未知 —— 不靠调用方自律。
 //   - 只出枚举：结论是状态取值与固定词汇的依据，不回传也不保留任何正文。
 //   - 只作展示：它写进 AgentState 时带 AuxAgentSource 来源，不是程序上报，也不是人工标记；
 //     它不产生进程事实，不参与派发、写权与验收，也永远不改变交付结论。
@@ -34,14 +37,49 @@ const (
 	auxSettledFreshMs = int64(10 * 60 * 1000)
 )
 
+// 辅助状态解析自己再判一次的规模上限。
+//
+// 调用方给有界是自律，不是保证：一份没有上限的片段足以把一次解析变成一次拒绝服务，
+// 而“样本之外没有输入”这条边界也就不成立了。所以条目数、单行长度与总字节数都在这里
+// 判第二遍，越界就不解析、直接回未知（见 auxTranscriptBound）。
+const (
+	// AuxMaxTranscriptLines 是一次辅助状态解析允许的最大行数。
+	AuxMaxTranscriptLines = 512
+	// AuxMaxTranscriptLineBytes 是单行允许的最大字节数。一行 JSONL 超过它，
+	// 要么不是这个 CLI 写的，要么是撕裂的一次写入。
+	AuxMaxTranscriptLineBytes = 32 * 1024
+	// AuxMaxTranscriptBytes 是整份片段允许的最大总字节数。
+	AuxMaxTranscriptBytes = 256 * 1024
+)
+
+// auxUnreliableReasons 是让一份观测不足以补位的固定词汇依据。
+//
+// 它们说的是同一件事：这份片段不足以证明“现在是什么状态”。越界、截断、末尾那一行
+// 读不出来、中间有读不出来的行 —— 每一条都可能正好藏着最新的那一行。
+var auxUnreliableReasons = []string{
+	"transcript_lines_over_limit",
+	"transcript_line_over_limit",
+	"transcript_bytes_over_limit",
+	"transcript_truncated",
+	"last_line_unparsed",
+	"line_not_json",
+}
+
 // AuxTranscript 是一份有界 transcript 片段。
 //
 // Lines 是按文件顺序的行。FirstLinePartial 为真时第一行是从文件中途读起的残行，
 // 必须丢弃：残行里的字段可能被截断成另一个值。
+//
+// 身份三件（Address、SessionID、Incarnate）必须由采集方一起给出：没有身份的观测
+// 读得出状态，却对不上任何一个终端或会话，因此不可能被写进 Agent 事实（见 AuxAgentMerge）。
 type AuxTranscript struct {
 	Address TerminalAddress
 	CLI     AuxCLI
-	Lines   []string
+	// SessionID 是这份 transcript 所属的会话；未知为空。空会话的观测不能补位。
+	SessionID string
+	// Incarnate 是采集这份 transcript 时那个终端的实例标识；未知为零值。
+	Incarnate Incarnation
+	Lines     []string
 	// FirstLinePartial 表示 Lines[0] 只是文件中某一行的后半段。
 	FirstLinePartial bool
 	// WrittenMs 是这份 transcript 的最后写入时间（节点时钟）；0 表示未知。
@@ -61,6 +99,10 @@ type AuxTurnInput struct {
 type AuxTurnReading struct {
 	Address TerminalAddress
 	CLI     AuxCLI
+	// SessionID 与 Incarnate 是这份观测的身份：它是在哪个终端的哪个实例、
+	// 哪一段会话里读出来的。补位时必须与主观测和已核实的关联三者一致。
+	SessionID string
+	Incarnate Incarnation
 	// Status 复用 AgentState 的状态取值；读不出来就是 AgentUnreported，不猜成 idle 或 done。
 	Status AgentStatus
 	// Kind 仅在等待人工时有值：目前只有 "question"（程序自己提了问）。
@@ -99,21 +141,95 @@ func (r AuxTurnReading) AgentState() AgentState {
 	return st
 }
 
-// ApplyAuxAgent 把辅助观测叠加到已有的 Agent 事实上，只用于“程序什么都没上报”的场合。
+// Reliable 报告这份观测是否足以补位到一份 unreported 的主观测。
 //
-// 规则：
-//   - 已经有一个非 unreported 的主观测（程序自报或人工标记）时，它一个字段都不改；
-//   - 辅助观测自己读不出状态时，原样返回主观测；
-//   - 叠加结果带 AuxAgentSource 来源并如实保留 Stale；
-//   - 它不接收也不返回进程事实或交付结论，因此不可能改变派发、写权与验收。
-func ApplyAuxAgent(primary AgentState, aux AuxTurnReading) AgentState {
-	if primary.Status != AgentUnreported {
-		return primary
+// 它说的是“可以拿来填”，不是“可信证明”：来源仍是 AuxAgentSource，决策权重仍是 0。
+// 过期、读不出状态、截断、越界、末尾那一行读不出来或中间有读不出来的行，都不补位 ——
+// 每一条都可能正好把最新的那一行丢在看不见的地方，宁可界面上继续显示未知。
+func (r AuxTurnReading) Reliable() bool {
+	if r.Stale || r.Status == AgentUnreported {
+		return false
 	}
-	if aux.Status == AgentUnreported {
-		return primary
+	return !slices.ContainsFunc(r.Reasons, func(why string) bool {
+		return slices.Contains(auxUnreliableReasons, why)
+	})
+}
+
+// AuxAgentMerge 是一次“把辅助观测写进 Agent 事实”的请求。
+//
+// 它是本包唯一被允许改 Agent 事实的入口，而且必须三样齐全：主观测、主观测所属的终端
+// （地址 + 实例标识 + 已确认会话），以及一条**已核实**的会话关联与从那条会话读出的
+// 本轮观测。三处身份必须两两一致，否则一个字段都不写 —— 这就是“不串台”：一段会话的
+// transcript 不可能把结论写给另一个终端、另一个实例或另一段会话。
+//
+// 没有“只给主观测和观测”的公开合并入口：没有身份校验的合并就是串台本身。
+type AuxAgentMerge struct {
+	// Primary 是运行时已有的主观测：程序自报、人工标注，或两者都没有时的 unreported。
+	Primary AgentState
+	// Target 是主观测所属的终端：地址、实例标识与已由钩子/运行时确认的会话。
+	Target AuxTarget
+	// Link 是已经核实过的会话关联（AssociateSessions 的结论，或由钩子确认的会话）。
+	Link AuxSessionLink
+	// Turn 是从那条会话的 transcript 里读出的本轮观测。
+	Turn AuxTurnReading
+}
+
+// Apply 返回叠加后的 Agent 事实，以及是否真的写了。
+//
+// 不写的情况（都原样返回 Primary，第二个返回值为 false）：
+//   - 主观测不是 unreported：程序自报与人工标注优先，辅助观测一个字段都不改；
+//   - 主观测的身份不齐：地址缺失、实例要素不全、终端已结束、或程序已经给过会话；
+//   - 会话关联不是已知的、过期的、或不是这个终端 / 这个 CLI 的；
+//   - 本轮观测不是同一条关联、同一个终端、同一个实例、同一段会话读出来的；
+//   - 本轮观测不可靠（见 Reliable）：过期、读不出状态、截断、越界或末行损坏。
+//
+// 写出的结果来源恒为 AuxAgentSource 且 Stale 恒为假：过期观测进不来，也就不会
+// 有一条“当前的”结论其实来自一份旧观测。它不接收也不返回进程事实或交付结论。
+func (m AuxAgentMerge) Apply() (AgentState, bool) {
+	if m.Primary.Status != AgentUnreported {
+		return m.Primary, false
 	}
-	return aux.AgentState()
+	if !m.sameTerminal() {
+		return m.Primary, false
+	}
+	if !m.Turn.Reliable() {
+		return m.Primary, false
+	}
+	st := m.Turn.AgentState()
+	st.Stale = false
+	return st, true
+}
+
+// sameTerminal 报告关联与本轮观测是否确实出自主观测那一个终端的同一个实例、同一段会话。
+func (m AuxAgentMerge) sameTerminal() bool {
+	t := m.Target
+	if t.Record.Address == "" || t.Record.State == TerminalFinished {
+		return false
+	}
+	if !t.Incarnate.Complete() {
+		return false
+	}
+	// 程序或运行时已经确认过会话：辅助观测只补位，不顶替，也不并排再来一份。
+	if t.ReportedSession != "" {
+		return false
+	}
+	if !m.Link.Known || m.Link.Stale || m.Link.SessionID == "" || m.Link.Basis == AuxBasisNone {
+		return false
+	}
+	if m.Link.Address != t.Record.Address {
+		return false
+	}
+	if m.Link.CLI == "" || m.Link.CLI != m.Turn.CLI {
+		return false
+	}
+	if m.Turn.Address != m.Link.Address {
+		return false
+	}
+	// 会话与实例都要对得上：这是“不跨会话附加”那一条。
+	if m.Turn.SessionID == "" || m.Turn.SessionID != m.Link.SessionID {
+		return false
+	}
+	return m.Turn.Incarnate.SameProcess(t.Incarnate)
 }
 
 // ReadAuxTurn 从有界 transcript 片段里读出本轮状态。
@@ -121,10 +237,16 @@ func ReadAuxTurn(in AuxTurnInput) AuxTurnReading {
 	tr := in.Transcript
 	out := AuxTurnReading{
 		Address: tr.Address, CLI: tr.CLI,
+		SessionID: tr.SessionID, Incarnate: tr.Incarnate,
 		Status: AgentUnreported, ObservedAt: in.ObservedAt,
 	}
 	rs := &auxReasonSet{}
-	lines := auxUsableLines(tr, rs)
+	lines, ok := auxUsableLines(tr, rs)
+	if !ok {
+		// 越界：整份片段不解析。读不出来的状态就是未知，不猜一个。
+		out.Reasons = rs.list()
+		return out
+	}
 
 	var reading *auxLineReading
 	switch {
@@ -178,27 +300,64 @@ type auxLineReading struct {
 	reasons     []string
 }
 
+// auxTranscriptBound 报告片段是否越过了规模上限。
+//
+// 越界时不解析：一份没有上限的片段足以把一次解析变成一次拒绝服务，而“样本之外没有
+// 输入”这条边界也就不成立了。调用方给了有界样本是自律，这里再判一次是保证。
+func auxTranscriptBound(tr AuxTranscript) (string, bool) {
+	if len(tr.Lines) > AuxMaxTranscriptLines {
+		return "transcript_lines_over_limit", true
+	}
+	total := 0
+	for _, raw := range tr.Lines {
+		if len(raw) > AuxMaxTranscriptLineBytes {
+			return "transcript_line_over_limit", true
+		}
+		total += len(raw)
+		if total > AuxMaxTranscriptBytes {
+			return "transcript_bytes_over_limit", true
+		}
+	}
+	return "", false
+}
+
 // auxUsableLines 过滤片段：残行与空行丢掉，非 JSON 对象行进不了结论。
-func auxUsableLines(tr AuxTranscript, rs *auxReasonSet) []map[string]any {
+//
+// 返回 false 表示片段越过了规模上限，整份不参与结论（见 auxTranscriptBound）。
+// 末尾那一条非空行没读成时记下 last_line_unparsed：最新的状态可能正丢在那一行里，
+// 因此这份观测不足以补位（见 AuxTurnReading.Reliable）。
+func auxUsableLines(tr AuxTranscript, rs *auxReasonSet) ([]map[string]any, bool) {
+	if why, over := auxTranscriptBound(tr); over {
+		rs.add(why)
+		return nil, false
+	}
 	lines := tr.Lines
 	if tr.FirstLinePartial && len(lines) > 0 {
 		lines = lines[1:]
 		rs.add("first_line_partial")
 	}
 	out := make([]map[string]any, 0, len(lines))
+	// tailOK 记最后一条非空行有没有读成；还没遇到非空行时为真（空片段不算末尾损坏）。
+	tailOK, sawLine := true, false
 	for _, raw := range lines {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
+		sawLine = true
 		obj, ok := auxDecodeObject(s)
 		if !ok {
 			rs.add("line_not_json")
+			tailOK = false
 			continue
 		}
 		out = append(out, obj)
+		tailOK = true
 	}
-	return out
+	if sawLine && !tailOK {
+		rs.add("last_line_unparsed")
+	}
+	return out, true
 }
 
 // auxLineMs 读出这一行自带的时间（节点时钟毫秒）；没有或不认识就返回 0。

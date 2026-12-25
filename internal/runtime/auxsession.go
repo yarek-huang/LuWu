@@ -74,6 +74,22 @@ const AuxDecisionWeight = 0
 // 采集方必须自律；超过上限的样本按“被截断”处理，唯一性结论一律退回未知。
 const AuxMaxSampleEntries = 256
 
+// AuxMaxSnippetBytes 是单个会话文件片段允许的最大字节数：Claude 的 AuxClaudeSession.Text
+// 与 Codex 的 AuxRollout.Head 都算在内。
+//
+// 它和第二遍规模检查一样，是给“调用方自律”上的第二道闩：超过上限的片段一律不解析，
+// 结论退回未知 —— 一份没有上限的字符串不该被解析成结论。
+const AuxMaxSnippetBytes = 64 * 1024
+
+// AuxMaxProcFiles 是一个进程样本里打开文件清单与命令行各自的条目上限。
+// 越界的进程样本不参与关联（它已经不是一次有界采样）。
+const AuxMaxProcFiles = 64
+
+// auxProcOverLimit 报告一个进程样本的打开文件或命令行条目是否越界。
+func auxProcOverLimit(p AuxProcSample) bool {
+	return len(p.OpenFiles) > AuxMaxProcFiles || len(p.Argv) > AuxMaxProcFiles
+}
+
 // 会话关联用的时间窗（节点时钟，毫秒）。它们是行为参数，不是可信证明。
 const (
 	// auxStartSlackMs 是会话文件名字里的开始时刻与进程启动时间之间允许的抖动：
@@ -276,6 +292,14 @@ func newAuxEnv(s AuxSample) auxEnv {
 		e.truncated = true
 		e.truncationReasons = append(e.truncationReasons, "entry_bound_exceeded")
 	}
+	for _, p := range s.Procs {
+		if auxProcOverLimit(p) {
+			// 越界的进程样本被丢掉，样本因此不再是完整的一次采样。
+			e.truncated = true
+			e.truncationReasons = append(e.truncationReasons, "proc_list_over_limit")
+			break
+		}
+	}
 	return e
 }
 
@@ -365,7 +389,13 @@ func (e auxEnv) realOf(p string) string {
 //
 // Claude 的会话文件被原地重写时，短版本会盖在长版本上，尾部留着上一条的残余，
 // 直接解析会失败；那不代表没有会话，只代表这是撕裂的一次写入。
+//
+// 超过 AuxMaxSnippetBytes 的片段一律不解析：这条上限在这里再判一次，
+// 因此任何调用点都不可能把一份没有上限的字符串喂进解析器。
 func auxFirstJSONObject(text string) (map[string]any, bool) {
+	if len(text) > AuxMaxSnippetBytes {
+		return nil, false
+	}
 	if obj, ok := auxDecodeObject(text); ok {
 		return obj, true
 	}
@@ -516,10 +546,13 @@ func (w *auxWorld) note(addr TerminalAddress, reasons ...string) {
 	}
 }
 
-// procsOf 返回与某个终端有关、且属于该 CLI 的进程样本。
+// procsOf 返回与某个终端有关、且属于该 CLI 的进程样本。越界的样本不参与。
 func (w *auxWorld) procsOf(addr TerminalAddress, cli AuxCLI) []AuxProcSample {
 	var out []AuxProcSample
 	for _, p := range w.procs {
+		if auxProcOverLimit(p) {
+			continue
+		}
 		if p.Terminal != "" && p.Terminal == addr && p.CLI == cli {
 			out = append(out, p)
 		}
@@ -528,10 +561,14 @@ func (w *auxWorld) procsOf(addr TerminalAddress, cli AuxCLI) []AuxProcSample {
 }
 
 // procByPID 返回该 pid 的进程样本。两个样本同 pid 说明采样自相矛盾，返回 false。
+// 越界的样本不参与：它不是一次有界采样。
 func (w *auxWorld) procByPID(pid int) (AuxProcSample, bool) {
 	var found AuxProcSample
 	n := 0
 	for _, p := range w.procs {
+		if auxProcOverLimit(p) {
+			continue
+		}
 		if p.Pid == pid {
 			found = p
 			n++
@@ -684,6 +721,7 @@ func (w *auxWorld) claudeFactList() ([]auxClaudeFact, []string) {
 // collectClaudeFacts 把样本里的 `<config>/sessions/<pid>.json` 收成可信的 live 会话。
 //
 // 丢掉的情况（都记成固定词汇的原因）：
+//   - 片段超过 AuxMaxSnippetBytes：不解析，回未知；
 //   - 文件撕裂到读不出对象，或取到的标识/目录不合形态；
 //   - 该 pid 没有对应的一份 claude 进程样本：文件是残留的，不是现在跑着的；
 //   - 进程启动时间未知：无法排除 pid 重用（同一 pid 换了另一个进程）；
@@ -694,6 +732,11 @@ func (w *auxWorld) collectClaudeFacts() ([]auxClaudeFact, []string) {
 	byPid := map[int]map[string]bool{}
 	var out []auxClaudeFact
 	for _, f := range w.sample.Claude {
+		if len(f.Text) > AuxMaxSnippetBytes {
+			// 片段越界：不解析。解析器不靠调用方自律。
+			rs.add("claude_session_text_over_limit")
+			continue
+		}
 		obj, ok := auxFirstJSONObject(f.Text)
 		if !ok {
 			rs.add("claude_session_unparsable")
@@ -869,7 +912,11 @@ func (w *auxWorld) rolloutFactList() ([]auxRolloutFact, []string) {
 }
 
 // auxRolloutMeta 解析 rollout 的首行（session_meta）。
+// 超过 AuxMaxSnippetBytes 的片段不解析：上限在这里再判一次，不靠调用方自律。
 func auxRolloutMeta(head string) (id, cwd string, started int64, side, exec, ok bool) {
+	if len(head) > AuxMaxSnippetBytes {
+		return "", "", 0, false, false, false
+	}
 	line, whole := auxFirstLine(head)
 	if !whole {
 		return "", "", 0, false, false, false
@@ -952,14 +999,19 @@ func isRolloutPath(p string) bool {
 
 // collectCodexFacts 收集样本里可信的 rollout。
 //
-// 丢掉的情况：首行还没写完、首行不是 session_meta、路径不在完整枚举过的目录下、
-// 是旁路线程（子会话）或 `codex exec` 的线程。
+// 丢掉的情况：片段超过 AuxMaxSnippetBytes（不解析）、首行还没写完、首行不是 session_meta、
+// 路径不在完整枚举过的目录下、是旁路线程（子会话）或 `codex exec` 的线程。
 func (w *auxWorld) collectCodexFacts() ([]auxRolloutFact, []string) {
 	rs := &auxReasonSet{}
 	var out []auxRolloutFact
 	for _, r := range w.sample.Rollouts {
 		if !isRolloutPath(r.Path) {
 			rs.add("rollout_unparsable_path")
+			continue
+		}
+		if len(r.Head) > AuxMaxSnippetBytes {
+			// 首行片段越界：不解析。解析器不靠调用方自律。
+			rs.add("rollout_head_over_limit")
 			continue
 		}
 		if len(w.env.roots) > 0 && !w.env.underRoot(r.Path) {

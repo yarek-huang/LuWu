@@ -998,6 +998,21 @@
           ]
         }
       }
+    },
+    {
+      "name": "turn_last_line_unparsed_is_not_reliable",
+      "note": "末尾那一行没写完：读得出的那一行仍给出结论，但记下 last_line_unparsed，因此不足以补位。",
+      "turn": {
+        "ObservedAt": "2023-11-14T22:14:00Z",
+        "Transcript": {
+          "Address": "t1", "CLI": "claude", "SessionID": "ses-claude-0001",
+          "WrittenMs": 1700000010000,
+          "Lines": [
+            "{\"type\":\"system\",\"subtype\":\"turn_duration\",\"timestamp\":\"2023-11-14T22:13:41Z\"}",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\""
+          ]
+        }
+      }
     }
   ]
 }
