@@ -3,6 +3,14 @@
 // 它只做三件事：把服务端消息变成按序的字节交给调用者、把消费结果变成
 // consumed、把用户输入按当前控制 epoch 送出去。断线后重新连接拿的是一次新的
 // 重绘，旧连接里没确认的字节和没送出的输入都不重放。
+//
+// 获取连接（取票 → 打开 socket → 收到 attached）有总时长上限：一次尝试只有一只
+// 计时钟，超时不自动重试也不自动重连，只给一句可读的错误，重试要用户再显式点
+// 一次。附加成功的那一刻计时钟就停了——安静的终端（很久没有输出）不是超时。
+//
+// 每一次尝试有代号 attempt，每一次附加有代号 epoch：旧尝试迟到的票据、旧 socket
+// 的消息与关闭事件、旧附件的 xterm 写入回调，都因为代号过期而被丢掉。于是一次
+// 尝试只会通知一次结束，也没有谁会把断线前的字节或输入重放一遍。
 
 import {
   decodeBase64,
@@ -27,6 +35,9 @@ import {
   type ControlState,
   type ServerMessage,
 } from "./protocol";
+
+/** attachTimeoutMs 是一次连接从取票到收到附加确认的总上限（默认 10 秒）。 */
+export const attachTimeoutMs = 10_000;
 
 /** SocketLike 是 WebSocket 的最小面，测试可换成假实现。 */
 export type SocketLike = {
@@ -65,7 +76,16 @@ export type ConnectionConfig = {
   /** 当前终端是否确认过自动答复能力；未确认时自动回复不转发。 */
   automaticInput?: () => boolean;
   initialCredit?: number;
+  /** 取票到附加的总上限；不给就用 attachTimeoutMs。 */
+  attachTimeoutMs?: number;
 };
+
+/**
+ * EndNote 是一次尝试结束时唯一的通知内容：要么是一次拒绝（超时、取票失败、
+ * socket 出错），要么是一次断开。两者不会同时发生——先到的那一个收尾，之后
+ * 同一尝试的其他事件都因为代号过期而被丢掉。
+ */
+type EndNote = { closed: string } | { code: string; message: string };
 
 export class TerminalConnection {
   private socket: SocketLike | null = null;
@@ -76,6 +96,14 @@ export class TerminalConnection {
   private autoInput = false;
   /** 额度不够时先挂起的那一帧：等 xterm 确认后再写，不丢也不越界。 */
   private pendingFrame: ServerMessage | null = null;
+
+  /** attempt 是「这一次获取连接」的代号：换一次就 +1，旧尝试的回调一律作废。 */
+  private attempt = 0;
+  /** epoch 是「这一次附加」的代号：渲染回调拿着它，附加换了它就不作数。 */
+  private epoch = 0;
+  /** 等附加的计时钟；附加一到就停，安静终端不会被它判成超时。 */
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
+  private attached = false;
 
   constructor(
     private readonly cfg: ConnectionConfig,
@@ -97,43 +125,180 @@ export class TerminalConnection {
     return this.status;
   }
 
-  /** connect 取票并打开连接。每次重连都是一次全新附加，从只读开始。 */
+  /** attachEpoch 是当前附件的代号：调用者写 xterm 之前取，回调里带回来确认。 */
+  get attachEpoch(): number {
+    return this.epoch;
+  }
+
+  /** isAttached 表示这一次尝试已经收到过 attached——安静不等于没连上。 */
+  get isAttached(): boolean {
+    return this.attached;
+  }
+
+  /**
+   * connect 取票并打开连接。每次重连都是一次全新附加，从只读开始。
+   *
+   * 它不抛出：失败、超时、socket 出错都经 onRefusal 报告一次并把状态转成
+   * closed。重试只由调用者显式再调一次 connect——这里不自动重连，也不重放。
+   */
   async connect(): Promise<void> {
-    this.setStatus("connecting");
-    this.output.reset();
-    const ticket = await this.cfg.ticketFetcher();
-    if (!ticket.ticket) throw new Error("服务端没有返回一次性票据");
-    const url = this.cfg.wsUrlBuilder(
-      `${ticket.path}${ticket.path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket.ticket)}` +
-        `&connection_id=${encodeURIComponent(this.cfg.connectionId)}`,
-    );
-    const socket = this.cfg.socketFactory(url);
-    this.socket = socket;
-    socket.onmessage = (ev) => this.handleMessage(ev.data);
-    socket.onclose = () => {
-      this.setStatus("closed");
-      // 断线即撤销写权：重新连接后必须重新接管。
-      this.control = { ...this.control, writable: false, controlEpoch: 0 };
-      this.handlers.onControl(this.control);
-      this.handlers.onClosed("disconnected");
-    };
-    socket.onerror = () => {
-      this.handlers.onRefusal("socket_error", "终端连接出错");
-    };
+    const attempt = this.beginAttempt();
+    try {
+      const ticket = await this.cfg.ticketFetcher();
+      // 迟到的票据：这期间可能已经断开、换了会话或又重连了一次，票不作数。
+      if (attempt !== this.attempt) return;
+      if (!ticket.ticket) {
+        this.endAttempt(attempt, { code: "no_ticket", message: "服务端没有返回一次性票据" });
+        return;
+      }
+      const url = this.cfg.wsUrlBuilder(
+        `${ticket.path}${ticket.path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket.ticket)}` +
+          `&connection_id=${encodeURIComponent(this.cfg.connectionId)}`,
+      );
+      this.openSocket(attempt, url);
+    } catch (err) {
+      // 取票失败（网络、401、被服务端拒绝）同样只在这次尝试还新鲜时报告一次。
+      this.endAttempt(attempt, { code: "ticket_failed", message: `取票失败：${describe(err)}` });
+    }
   }
 
   /** disconnect 主动断开；不保留未确认的输出，也不保留输入权。 */
   disconnect(): void {
-    this.socket?.close();
-    this.socket = null;
+    // 调用者自己要断开：作废这一次尝试并收好 socket，但不再发一条「结束」通知——
+    // 是调用者自己关的，界面不需要被告知两遍；也不自动重连。
+    this.attempt += 1;
+    this.stopWatchdog();
+    this.detachSocket();
+    this.attached = false;
+    this.epoch += 1;
+    this.pendingFrame = null;
+    this.revokeControl();
+    this.setStatus("closed");
   }
 
+  /** beginAttempt 丢掉上一次尝试的 socket 与计时钟，开一次新的尝试。 */
+  private beginAttempt(): number {
+    this.stopWatchdog();
+    this.detachSocket();
+    this.pendingFrame = null;
+    this.attached = false;
+    this.output.reset();
+    // 重连从只读开始：上一次的写权与旧 epoch 不带过来。
+    this.revokeControl();
+    this.attempt += 1;
+    // 旧附件的渲染回调立刻作废，不再碰这一轮的 credit。
+    this.epoch += 1;
+    this.setStatus("connecting");
+    this.startWatchdog(this.attempt);
+    return this.attempt;
+  }
+
+  /**
+   * startWatchdog 起一只计时钟，覆盖取票、打开 socket 与等 attached 的**总**时长：
+   * 三个阶段的时限不各自重算，否则总等待就没有上限。
+   */
+  private startWatchdog(attempt: number): void {
+    this.stopWatchdog();
+    const limit = this.cfg.attachTimeoutMs ?? attachTimeoutMs;
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null;
+      // 已经附加、已经收尾或已经开了新的一次连接：这都不是超时。
+      if (attempt !== this.attempt || this.attached) return;
+      this.endAttempt(attempt, {
+        code: "attach_timeout",
+        message:
+          `连接超时：${describeWait(limit)}内没有完成取票、打开连接与附加。` +
+          "可以点「重新连接」手动再试一次；重连从只读开始，不重放之前的输出与输入。",
+      });
+    }, limit);
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdog === null) return;
+    clearTimeout(this.watchdog);
+    this.watchdog = null;
+  }
+
+  /**
+   * detachSocket 先摘回调再关：这次关闭是清理，不是状态事件。回调摘掉之后，
+   * 浏览器已经排队的旧事件也落不到这里。
+   */
+  private detachSocket(): void {
+    const socket = this.socket;
+    this.socket = null;
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    try {
+      socket.close();
+    } catch {
+      // 已经关掉或从未连上：关闭失败不影响状态。
+    }
+  }
+
+  private openSocket(attempt: number, url: string): void {
+    let socket: SocketLike;
+    try {
+      socket = this.cfg.socketFactory(url);
+    } catch (err) {
+      this.endAttempt(attempt, { code: "socket_failed", message: `无法打开终端连接：${describe(err)}` });
+      return;
+    }
+    this.socket = socket;
+    socket.onmessage = (ev) => {
+      if (!this.isCurrent(attempt, socket)) return;
+      this.handleMessage(ev.data, attempt);
+    };
+    socket.onclose = () => {
+      if (!this.isCurrent(attempt, socket)) return;
+      this.endAttempt(attempt, { closed: "disconnected" });
+    };
+    socket.onerror = () => {
+      if (!this.isCurrent(attempt, socket)) return;
+      this.endAttempt(attempt, { code: "socket_error", message: "终端连接出错" });
+    };
+  }
+
+  /** isCurrent 回答一个回调还能不能作数：尝试代号与 socket 都得是当前那一个。 */
+  private isCurrent(attempt: number, socket: SocketLike): boolean {
+    return attempt === this.attempt && socket === this.socket;
+  }
+
+  /**
+   * endAttempt 收尾一次尝试：作废它的迟到事件、停表、关 socket、撤写权，并且
+   * **只通知一次**。同一尝试之后到的 close/error/超时都因为代号过期而沉默。
+   */
+  private endAttempt(attempt: number, note: EndNote): void {
+    if (attempt !== this.attempt) return;
+    this.attempt += 1;
+    this.stopWatchdog();
+    this.detachSocket();
+    this.attached = false;
+    this.epoch += 1;
+    this.pendingFrame = null;
+    this.revokeControl();
+    this.setStatus("closed");
+    if ("closed" in note) this.handlers.onClosed(note.closed);
+    else this.handlers.onRefusal(note.code, note.message);
+  }
+
+  /** revokeControl 断线或重连即撤销写权：重新连接后必须重新接管。 */
+  private revokeControl(): void {
+    if (!this.control.writable && this.control.controlEpoch === 0) return;
+    this.control = { ...this.control, writable: false, controlEpoch: 0 };
+    this.handlers.onControl(this.control);
+  }
+
+  /** setStatus 只在状态真的变了才通知：界面不会被同一条状态反复刷新。 */
   private setStatus(status: ConnectionStatus): void {
+    if (this.status === status) return;
     this.status = status;
     this.handlers.onStatus(status);
   }
 
-  private handleMessage(raw: string): void {
+  private handleMessage(raw: string, attempt: number): void {
     let msg: ServerMessage;
     try {
       msg = JSON.parse(raw) as ServerMessage;
@@ -143,6 +308,9 @@ export class TerminalConnection {
     }
     switch (msg.type) {
       case MsgAttached: {
+        // 新的附加从这里开始：计时钟停表，之后安静多久都不是超时。
+        this.attached = true;
+        this.stopWatchdog();
         // 新附加一定从只读开始：服务端不会把上一窗口的输入权继承过来。
         const credit = msg.credit_bytes ?? this.cfg.initialCredit ?? 256 * 1024;
         this.credit.reset(credit);
@@ -201,8 +369,7 @@ export class TerminalConnection {
         if (msg.facts) this.handlers.onFacts(msg.facts);
         break;
       case MsgClose:
-        this.setStatus("closed");
-        this.handlers.onClosed(msg.reason ?? "closed");
+        this.endAttempt(attempt, { closed: msg.reason ?? "closed" });
         break;
       case MsgError:
         this.handlers.onRefusal(msg.code ?? "denied", msg.message ?? "被拒绝");
@@ -233,14 +400,19 @@ export class TerminalConnection {
     this.pendingFrame = null;
     this.output.reset();
     this.disconnect();
+    // connect 不抛出：取票失败会在它自己的那一次尝试里报告。
     void this.connect();
   }
 
   /**
    * ackConsumed 在 xterm.write 的回调里调用，把已写入的字节数确认为 consumed。
    * 只有确认过的字节才换回新的 credit。
+   *
+   * epoch 是写 xterm 之前取的附件代号：回调来得晚（附加已经换了一轮）就一律
+   * 不记账、不确认——那一批字节属于已经作废的附加。
    */
-  ackConsumed(bytes: number): void {
+  ackConsumed(bytes: number, epoch: number = this.epoch): void {
+    if (epoch !== this.epoch) return;
     const n = this.credit.ack(bytes);
     if (n <= 0) return;
     this.output.noteConsumed(n);
@@ -338,7 +510,23 @@ export class TerminalConnection {
   }
 
   private send(msg: ClientMessage): void {
+    // 没有附加成功的连接不送任何一帧：既不会重放，也不会发给已经作废的 socket。
+    if (!this.attached) return;
     if (!this.socket || this.socket.readyState !== 1) return;
     this.socket.send(JSON.stringify(msg));
   }
+}
+
+/** describe 把取票或 socket 的错误说成一句用户能懂的话。 */
+function describe(err: unknown): string {
+  const failure = err as { error?: { message?: string; code?: string }; message?: string };
+  if (failure?.error?.message) return `${failure.error.message}（${failure.error.code ?? ""}）`;
+  if (failure?.message) return failure.message;
+  return String(err);
+}
+
+/** describeWait 把上限说成「10 秒」这样的可读形式。 */
+function describeWait(ms: number): string {
+  if (ms >= 1000) return `${Math.round(ms / 100) / 10} 秒`;
+  return `${ms} 毫秒`;
 }
