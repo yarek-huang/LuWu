@@ -11,6 +11,9 @@
 // 每一次尝试有代号 attempt，每一次附加有代号 epoch：旧尝试迟到的票据、旧 socket
 // 的消息与关闭事件、旧附件的 xterm 写入回调，都因为代号过期而被丢掉。于是一次
 // 尝试只会通知一次结束，也没有谁会把断线前的字节或输入重放一遍。
+//
+// 还在等的取票请求不是「回来再丢」而是**真的取消**：每次尝试有一个 AbortController，
+// 到上限、断开或换了尝试就 abort，票据请求本身随之作废。
 
 import {
   decodeBase64,
@@ -68,8 +71,14 @@ export type ConnectionStatus = "connecting" | "attached" | "read_only" | "writab
 export type ConnectionConfig = {
   sessionId: string;
   connectionId: string;
-  /** ticketFetcher 走已有的票据接口，拿到一次性 ticket。 */
-  ticketFetcher: () => Promise<{ ticket?: string; path: string }>;
+  /**
+   * ticketFetcher 走已有的票据接口，拿到一次性 ticket。
+   *
+   * signal 是这一次尝试的取消信道：等不到票时（到上限、断开、又换了一次连接）
+   * 会 abort 它。实现应当把它交给 fetch——真的把请求取消掉，而不是把结果拿回来
+   * 再丢掉。不接受参数的实现照样能用，只是取消不到底。
+   */
+  ticketFetcher: (signal: AbortSignal) => Promise<{ ticket?: string; path: string }>;
   wsUrlBuilder: (path: string) => string;
   socketFactory: (url: string) => SocketLike;
   now: () => number;
@@ -103,6 +112,8 @@ export class TerminalConnection {
   private epoch = 0;
   /** 等附加的计时钟；附加一到就停，安静终端不会被它判成超时。 */
   private watchdog: ReturnType<typeof setTimeout> | null = null;
+  /** ticketAbort 是这一次尝试的取票取消器：尝试一结束就 abort，别让请求悬着。 */
+  private ticketAbort: AbortController | null = null;
   private attached = false;
 
   constructor(
@@ -142,9 +153,9 @@ export class TerminalConnection {
    * closed。重试只由调用者显式再调一次 connect——这里不自动重连，也不重放。
    */
   async connect(): Promise<void> {
-    const attempt = this.beginAttempt();
+    const { attempt, signal } = this.beginAttempt();
     try {
-      const ticket = await this.cfg.ticketFetcher();
+      const ticket = await this.cfg.ticketFetcher(signal);
       // 迟到的票据：这期间可能已经断开、换了会话或又重连了一次，票不作数。
       if (attempt !== this.attempt) return;
       if (!ticket.ticket) {
@@ -157,6 +168,9 @@ export class TerminalConnection {
       );
       this.openSocket(attempt, url);
     } catch (err) {
+      // 这一次尝试已经作废（超时、断开、又重连了一次）才失败的取票，不补报：
+      // 收尾的那一件事已经通知过了；取消只是把请求收好。
+      if (attempt !== this.attempt || signal.aborted) return;
       // 取票失败（网络、401、被服务端拒绝）同样只在这次尝试还新鲜时报告一次。
       this.endAttempt(attempt, { code: "ticket_failed", message: `取票失败：${describe(err)}` });
     }
@@ -168,6 +182,7 @@ export class TerminalConnection {
     // 是调用者自己关的，界面不需要被告知两遍；也不自动重连。
     this.attempt += 1;
     this.stopWatchdog();
+    this.abortTicket();
     this.detachSocket();
     this.attached = false;
     this.epoch += 1;
@@ -177,8 +192,10 @@ export class TerminalConnection {
   }
 
   /** beginAttempt 丢掉上一次尝试的 socket 与计时钟，开一次新的尝试。 */
-  private beginAttempt(): number {
+  private beginAttempt(): { attempt: number; signal: AbortSignal } {
     this.stopWatchdog();
+    // 上一次尝试还在等的票已经没人要了：取消它，而不是让请求继续挂着。
+    this.abortTicket();
     this.detachSocket();
     this.pendingFrame = null;
     this.attached = false;
@@ -188,9 +205,22 @@ export class TerminalConnection {
     this.attempt += 1;
     // 旧附件的渲染回调立刻作废，不再碰这一轮的 credit。
     this.epoch += 1;
+    const controller = new AbortController();
+    this.ticketAbort = controller;
     this.setStatus("connecting");
     this.startWatchdog(this.attempt);
-    return this.attempt;
+    return { attempt: this.attempt, signal: controller.signal };
+  }
+
+  /**
+   * abortTicket 取消这一次尝试还在等的取票请求。到上限、断开或换了尝试时调用：
+   * 取消的是请求本身，不只是把回来的结果丢掉。
+   */
+  private abortTicket(): void {
+    const controller = this.ticketAbort;
+    this.ticketAbort = null;
+    if (!controller || controller.signal.aborted) return;
+    controller.abort();
   }
 
   /**
@@ -274,6 +304,8 @@ export class TerminalConnection {
     if (attempt !== this.attempt) return;
     this.attempt += 1;
     this.stopWatchdog();
+    // 这一次尝试已经收尾：还在等的票就此取消（超时的那一刻也一样）。
+    this.abortTicket();
     this.detachSocket();
     this.attached = false;
     this.epoch += 1;

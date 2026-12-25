@@ -308,11 +308,17 @@ export class LuWuClient {
     );
   }
 
-  async terminalTicket(sessionId: string): Promise<StreamTicket> {
+  /**
+   * terminalTicket 为一次终端连接取一张一次性票据。signal 是可选的取消信道：
+   * 连接等不到票时（超时、断开）会 abort 它，请求本身就此取消，而不是把结果
+   * 拿回来再丢掉。
+   */
+  async terminalTicket(sessionId: string, signal?: AbortSignal): Promise<StreamTicket> {
     const data = await this.request<{ ticket: StreamTicket }>(
       "POST",
       "/api/v1/streams/tickets",
       { kind: "terminal", session_id: sessionId },
+      { signal },
     );
     return data.ticket;
   }
@@ -335,7 +341,7 @@ export class LuWuClient {
     method: string,
     path: string,
     body?: unknown,
-    opts: { idempotent?: boolean; csrf?: boolean } = {},
+    opts: { idempotent?: boolean; csrf?: boolean; signal?: AbortSignal } = {},
   ): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -348,6 +354,7 @@ export class LuWuClient {
       headers,
       credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: opts.signal,
     });
     const text = await resp.text();
     const parsed = text ? (JSON.parse(text) as Envelope<T> & { error?: ApiError }) : undefined;

@@ -78,7 +78,7 @@ type Recorder = {
 type BuildOptions = {
   now?: () => number;
   attachTimeoutMs?: number;
-  ticketFetcher?: () => Promise<{ ticket?: string; path: string }>;
+  ticketFetcher?: (signal: AbortSignal) => Promise<{ ticket?: string; path: string }>;
   socketFactory?: (url: string) => FakeSocket;
 };
 
@@ -555,5 +555,65 @@ describe("终端连接的旧尝试隔离", () => {
     // 撤销写权也只通知一次控制状态。
     expect(rec.controls.at(-1)!.writable).toBe(false);
     expect(rec.controls.at(-1)!.controlEpoch).toBe(0);
+  });
+});
+
+describe("终端连接的取票取消", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("到上限就取消在途的取票：signal 被 abort，也不补报一条取票失败", async () => {
+    const signals: AbortSignal[] = [];
+    const rec = build({
+      ticketFetcher: (signal) => {
+        signals.push(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("取票被取消", "AbortError")));
+        });
+      },
+    });
+    const connecting = rec.connection.connect();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(attachTimeoutMs);
+    // 真的把请求取消了，不只是回来之后丢掉结果。
+    expect(signals[0]!.aborted).toBe(true);
+    await connecting;
+    await vi.advanceTimersByTimeAsync(0);
+    // 取消引起的失败不补报：这一次尝试已经用一条超时通知收尾了。
+    expect(rec.refusals.map(([code]) => code)).toEqual(["attach_timeout"]);
+    expect(rec.sockets).toHaveLength(0);
+  });
+
+  it("断开与换一次连接都取消上一次还在等的取票", async () => {
+    const signals: AbortSignal[] = [];
+    const rec = build({
+      ticketFetcher: (signal) => {
+        signals.push(signal);
+        return new Promise(() => undefined);
+      },
+    });
+    void rec.connection.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(1);
+
+    // 又点了一次连接：上一次的票没人要了，请求当场取消。
+    void rec.connection.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(signals[1]!.aborted).toBe(false);
+
+    // 主动断开：还在等的那一张也取消，而且一条通知都不补。
+    rec.connection.disconnect();
+    expect(signals[1]!.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(attachTimeoutMs * 2);
+    expect(rec.refusals).toHaveLength(0);
+    expect(rec.sockets).toHaveLength(0);
   });
 });

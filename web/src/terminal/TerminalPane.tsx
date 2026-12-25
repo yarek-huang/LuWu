@@ -8,8 +8,13 @@
 // 超时当成一句可读的错误显示出来，并让「重新连接」重新可点——不自动重连，也不
 // 重放断线前的输出与输入。写 xterm 的回调带着本次附加的代号，卸载或换了连接之后
 // 迟到的回调一律不再 ack。
+//
+// 接管/释放的应答同样带身份：发出时记下「哪一条连接（实例）、哪一轮附加（epoch）、
+// 第几次请求」，回来时三者有一个变了就不作数——旧授权不会写进新连接，断线也不会
+// 自动得到授权。每一次手动重试换一个新的 connection_id，服务端就不会把上一条连接
+// 的写权算到这一条头上。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -65,9 +70,20 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const connRef = useRef<TerminalConnection | null>(null);
-  // connection_id 一个会话一个：换了会话就是另一条连接，旧连接号不再复用，
-  // 服务端也就不会把上一条连接的写权算到这一条头上。
-  const connectionId = useMemo(() => `conn-${Math.random().toString(36).slice(2, 10)}`, [sessionId]);
+  // 在途的接管/释放请求的序号：换了连接、断了线、或者又点了一次，旧请求就作废。
+  // 它也是一个 ref——请求的应答回来时对比的是「此刻」的那一个，不是渲染时抓到的。
+  const requestSeqRef = useRef(0);
+
+  // 每一次「获取连接」都是一条新的连接：换会话是另一条，手动重试也是另一条。
+  // connection_id 由浏览器生成、服务端按它记账（见 attached 原样回报），复用旧号
+  // 就可能把上一条连接的写权算到这一条头上——所以重试不复用旧号，而是新开一个。
+  const [retry, setRetry] = useState(0);
+  const [issued, setIssued] = useState(() => ({ sessionId, retry, id: newConnectionId() }));
+  if (issued.sessionId !== sessionId || issued.retry !== retry) {
+    // 换会话或点了重试：这一帧就换成另一个连接号，下一帧的 effect 按它重建连接。
+    setIssued({ sessionId, retry, id: newConnectionId() });
+  }
+  const connectionId = issued.id;
 
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [state, setState] = useState<ControlState>({
@@ -117,8 +133,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       {
         sessionId,
         connectionId,
-        ticketFetcher: async () => {
-          const ticket = await client.terminalTicket(sessionId);
+        ticketFetcher: async (signal) => {
+          // 取消信道一路交给 fetch：超时、断开或换了连接时，请求本身就被取消，
+          // 而不是等它回来再把结果丢掉。
+          const ticket = await client.terminalTicket(sessionId, signal);
           return { ticket: ticket.ticket, path: ticket.path };
         },
         wsUrlBuilder: (path) => `${wsOrigin()}${path}`,
@@ -165,6 +183,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         onStatus: (next) => {
           if (disposed) return;
           setStatus(next);
+          if (next === "closed") {
+            // 断了：在途的接管/释放都不再作数（续上要用户重新接管，断线不会自己
+            // 得到旧授权），按钮也立刻回到可点的状态。
+            requestSeqRef.current += 1;
+            setBusy(false);
+          }
           // 连接期间说清楚在等什么：超时会自己变成一句可读的错误。
           if (next === "connecting") setNotice(connectingNotice);
           // 附加成功就把「正在连接」换成只读说明；已经显示的错误与断开说明不动。
@@ -189,6 +213,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     const resizeSub = term.onResize(({ cols, rows }) => conn.sendResize(cols, rows));
 
     // 一条新连接从只读开始：上一条连接的写权、epoch、状态与那句通知都不带过来。
+    // 在途的接管/释放也一并作废：它们的应答回来时已经对不上这一条连接了。
+    requestSeqRef.current += 1;
+    setBusy(false);
     setState({ writable: false, controlEpoch: controlEpochRef.current, connectionId });
     setStatus("connecting");
     setNotice(connectingNotice);
@@ -212,6 +239,17 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
 
   const takeControl = useCallback(
     async (takeover: boolean) => {
+      const conn = connRef.current;
+      if (!conn) return;
+      if (conn.connectionStatus === "closed") {
+        // 断线之后不替用户续授权：断线拿不回旧授权，要用户先「重新连接」。
+        setNotice({ kind: "refused", text: "连接已断开：点「重新连接」拿到新的连接后再接管输入。" });
+        return;
+      }
+      // 发出时记下这一条连接、这一轮附加与这一次请求：应答回来时三者有一个变了，
+      // 它就属于已经作废的一轮。
+      const sent: SentRequest = { conn, attachEpoch: conn.attachEpoch, seq: (requestSeqRef.current += 1) };
+      const current = (): boolean => stillLive(sent, connRef.current, requestSeqRef.current);
       setBusy(true);
       try {
         const grant = await client.takeControl(
@@ -220,43 +258,55 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           live.controlEpoch || control.control_epoch,
           takeover,
         );
-        connRef.current?.applyControl({
+        // 迟到的旧授权：连接或附加已经换了，绝不写进新的一轮。
+        if (!current()) return;
+        conn.applyControl({
           writable: true,
           controlEpoch: grant.control_epoch,
           expiresAt: grant.expires_at,
         });
         setNotice({ kind: "info", text: `${grant.note}。现在可以输入。` });
       } catch (err) {
+        if (!current()) return;
         const failure = err as { error?: { code?: string; message?: string } };
         setNotice({
           kind: "refused",
           text: `${failure.error?.message ?? "接管失败"}（${failure.error?.code ?? "ERROR"}）`,
         });
       } finally {
-        setBusy(false);
+        // 只有还是最后一次请求才由它复位 busy：换连接那一帧已经复位过了。
+        if (requestSeqRef.current === sent.seq) setBusy(false);
       }
     },
     [client, connectionId, control.control_epoch, live.controlEpoch, sessionId],
   );
 
   const release = useCallback(async () => {
+    const conn = connRef.current;
+    if (!conn) return;
+    const sent: SentRequest = { conn, attachEpoch: conn.attachEpoch, seq: (requestSeqRef.current += 1) };
+    const current = (): boolean => stillLive(sent, connRef.current, requestSeqRef.current);
     setBusy(true);
     try {
       await client.releaseControl(sessionId, connectionId);
-      connRef.current?.applyControl({ writable: false, controlEpoch: 0, expiresAt: undefined });
+      // 迟到的释放应答同样不作数：它说的是上一条连接的那一轮授权。
+      if (!current()) return;
+      conn.applyControl({ writable: false, controlEpoch: 0, expiresAt: undefined });
       setNotice({ kind: "info", text: "已释放输入权，回到只读。" });
     } catch (err) {
+      if (!current()) return;
       const failure = err as { error?: { message?: string } };
       setNotice({ kind: "refused", text: failure.error?.message ?? "释放失败" });
     } finally {
-      setBusy(false);
+      if (requestSeqRef.current === sent.seq) setBusy(false);
     }
   }, [client, connectionId, sessionId]);
 
   const reconnect = useCallback(() => {
-    // 手动重试：一次全新附加，从只读开始；这里不自动重连，也不重放。
-    // 失败与超时由连接报告成一句可读的错误。
-    void connRef.current?.connect();
+    // 手动重试：换一个新的连接号，一次全新附加，从只读开始；这里不自动重连，也不
+    // 重放。换号是必要的——服务端按 connection_id 记账，复用旧号可能让旧授权落到
+    // 这条新连接上。失败与超时由连接报告成一句可读的错误。
+    setRetry((n) => n + 1);
   }, []);
 
   const writable = live.writable && status === "writable";
@@ -323,4 +373,28 @@ function wsOrigin(): string {
   if (typeof window === "undefined") return "ws://127.0.0.1";
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}`;
+}
+
+/** SentRequest 是一次接管/释放发出时的身份：哪一条连接、哪一轮附加、第几次请求。 */
+type SentRequest = { conn: TerminalConnection; attachEpoch: number; seq: number };
+
+/**
+ * stillLive 回答一次接管/释放的应答还算不算数：连接实例要是当前那一条、附加代号
+ * 要是发出时的那一轮、请求序号要是最后一次，而且这条连接还没断。
+ *
+ * 任何一条不成立，回来的授权都属于已经作废的一轮：不写进新的一条连接，不顶掉这
+ * 一轮的通知，也不让 busy 卡在一个已经没人等的请求上。
+ */
+function stillLive(sent: SentRequest, current: TerminalConnection | null, latestSeq: number): boolean {
+  return (
+    current === sent.conn &&
+    sent.conn.attachEpoch === sent.attachEpoch &&
+    sent.conn.connectionStatus !== "closed" &&
+    latestSeq === sent.seq
+  );
+}
+
+/** newConnectionId 每次获取连接新开一个连接号：旧号不复用，服务端就不会认错人。 */
+function newConnectionId(): string {
+  return `conn-${Math.random().toString(36).slice(2, 10)}`;
 }

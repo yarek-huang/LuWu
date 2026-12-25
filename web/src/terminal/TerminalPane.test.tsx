@@ -79,6 +79,10 @@ class FakeSocket implements SocketLike {
 type PaneFixture = {
   client: LuWuClient;
   tickets: ReturnType<typeof vi.fn>;
+  /** 接管输入的接口替身：默认给一个 epoch 7 的授权。 */
+  grant: ReturnType<typeof vi.fn>;
+  /** 释放输入权的接口替身。 */
+  drop: ReturnType<typeof vi.fn>;
   sockets: FakeSocket[];
   urls: string[];
   socketFactory: (url: string) => SocketLike;
@@ -92,18 +96,28 @@ const ticket = (sessionId: string, key: string): StreamTicket => ({
   path: `/api/v1/terminals/ws?session_id=${sessionId}`,
 });
 
-function fixture(ticketFetcher?: (sessionId: string) => Promise<StreamTicket>): PaneFixture {
+function fixture(ticketFetcher?: (sessionId: string, signal?: AbortSignal) => Promise<StreamTicket>): PaneFixture {
   const sockets: FakeSocket[] = [];
   const urls: string[] = [];
   const tickets = vi.fn(ticketFetcher ?? (async (sessionId: string) => ticket(sessionId, "a")));
+  const grant = vi.fn(async (_sessionId: string, connectionId: string) => ({
+    session_id: "ses-1",
+    connection_id: connectionId,
+    control_epoch: 7,
+    expires_at: 99_999,
+    note: "已接管输入",
+  }));
+  const drop = vi.fn(async () => undefined);
   const client = {
     terminalTicket: tickets,
-    takeControl: vi.fn(),
-    releaseControl: vi.fn(async () => undefined),
+    takeControl: grant,
+    releaseControl: drop,
   } as unknown as LuWuClient;
   return {
     client,
     tickets,
+    grant,
+    drop,
     sockets,
     urls,
     socketFactory: (url: string) => {
@@ -270,7 +284,7 @@ describe("终端面板的连接等待", () => {
 
     view.rerender(pane(f, "ses-2"));
     await settle();
-    expect(f.tickets).toHaveBeenLastCalledWith("ses-2");
+    expect(f.tickets).toHaveBeenLastCalledWith("ses-2", expect.any(AbortSignal));
     expect(f.sockets).toHaveLength(2);
     expect(f.sockets[0]!.closed).toBe(true);
     expect(f.urls[0]).toContain("session_id=ses-1");
@@ -369,5 +383,158 @@ describe("终端面板的连接等待", () => {
     });
     expect(f.sockets[1]!.consumed()).toHaveLength(1);
     expect(f.sockets[1]!.consumed()[0]!.bytes).toBe(2);
+  });
+});
+
+describe("终端面板的接管与释放边界", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    xterm.autoAck = true;
+    xterm.pending = [];
+    xterm.writes = 0;
+    xterm.resets = 0;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("接管应答在换会话之后才回来：不写进新连接，busy 也复位", async () => {
+    const pending = deferred<Awaited<ReturnType<LuWuClient["takeControl"]>>>();
+    const f = fixture();
+    f.grant.mockImplementation(() => pending.promise);
+    const view = render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, control_epoch: 1, credit_bytes: 1024 });
+    });
+
+    const takeover = screen.getByRole("button", { name: "接管输入" }) as HTMLButtonElement;
+    expect(takeover.disabled).toBe(false);
+    await act(async () => {
+      takeover.click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    // 在途：接管/释放的按钮都不给重复点。
+    expect((screen.getByRole("button", { name: "强制接管" }) as HTMLButtonElement).disabled).toBe(true);
+
+    view.rerender(pane(f, "ses-2"));
+    await settle();
+    // 换了会话就是在途请求作废：按钮立刻回到可点的状态。
+    expect((screen.getByRole("button", { name: "强制接管" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText("只读")).toBeTruthy();
+
+    // 旧会话的那一张授权现在才回来：不写进这条新连接，也不顶掉这一轮的通知。
+    await act(async () => {
+      pending.resolve({
+        session_id: "ses-1",
+        connection_id: "conn-old",
+        control_epoch: 9,
+        expires_at: 99_999,
+        note: "已接管输入",
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByText(/可写/)).toBeNull();
+    expect(screen.getByText("只读")).toBeTruthy();
+    expect(notice()).toContain("正在连接终端");
+    // 新连接一帧都没发：旧授权没有变成任何一帧输入。
+    expect(f.sockets[1]!.sent).toHaveLength(0);
+  });
+
+  it("释放应答在断开之后才回来：不盖掉断开说明，也不假装刚释放过", async () => {
+    const pending = deferred<undefined>();
+    const f = fixture();
+    f.drop.mockImplementation(() => pending.promise);
+    render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: true, control_epoch: 3, credit_bytes: 1024 });
+    });
+    expect(screen.getByText(/可写 · epoch 3/)).toBeTruthy();
+
+    await act(async () => {
+      (screen.getByRole("button", { name: "释放输入权" }) as HTMLButtonElement).click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.drop).toHaveBeenCalledTimes(1);
+
+    // 释放还没回来，连接就断了：授权随即撤销，busy 也复位。
+    await act(async () => {
+      f.sockets[0]!.push({ type: "close", session_id: "ses-1", reason: "exited" });
+    });
+    expect(screen.getByText("只读")).toBeTruthy();
+    expect(notice()).toContain("连接已断开");
+    expect((screen.getByRole("button", { name: "强制接管" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 迟到的释放应答：不改这一轮的通知，也不把「已释放」写到断开之后。
+    await act(async () => {
+      pending.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(notice()).toContain("连接已断开");
+    expect(notice()).not.toContain("已释放输入权");
+    expect(screen.getByText("只读")).toBeTruthy();
+  });
+
+  it("手动重试换一个新的连接号：重试后仍是只读，接管挂在新的连接上", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, credit_bytes: 1024 });
+      f.sockets[0]!.push({
+        type: "control_changed",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 4,
+        control_expires_at: 99_999,
+      });
+    });
+    expect(screen.getByText(/可写 · epoch 4/)).toBeTruthy();
+    const before = connectionIdIn(f.urls[0]!);
+
+    await act(async () => {
+      (screen.getByRole("button", { name: "重新连接" }) as HTMLButtonElement).click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.sockets).toHaveLength(2);
+    const after = connectionIdIn(f.urls[1]!);
+    // 重试不复用旧连接号：服务端按号记账，复用就可能把旧授权算到这条新连接上。
+    expect(after).not.toBe(before);
+    expect(after).not.toBe("");
+    // 重试从只读开始：上一条连接的写权不带过来。
+    expect(screen.getByText("只读")).toBeTruthy();
+    expect(screen.queryByText(/可写/)).toBeNull();
+    expect((screen.getByRole("button", { name: "释放输入权" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(f.sockets[1]!.sent).toHaveLength(0);
+
+    // 附加之后接管：带走的是新连接号。
+    await act(async () => {
+      f.sockets[1]!.push({ type: "attached", session_id: "ses-1", writable: false, control_epoch: 1, credit_bytes: 1024 });
+    });
+    await act(async () => {
+      (screen.getByRole("button", { name: "接管输入" }) as HTMLButtonElement).click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    expect(f.grant.mock.calls[0]![1]).toBe(after);
+    expect(screen.getByText(/可写 · epoch 7/)).toBeTruthy();
+  });
+
+  it("卸载就取消在途的取票：signal 被 abort，不只是忽略结果", async () => {
+    const signals: AbortSignal[] = [];
+    const f = fixture((_sessionId, signal) => {
+      signals.push(signal!);
+      return new Promise<StreamTicket>(() => undefined);
+    });
+    const view = render(pane(f, "ses-1"));
+    await settle();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    view.unmount();
+    // 取消的是请求本身：不是等它回来再把结果丢掉。
+    expect(signals[0]!.aborted).toBe(true);
   });
 });
