@@ -127,10 +127,41 @@ func bound(t *testing.T, f *fakeSSH, tune func(*SSHOptions)) *SSHConnect {
 		tune(&opts)
 	}
 	s := NewSSHConnect(opts)
-	if err := s.Bind("ssh:box", SSHTarget{HostAlias: "box"}); err != nil {
+	if err := s.Bind("ssh:box", SSHTarget{NodeID: "node-a", HostAlias: "box"}); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	return s
+}
+
+// awaitReclaimed waits until every process this test started has been closed and
+// waited for exactly once. The close is done by whichever goroutine noticed the
+// transport go away, so it is not necessarily finished by the time the caller's
+// own call returns; what must never happen is a second Close or a second Wait.
+func awaitReclaimed(t *testing.T, procs []*fakeProcess) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		done := true
+		for i, p := range procs {
+			closes, waits := p.counts()
+			if closes > 1 || waits > 1 {
+				t.Fatalf("process %d: closes = %d, waits = %d, want each at most once", i, closes, waits)
+			}
+			if closes != 1 || waits != 1 {
+				done = false
+			}
+		}
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			for i, p := range procs {
+				closes, waits := p.counts()
+				t.Fatalf("process %d was not reclaimed: closes = %d, waits = %d", i, closes, waits)
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // recorder keeps every line a peer read, so a test can say what was sent.
@@ -199,18 +230,25 @@ func TestSSHDialsOnlyWhatAnOperatorBound(t *testing.T) {
 	}
 
 	// Anything that could read as a command, an option, another user or
-	// another port is not a host alias binding.
+	// another port is not a host alias binding, and a binding with no node is
+	// not a binding either.
 	for _, bad := range []SSHTarget{
-		{HostAlias: ""},
-		{HostAlias: "-oProxyCommand=touch /tmp/x"},
-		{HostAlias: "box;id"},
-		{HostAlias: "box hc run"},
-		{HostAlias: "user@box"},
-		{HostAlias: "box:2222"},
-		{HostAlias: "box/../../etc"},
-		{HostAlias: "box", Session: "a b"},
-		{HostAlias: "box", Session: "--session"},
-		{HostAlias: "box", Session: "scratch;id"},
+		{NodeID: "node-a", HostAlias: ""},
+		{NodeID: "node-a", HostAlias: "-oProxyCommand=touch /tmp/x"},
+		{NodeID: "node-a", HostAlias: "box;id"},
+		{NodeID: "node-a", HostAlias: "box hc run"},
+		{NodeID: "node-a", HostAlias: "user@box"},
+		{NodeID: "node-a", HostAlias: "box:2222"},
+		{NodeID: "node-a", HostAlias: "box/../../etc"},
+		{NodeID: "node-a", HostAlias: "box", Session: "a b"},
+		{NodeID: "node-a", HostAlias: "box", Session: "--session"},
+		{NodeID: "node-a", HostAlias: "box", Session: "-oProxyCommand=id"},
+		{NodeID: "node-a", HostAlias: "box", Session: "scratch;id"},
+		{NodeID: "node-a", HostAlias: "box", Session: "scratch\nrm -rf /"},
+		{NodeID: "node-a", HostAlias: "box", Session: "$(id)"},
+		{HostAlias: "box"},               // no node: an alias is not a licence
+		{NodeID: "  ", HostAlias: "box"}, // and not a blank either
+		{NodeID: "node a", HostAlias: "box"},
 	} {
 		if err := s.Bind("ssh:other", bad); err == nil {
 			t.Fatalf("Bind accepted %+v", bad)
@@ -219,9 +257,51 @@ func TestSSHDialsOnlyWhatAnOperatorBound(t *testing.T) {
 	if _, ok := s.target("ssh:other"); ok {
 		t.Fatal("a refused binding must not be recorded")
 	}
-	if err := s.Bind("ssh:other", SSHTarget{HostAlias: "box-1.local", Session: "scratch"}); err != nil {
+	if err := s.Bind("ssh:other", SSHTarget{NodeID: "node-b", HostAlias: "box-1.local", Session: "scratch"}); err != nil {
 		t.Fatalf("a plain alias and session must bind: %v", err)
 	}
+
+	// A reference is bound once. Binding it again is refused, not an overwrite:
+	// what an operator authorised must not be swapped out from under a running
+	// service.
+	before, _ := s.target("ssh:other")
+	if err := s.Bind("ssh:other", SSHTarget{NodeID: "node-a", HostAlias: "elsewhere"}); err == nil {
+		t.Fatal("binding the same reference twice must be refused, not silently overwritten")
+	}
+	if after, _ := s.target("ssh:other"); after != before {
+		t.Fatalf("the first binding was overwritten: %+v -> %+v", before, after)
+	}
+}
+
+// 验收：绑定是一个对——这条连接引用属于哪个节点。用授权给一个节点的入口去拨
+// 另一个节点，一个进程都不启；没指明节点也不行。
+func TestSSHDialsOnlyTheNodeItsEntryPointWasBoundTo(t *testing.T) {
+	f := &fakeSSH{t: t}
+	s := bound(t, f, nil)
+
+	if _, _, err := s.Dial(context.Background(), "ssh:box", "node-b"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want unavailable for a node the reference was not bound to", err)
+	}
+	if _, _, err := s.Dial(context.Background(), "ssh:box", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want unavailable when no node is named", err)
+	}
+	if procs := f.started(); len(procs) != 0 {
+		t.Fatalf("a wrong node started %d processes, want 0", len(procs))
+	}
+
+	// The bound node still goes through, on the bound alias.
+	client, _, err := s.Dial(context.Background(), "ssh:box", "node-a")
+	if err != nil {
+		t.Fatalf("the bound node must dial: %v", err)
+	}
+	started := f.started()
+	if len(started) != 1 {
+		t.Fatalf("processes started = %d, want 1", len(started))
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	awaitReclaimed(t, started)
 }
 
 // 验收：argv 是固定的，主机密钥核验、非交互、不转发、不占本地端口、ServerAlive
@@ -610,11 +690,10 @@ func TestSSHSessionEndsUnreachableWhenTheTransportGoesAway(t *testing.T) {
 	if elapsed := time.Since(at); elapsed > 3*time.Second {
 		t.Fatalf("the session took %s to notice, want an immediate return", elapsed)
 	}
-	for i, p := range f.started() {
-		if closes, waits := p.counts(); closes != 1 || waits != 1 {
-			t.Fatalf("process %d: closes = %d, waits = %d, want 1 and 1", i, closes, waits)
-		}
-	}
+	// The close is done by whichever goroutine noticed the transport go away,
+	// so it may land just after this call returns; what matters is that it
+	// happens, and exactly once.
+	awaitReclaimed(t, f.started())
 }
 
 // 验收：进程本机这一侧起不来时同样不重试，也不假装有连接。
@@ -633,6 +712,158 @@ func TestSSHStartFailureIsNotRetried(t *testing.T) {
 	}
 	if procs := f.started(); len(procs) != 0 {
 		t.Fatalf("processes started = %d, want 0", len(procs))
+	}
+}
+
+// answerWith answers every request with one canned reply, so a node that
+// refuses the handshake or garbles it is reproducible without a core.
+func answerWith(peer net.Conn, reply func(id string) string) {
+	sc := bufio.NewScanner(peer)
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(sc.Text()), &req); err != nil {
+			continue
+		}
+		if _, err := peer.Write([]byte(reply(string(req.ID)))); err != nil {
+			return
+		}
+	}
+}
+
+// 验收：server.status 读不到时不无限挂起——限时到就取消并关掉底层连接，
+// 进程只回收一次；身份没被节点证明，结论只能是 unknown，绝不是 pass。
+func TestSSHIdentityReadIsBoundedAndNeverPassesWithoutAnIdentity(t *testing.T) {
+	f := &fakeSSH{t: t}
+	f.attach = func(_ *fakeProcess, peer net.Conn) {
+		core := sim.NewCore()
+		// The node answers the handshake and then says nothing about itself.
+		core.DropNextResponse("server.status", 1)
+		go core.Serve(peer)
+	}
+	s := bound(t, f, func(o *SSHOptions) { o.IdentityTimeout = 100 * time.Millisecond })
+
+	// No deadline on the caller's context at all: the bound must come from the
+	// adapter, not from whoever asked.
+	at := time.Now()
+	obs, err := s.Observe(context.Background(), Request{ConnectionRef: "ssh:box", NodeID: "node-a"})
+	if err != nil {
+		t.Fatalf("observe: %v", err)
+	}
+	if elapsed := time.Since(at); elapsed > 3*time.Second {
+		t.Fatalf("the identity read was not bounded: observe took %s", elapsed)
+	}
+	if obs.IdentityConfirmed || obs.RuntimeInstanceRef != "" {
+		t.Fatalf("identity = %q, confirmed = %v, want neither", obs.RuntimeInstanceRef, obs.IdentityConfirmed)
+	}
+	if obs.Result != "unknown" {
+		t.Fatalf("result = %q, want unknown: an identity the node did not prove is not a pass", obs.Result)
+	}
+	// The connection was cut to release the stuck read, and the process was
+	// closed and waited for exactly once.
+	started := f.started()
+	if len(started) != 1 {
+		t.Fatalf("processes started = %d, want 1", len(started))
+	}
+	awaitReclaimed(t, started)
+}
+
+// 验收：ssh 自己说清原因的那些失败是答案，不是链路抖动——不重试。
+func TestSSHDefinitiveStderrIsNotRetried(t *testing.T) {
+	for _, tc := range []struct{ name, stderr, want string }{
+		{"auth", "Permission denied (publickey).\n", "SSH 认证失败"},
+		{"hostkey", "Host key verification failed.\n", "主机密钥未通过核验"},
+		{"hostkey changed", "REMOTE HOST IDENTIFICATION HAS CHANGED!\n", "主机密钥与已记录的不一致"},
+		{"unknown alias", "ssh: Could not resolve hostname box: nodename nor servname\n", "SSH 不认识这个主机别名"},
+		{"no hc", "zsh:1: command not found: hc\n", "节点上没有 hc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSSH{t: t}
+			f.attach = func(p *fakeProcess, peer net.Conn) {
+				p.mu.Lock()
+				p.stderr = []byte(tc.stderr)
+				p.hint = classifyStderr(string(p.stderr))
+				p.exit = fakeExit{code: 255}
+				p.mu.Unlock()
+				peer.Close()
+			}
+			s := bound(t, f, func(o *SSHOptions) {
+				o.Attempts = 3
+				o.Backoff = time.Millisecond
+			})
+
+			_, _, err := s.Dial(context.Background(), "ssh:box", "node-a")
+			if err == nil {
+				t.Fatal("dial must fail here")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %q, want this package's own reason %q", err, tc.want)
+			}
+			started := f.started()
+			if len(started) != 1 {
+				t.Fatalf("a definitive reason was retried: attempts = %d, want 1", len(started))
+			}
+			awaitReclaimed(t, started)
+		})
+	}
+}
+
+// 验收：节点已经答了话——明确拒绝或解不开的载荷——都不重试。
+func TestSSHAnAnswerFromTheNodeIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply func(id string) string
+	}{
+		{"explicit rpc rejection", func(id string) string {
+			return `{"jsonrpc":"2.0","id":` + id +
+				`,"error":{"code":-32602,"message":"hello refused","data":{"kind":"invalid_params"}}}` + "\n"
+		}},
+		{"payload that does not decode", func(id string) string {
+			return `{"jsonrpc":"2.0","id":` + id + `,"result":"not-an-object"}` + "\n"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeSSH{t: t}
+			f.attach = func(_ *fakeProcess, peer net.Conn) { go answerWith(peer, tc.reply) }
+			s := bound(t, f, func(o *SSHOptions) {
+				o.Attempts = 3
+				o.Backoff = time.Millisecond
+			})
+
+			_, _, err := s.Dial(context.Background(), "ssh:box", "node-a")
+			if err == nil {
+				t.Fatal("dial must fail here")
+			}
+			started := f.started()
+			if len(started) != 1 {
+				t.Fatalf("an answer from the node was retried: attempts = %d, want 1", len(started))
+			}
+			awaitReclaimed(t, started)
+		})
+	}
+}
+
+// 验收：三个结论只有一处判定——拒绝压过一切，身份未确认是 unknown，两样都成立才是 pass。
+func TestSSHObservationResultNeverPassesWithoutAnIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		decision string
+		identity bool
+		want     string
+	}{
+		{string(runtime.Compatible), true, "pass"},
+		{string(runtime.Degraded), true, "pass"},
+		{string(runtime.Compatible), false, "unknown"},
+		{string(runtime.Degraded), false, "unknown"},
+		{string(runtime.Rejected), true, "blocked"},
+		{string(runtime.Rejected), false, "blocked"},
+		{"", false, "unknown"},
+		{"", true, "pass"},
+	} {
+		if got := observationResult(tc.decision, tc.identity); got != tc.want {
+			t.Fatalf("observationResult(%q, %v) = %q, want %q", tc.decision, tc.identity, got, tc.want)
+		}
 	}
 }
 

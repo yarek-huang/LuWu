@@ -90,6 +90,15 @@ func (c *sshConn) diagnosis() string {
 	return strings.Join(parts, "，")
 }
 
+// definitive reports whether ssh's own account of why it ended is an answer
+// rather than a flaky link: a host key it will not accept, a login it cannot
+// make, an alias it does not know, a node without hc. Another attempt would be
+// told the same thing, so the caller must not make one.
+func (c *sshConn) definitive() bool {
+	_, hint := c.p.Stderr()
+	return isDefinitiveHint(hint)
+}
+
 // exitCoder is how a process reports its exit code, both for the real
 // *exec.ExitError and for a test's fake exit.
 type exitCoder interface{ ExitCode() int }
@@ -236,23 +245,57 @@ func (t *stderrTail) digest() (int, string) {
 // stderrHints maps a few well known OpenSSH diagnostics onto this package's own
 // wording. The point is to turn "the connection did not come up" into something
 // a person can act on, not to paraphrase whatever the remote side printed.
-var stderrHints = []struct{ needle, hint string }{
-	{"host key verification failed", "主机密钥未通过核验"},
-	{"remote host identification has changed", "主机密钥与已记录的不一致"},
-	{"permission denied", "SSH 认证失败"},
-	{"could not resolve hostname", "SSH 不认识这个主机别名"},
-	{"connection refused", "SSH 连不上主机的端口"},
-	{"connection timed out", "SSH 连不上主机"},
-	{"hc: command not found", "节点上没有 hc"},
-	{"hc: not found", "节点上没有 hc"},
+//
+// definitive marks the ones that are an answer rather than a symptom of a
+// flaky link: a host key ssh will not accept, a login it cannot make, an alias
+// it does not know, a node with no hc on it. Asking again would be told the
+// same thing, so these are never retried. A refused or timed out connection is
+// left out of that set: a link coming back is exactly what another attempt is
+// for.
+var stderrHints = []struct {
+	needle     string
+	hint       string
+	definitive bool
+}{
+	{"host key verification failed", "主机密钥未通过核验", true},
+	{"remote host identification has changed", "主机密钥与已记录的不一致", true},
+	{"permission denied", "SSH 认证失败", true},
+	{"could not resolve hostname", "SSH 不认识这个主机别名", true},
+	{"connection refused", "SSH 连不上主机的端口", false},
+	{"connection timed out", "SSH 连不上主机", false},
+	{"hc: command not found", "节点上没有 hc", true},
+	{"command not found: hc", "节点上没有 hc", true},
+	{"hc: not found", "节点上没有 hc", true},
 }
 
 func classifyStderr(text string) string {
+	hint, _ := classifyStderrReason(text)
+	return hint
+}
+
+// classifyStderrReason reports both this package's own wording and whether that
+// wording is an answer.
+func classifyStderrReason(text string) (hint string, definitive bool) {
 	lower := strings.ToLower(text)
 	for _, h := range stderrHints {
 		if strings.Contains(lower, h.needle) {
-			return h.hint
+			return h.hint, h.definitive
 		}
 	}
-	return ""
+	return "", false
+}
+
+// isDefinitiveHint reports whether one of this package's own reasons is an
+// answer. It is what lets the transport half tell the governance half that
+// asking again is pointless without handing over any stderr text.
+func isDefinitiveHint(hint string) bool {
+	if hint == "" {
+		return false
+	}
+	for _, h := range stderrHints {
+		if h.hint == hint {
+			return h.definitive
+		}
+	}
+	return false
 }
