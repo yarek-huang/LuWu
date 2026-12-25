@@ -6,6 +6,10 @@ name: Build
 #   - workflow_dispatch：手动验证；
 #   - push 到 build/**：默认分支还没合入时也能先验证打包。
 #
+# 汇总之后再多做一件事：用刚校验过的同一个 bundle 构建 linux/amd64 与 linux/arm64 的镜像
+# 归档，合并成单独的镜像产物包 docker-luwu-<版本>。镜像只 build / inspect / save，绝不运行；
+# 也不推任何注册表——推 GHCR 只在人工把 Release 改成公开之后由 publish-image.yml 做。
+#
 # 不监听标签：标签只走 release.yml，否则同一个标签会被构建两次。
 on:
   workflow_call:
@@ -22,6 +26,9 @@ on:
       bundle:
         description: '齐套产物与 SHA256SUMS 所在产物包的名字'
         value: ${{ jobs.aggregate.outputs.bundle }}
+      docker_bundle:
+        description: '两架构镜像归档与 compose.yaml / docker.md / DOCKER-SHA256SUMS 所在产物包的名字'
+        value: ${{ jobs.docker_bundle.outputs.bundle }}
   workflow_dispatch:
     inputs:
       version:
@@ -224,5 +231,130 @@ jobs:
         with:
           name: ${{ steps.bundle.outputs.bundle }}
           path: build/release
+          if-no-files-found: error
+          retention-days: 7
+
+  # 汇总校验通过之后才构建镜像：镜像里的 luwu 就是刚校验过的那一份（同一次构建、同一个
+  # bundle），不另编一次二进制。两个架构各用**原生**的公开标准运行器：amd64 在 ubuntu-24.04、
+  # arm64 在 ubuntu-24.04-arm，不做跨架构模拟。
+  #
+  # 构建上下文只有四件平铺：从服务包解出的 luwu 与 LICENSE，加上 #41 的 entrypoint.sh 与
+  # Dockerfile。docker build 看不到仓库里的其他任何东西。
+  docker:
+    name: 构建 linux/${{ matrix.arch }} 镜像归档
+    needs:
+      - aggregate
+      - prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # 一个架构失败也要看清另一个架构的结果，不互相取消。
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # 只下载汇总校验过的那一个 bundle：镜像与原生产物出自同一次构建。
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.aggregate.outputs.bundle }}
+          path: build/release
+
+      - name: 准备最小构建上下文（四件平铺）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: node .github/scripts/prepare-docker-context.mjs --release build/release --dir build/docker/context
+
+      # 只做 build / inspect / save：非 root 10001、健康检查、架构、OCI 标注（source /
+      # revision / version）都在 docker image inspect 上核对，绝不运行镜像。
+      - name: 构建镜像并只做 inspect / save 校验
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          REVISION: ${{ github.sha }}
+        run: node .github/scripts/build-docker-image.mjs --context build/docker/context --dir build/docker
+
+      - name: 列出本架构镜像归档
+        run: ls -l build/docker
+
+      # 只上传那一份归档：build/docker 下的构建上下文（含二进制）不进 artifact。
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: docker-luwu-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+          path: build/docker/luwu-${{ needs.prepare.outputs.version }}-docker-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # 合并成单独一个镜像产物包 docker-luwu-<版本>：两架构归档 + compose.yaml + docker.md
+  # + DOCKER-SHA256SUMS。原生那 17 件产物一个字节都不动，镜像的东西只在这个包里。
+  docker_bundle:
+    name: 合并镜像产物包
+    needs:
+      - docker
+      - prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      bundle: ${{ steps.bundle.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # 按架构分目录下载（不 merge-multiple）：每个架构都必须带着自己那一份归档，
+      # 再由脚本一件一件核对后并入。
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: docker-luwu-*
+          path: build/docker/platforms
+
+      - name: 合并两架构归档并生成 DOCKER-SHA256SUMS
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node .github/scripts/pack-docker-bundle.mjs --from build/docker/platforms --dir build/docker/bundle
+
+      # 包里的 compose.yaml 必须真的是 docker compose 认得的配置：只解析（config），
+      # 不创建、不启动任何容器——CI 里不跑产品。
+      - name: 核对 compose.yaml 是有效配置（只解析，不启动）
+        run: docker compose -f build/docker/bundle/compose.yaml config --quiet
+
+      # 实际 load 两架构归档再 inspect：文件集合精确、摘要对得上、架构与文件名一致、
+      # OCI 版本与提交就是这个版本与这次构建、非 root 10001、健康检查在位。
+      # 只有 docker load 与 docker image inspect：不运行镜像、不启动产品。
+      - name: 核对镜像产物包（load 双架构并 inspect，不运行镜像）
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REVISION: ${{ github.sha }}
+        run: node .github/scripts/verify-docker-assets.mjs --dir build/docker/bundle
+
+      - name: 列出镜像产物包
+        run: ls -l build/docker/bundle
+
+      - id: bundle
+        name: 定下镜像产物包名
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: echo "bundle=docker-luwu-${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # 单独一个 artifact，与原生 17 件的 bundle 分开：前者只在本仓库的构建与草稿 Release
+      # 里流转，推 GHCR 是另一条工作流（publish-image.yml）的事。
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.bundle }}
+          path: build/docker/bundle
           if-no-files-found: error
           retention-days: 7

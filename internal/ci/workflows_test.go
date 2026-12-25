@@ -18,12 +18,20 @@ import (
 
 // The only runners the release is allowed to use: public GitHub-hosted images
 // pinned by version. No larger runners, no -latest aliases, no preview images.
+//
+// ubuntu-24.04-arm 是 GitHub 公开的标准 arm64 运行器：镜像的 linux/arm64 那一份在它上面
+// **原生**构建，不做跨架构模拟。
 var allowedRunners = map[string]bool{
-	"ubuntu-24.04":   true,
-	"windows-2025":   true,
-	"macos-26-intel": true,
-	"matrix.runner":  true, // expanded from the matrix below
+	"ubuntu-24.04":     true,
+	"ubuntu-24.04-arm": true,
+	"windows-2025":     true,
+	"macos-26-intel":   true,
+	"matrix.runner":    true, // expanded from the matrix below
 }
+
+// 全部工作流。每一条「不签名、不发布、不推、不插值、只用官方 action、只用标准运行器」的
+// 断言都覆盖这个清单——新增工作流必须一起进这些检查，不能因为「是新文件」就漏掉。
+var allWorkflows = []string{"ci", "build", "release", "publish-image"}
 
 // The release matrix, written out in full. If the workflow or the artifact
 // manifest drifts away from this list, one of the assertions below fails.
@@ -273,11 +281,12 @@ func TestBuildWorkflowTriggersAndPermissions(t *testing.T) {
 	mustNotContain(t, "build.yml 的 aggregate 作业", aggregate, "merge-multiple: true")
 
 	// 每个上传都要求存在预期文件，并短期保存。
-	if got := strings.Count(content, "retention-days: 7"); got != 2 {
-		t.Errorf("build.yml 里有 %d 处 retention-days: 7，应为 2 处（每个平台一份 + 汇总一份）", got)
+	// 4 处：每个平台一份、汇总一份、每个架构的镜像归档一份、合并后的镜像产物包一份。
+	if got := strings.Count(content, "retention-days: 7"); got != 4 {
+		t.Errorf("build.yml 里有 %d 处 retention-days: 7，应为 4 处（平台 / 汇总 / 镜像归档 / 镜像产物包）", got)
 	}
-	if got := strings.Count(content, "if-no-files-found: error"); got != 2 {
-		t.Errorf("build.yml 里有 %d 处 if-no-files-found: error，应为 2 处", got)
+	if got := strings.Count(content, "if-no-files-found: error"); got != 4 {
+		t.Errorf("build.yml 里有 %d 处 if-no-files-found: error，应为 4 处", got)
 	}
 
 	// 每个平台都自己构建内嵌前端的服务与桌面包：-tags webui 与 electron-builder 的调用都在。
@@ -423,7 +432,7 @@ func TestNothingSignsOrPublishes(t *testing.T) {
 	mustNotContain(t, "pack-release.mjs", pack, "--publish never 以外的取值", "'always'", "'onTag'", "'onTagOrDraft'")
 	mustNotContain(t, "pack-release.mjs", pack, "electron .")
 
-	for _, name := range []string{"ci", "build", "release"} {
+	for _, name := range allWorkflows {
 		content := workflow(t, name)
 		mustNotContain(t, name+".yml", content,
 			"secrets.",
@@ -439,7 +448,7 @@ func TestNothingSignsOrPublishes(t *testing.T) {
 // influenced by definition. They reach the shell as environment variables only,
 // never as interpolated code.
 func TestNoEventInputIsInterpolatedIntoAShell(t *testing.T) {
-	for _, name := range []string{"ci", "build", "release"} {
+	for _, name := range allWorkflows {
 		for index, step := range runSteps(workflow(t, name)) {
 			if strings.Contains(step, "${{") {
 				t.Errorf("%s.yml 第 %d 个 run 步骤里出现了表达式插值：%q", name, index+1, step)
@@ -468,7 +477,7 @@ func TestNoEventInputIsInterpolatedIntoAShell(t *testing.T) {
 // each action names the exact version that is known to work.
 func TestOnlyFirstPartyActionsPinnedToAnExactVersion(t *testing.T) {
 	exactVersion := regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
-	for _, name := range []string{"ci", "build", "release"} {
+	for _, name := range allWorkflows {
 		for _, line := range strings.Split(workflow(t, name), "\n") {
 			trimmed := strings.TrimSpace(line)
 			if !strings.HasPrefix(trimmed, "uses:") {
@@ -493,9 +502,9 @@ func TestOnlyFirstPartyActionsPinnedToAnExactVersion(t *testing.T) {
 	}
 }
 
-// Only the three public runners appear anywhere in the pipeline.
+// Only the public standard runners appear anywhere in the pipeline.
 func TestOnlyStandardPublicRunners(t *testing.T) {
-	for _, name := range []string{"ci", "build", "release"} {
+	for _, name := range allWorkflows {
 		for _, line := range strings.Split(workflow(t, name), "\n") {
 			trimmed := strings.TrimSpace(line)
 			if !strings.HasPrefix(trimmed, "runs-on:") {
