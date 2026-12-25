@@ -1,0 +1,169 @@
+name: Publish Image
+
+# 推送 GHCR 的唯一入口，而且只有一种触发方式：**人工**把草稿 Release 改成公开（published）。
+#
+# 这条边界是整件事的重点：
+#   - ci.yml、build.yml、release.yml 都拿不到 packages 权限，草稿阶段不可能推镜像；
+#   - 本工作流只听 release published——草稿创建、标签推送、分支推送、PR 都触发不了它；
+#   - 正式发布之后它也只做两件事：核对同一个版本 Release 里的两架构归档，再合成多架构清单
+#     推 ghcr.io/yarek-huang/luwu。
+#
+# 全程不运行镜像里的任何东西：不启动容器、不执行镜像内容。镜像是什么样只从
+# docker image inspect 的元数据上核对（架构、非 root 10001、健康检查、OCI 标注）。
+# 认证只在推送作业里出现，用的就是最小权限的 GITHUB_TOKEN。
+on:
+  release:
+    types:
+      - published
+
+# 顶层只读：校验作业只需要读仓库与读 Release 附件。
+permissions:
+  contents: read
+
+concurrency:
+  group: luwu-ghcr-${{ github.ref }}
+  # 推送不能中途取消：清单推到一半被打断会留下半成品标签。
+  cancel-in-progress: false
+
+jobs:
+  # 推送之前先把同一个版本 Release 里的东西核对一遍：清单、架构、版本、提交。
+  # 这个作业没有 packages 权限，一个字节都推不出去。
+  verify:
+    name: 校验同版本 Release 的镜像资产
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.revision.outputs.revision }}
+      floating: ${{ steps.floating.outputs.floating }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+
+      # 标签只经环境变量进脚本：不是 v 加严格 semver 就在这里停下，后面一步都不跑。
+      - id: version
+        name: 严格校验发布标签
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node .github/scripts/resolve-version.mjs
+
+      # 只下载**同一个版本**的那五件，别的版本、别的附件一概不碰。
+      - name: 下载同版本 Release 的镜像资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "luwu-${VERSION}-docker-amd64.tar.gz" \
+            --pattern "luwu-${VERSION}-docker-arm64.tar.gz" \
+            --pattern "compose.yaml" \
+            --pattern "docker.md" \
+            --pattern "DOCKER-SHA256SUMS"
+
+      - name: 复核 DOCKER-SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -c --strict DOCKER-SHA256SUMS
+
+      # 提交号不靠猜：直接问这个标签指向哪个提交，镜像的 OCI revision 必须与它一致。
+      - id: revision
+        name: 解析标签指向的提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/v${VERSION}" --jq .sha)
+          echo "revision=$sha" >> "$GITHUB_OUTPUT"
+          echo "标签 v${VERSION} 指向 ${sha}"
+
+      # 只 load + inspect，不运行：清单、架构、版本、提交，外加非 root 10001 与健康检查。
+      - name: 核对归档（只 inspect，不运行镜像）
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ steps.revision.outputs.revision }}
+        run: node .github/scripts/verify-docker-assets.mjs --dir dist
+
+      # 浮动标签（latest / <major>.<minor> / <major>）只在**当前正式最新发布**上打：
+      # 预发布一律不打，旧版本补发也不打——否则 stable 会被预发布或旧版本抢走。
+      - id: floating
+        name: 判断是否允许打浮动标签
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          floating=false
+          latest=''
+          if [ "$PRERELEASE" != "true" ]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            if [ "$latest" = "$TAG" ]; then
+              floating=true
+            fi
+          fi
+          echo "floating=$floating" >> "$GITHUB_OUTPUT"
+          echo "浮动标签：$floating（预发布=$PRERELEASE，当前正式最新发布=${latest:-无}）"
+
+  # 只有这个作业拿 packages 权限，也只有这一步用 GITHUB_TOKEN 登录。
+  publish:
+    name: 推送多架构镜像到 GHCR
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+
+      # 重新下载同一批资产再核一遍摘要：两个作业之间附件被改过也走不下去。
+      - name: 下载同版本 Release 的镜像资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "luwu-${VERSION}-docker-amd64.tar.gz" \
+            --pattern "luwu-${VERSION}-docker-arm64.tar.gz" \
+            --pattern "compose.yaml" \
+            --pattern "docker.md" \
+            --pattern "DOCKER-SHA256SUMS"
+
+      - name: 复核 DOCKER-SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -c --strict DOCKER-SHA256SUMS
+
+      # 认证只在这里出现：GITHUB_TOKEN 只用于这一次登录，只推 ghcr.io/yarek-huang/luwu。
+      - name: 登录 GHCR（仅本作业，GITHUB_TOKEN 只用于推送）
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$REGISTRY_USER" --password-stdin
+
+      # 逐架构推送 → 拿 digest → 用 digest 合成精确版本的多架构清单 → 必要时再打浮动标签。
+      # 脚本里没有任何启动容器的调用：镜像内容一个字节都不执行。
+      - name: 按精确版本合成多架构清单并推送
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          REVISION: ${{ needs.verify.outputs.revision }}
+          FLOATING: ${{ needs.verify.outputs.floating }}
+        run: node .github/scripts/push-ghcr.mjs --dir dist

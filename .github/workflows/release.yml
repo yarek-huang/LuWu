@@ -2,8 +2,13 @@ name: Release
 
 # 版本标签 v* 的唯一入口：
 #   1. verify   —— 严格校验语义化版本标签；
-#   2. build    —— 复用 build.yml（先 CI，再五平台构建打包、汇总校验与 SHA256SUMS）；构建只读；
-#   3. release  —— 只有前面全成功才跑，用最小权限（contents: write）创建**草稿** Release。
+#   2. build    —— 复用 build.yml（先 CI，再五平台构建打包、汇总校验与 SHA256SUMS，
+#                  再用同一个 bundle 出两架构镜像归档）；构建只读；
+#   3. release  —— 只有前面全成功才跑，用最小权限（contents: write）创建**草稿** Release，
+#                  原生产物与镜像产物包都先按各自的摘要复核再作为附件挂上去。
+#
+# 这里不推镜像：权限里没有 packages，推 GHCR 只在人工把草稿改成公开之后由
+# publish-image.yml 做。
 #
 # 不公开、不覆盖：Release 永远是草稿，是否公开由人决定；标签已有 Release 时直接失败，
 # 既不改已有草稿，也不删重来。
@@ -57,6 +62,7 @@ jobs:
       - build
     runs-on: ubuntu-24.04
     # 全流程只有这一步拿写权限，且只做一件事：创建草稿 Release。
+    # 权限只有 contents: write——没有 packages，草稿阶段不可能推镜像。
     permissions:
       contents: write
     steps:
@@ -65,12 +71,25 @@ jobs:
           name: ${{ needs.build.outputs.bundle }}
           path: release
 
+      # 镜像产物包是单独一个 artifact：两架构归档 + compose.yaml + docker.md + 摘要。
+      # 原生那 17 件一个字节都不动，这里只是把额外的一包也一起挂上去。
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ needs.build.outputs.docker_bundle }}
+          path: docker
+
       # 上传前先按清单复核一遍摘要：少一件或内容变了都不会进 Release。
       - name: 复核 SHA256SUMS
         working-directory: release
         run: |
           set -euo pipefail
           sha256sum -c --strict SHA256SUMS
+
+      - name: 复核 DOCKER-SHA256SUMS
+        working-directory: docker
+        run: |
+          set -euo pipefail
+          sha256sum -c --strict DOCKER-SHA256SUMS
 
       - name: 创建草稿 Release（已有同名 Release 即失败，不覆盖、不公开）
         env:
@@ -94,10 +113,15 @@ jobs:
             docs/operations 三个目录下的全部 .md（保持相对路径，入口 docs/installation/README.md）。
             说明与平台无关，五个平台同内容一份；解包用 tar -xzf 或 7-Zip 都行。
           - SHA256SUMS：上面全部产物的 SHA-256，按文件名排序。
+          - 镜像归档：luwu-<版本>-docker-amd64.tar.gz 与 luwu-<版本>-docker-arm64.tar.gz，
+            各是 docker save 出来的单架构镜像（非 root 10001、带健康检查、OCI 标注齐全），
+            解包后 docker load 即可；同包还带 compose.yaml、docker.md（离线安装说明）
+            与 DOCKER-SHA256SUMS。这一包与原生产物分开，原生产物一个字节都没动。
 
           未签名、未公证意味着系统会拦：macOS 首次打开需要放行，Windows 会提示未知发布者，
           Linux 需要自行确认可执行权限。签名、公证与公开发布都不在本工作流范围内，
-          本 Release 保持草稿状态，是否公开由人决定。
+          本 Release 保持草稿状态，是否公开由人决定。镜像也只在这里挂着，不推任何注册表；
+          把草稿改成公开之后，publish-image.yml 才会核对归档并推 GHCR。
           NOTES
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -105,4 +129,4 @@ jobs:
             --verify-tag \
             --title "LuWu $VERSION（未签名草稿）" \
             --notes-file notes.md \
-            release/*
+            release/* docker/*

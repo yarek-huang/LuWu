@@ -1,21 +1,25 @@
-# 自动测试、跨平台构建与草稿 Release
+# 自动测试、跨平台构建、草稿 Release 与镜像发布
 
-三个工作流，各自只做一件事：
+四个工作流，各自只做一件事：
 
 | 工作流 | 触发 | 做什么 | 权限 |
 | --- | --- | --- | --- |
 | `ci.yml` | push 到 `main` / `dev/**` / `integration/**`、所有 `pull_request`、被下面两个工作流复用调用（`workflow_call`） | 前端测试与构建、桌面端 mock 测试、`go vet`、`go test -race` | `contents: read` |
-| `build.yml` | `workflow_call`、`workflow_dispatch`、push 到 `build/**` | 先跑完整 CI，再按矩阵构建五种平台的独立 Web 服务、桌面包与同版本离线说明，最后汇总校验齐套（同名说明包安全去重）并生成 `SHA256SUMS` | `contents: read` |
-| `release.yml` | push 到版本标签 `v*` | 严格校验 semver 标签 → 调用 `build.yml` → 只有全部成功才用一个最小权限作业创建**草稿** Release | 顶层 `contents: read`；只有发布作业 `contents: write` |
+| `build.yml` | `workflow_call`、`workflow_dispatch`、push 到 `build/**` | 先跑完整 CI，再按矩阵构建五种平台的独立 Web 服务、桌面包与同版本离线说明，汇总校验齐套（同名说明包安全去重）并生成 `SHA256SUMS`；**再用同一个 bundle** 构建 linux/amd64 与 linux/arm64 的镜像归档，合并成单独的镜像产物包 | `contents: read` |
+| `release.yml` | push 到版本标签 `v*` | 严格校验 semver 标签 → 调用 `build.yml` → 只有全部成功才用一个最小权限作业创建**草稿** Release（原生产物与镜像产物包都先复核摘要再挂为附件） | 顶层 `contents: read`；只有发布作业 `contents: write` |
+| `publish-image.yml` | **只有** `release: published`（人工把草稿改成公开） | 严格校验版本 → 下载同版本 Release 的两架构镜像归档 → 核对清单 / 架构 / 版本 / 提交 → 按精确版本合成多架构清单推 `ghcr.io/yarek-huang/luwu` | 顶层 `contents: read`；只有推送作业 `contents: read` + `packages: write` |
 
 ## 1. 为什么不会双跑
 
 - `ci.yml` 的 push 触发只列研发分支，**不列** `build/**`，也**不列**任何标签。
 - `build.yml` 的 push 触发只有 `build/**`，同样不列标签；它内部调用 `ci.yml`。
 - `release.yml` 只监听 `v*` 标签；它内部调用 `build.yml`，`build.yml` 再调用 `ci.yml`。
+- `publish-image.yml` 只监听 `release: published`（**人工**把草稿改成公开），不监听任何
+  分支、标签或 PR：推标签不会触发它，建草稿也不会。
 
 所以：推 `build/x` 只有一次 CI（由 `build.yml` 调起来），打 `v0.1.0` 标签也只有一次构建，
-不会出现「分支一条流水线、标签又一条流水线」各跑一遍的情况。
+不会出现「分支一条流水线、标签又一条流水线」各跑一遍的情况。镜像构建也一样——它长在
+`build.yml` 里，跟着那次构建一起跑，没有第二个入口。
 
 同一个分支连续推送时，`ci.yml` 按 ref 排队；只有 `pull_request` 会取消上一次
 （`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`）。分支推送与发布构建
@@ -24,12 +28,16 @@
 
 ## 2. 权限边界
 
-- 三个工作流的**顶层**权限都是 `contents: read`，被复用的 `build.yml` 因此也拿不到写权限
+- 四个工作流的**顶层**权限都是 `contents: read`，被复用的 `build.yml` 因此也拿不到写权限
   （可复用工作流的权限上限由调用方决定）。
 - 全仓只有一处 `contents: write`：`release.yml` 的 `release` 作业，它的步骤只有三步——
-  下载汇总产物、按 `SHA256SUMS` 复核摘要、创建草稿 Release。
+  下载汇总产物与镜像产物包、按各自的摘要复核、创建草稿 Release。
+- 全仓只有一处 `packages: write`：`publish-image.yml` 的 `publish` 作业，它只做一件事——
+  把已经人工公开的版本推上 `ghcr.io/yarek-huang/luwu`。`ci.yml`、`build.yml`、`release.yml`
+  里**连 `packages:` 这三个字都没有**：测试、构建与草稿阶段不可能推镜像。
 - 每个 `checkout` 都写 `persist-credentials: false`：仓库凭据不留在工作区的 git 配置里。
 - 全程不使用 `secrets.`，不引用任何签名、公证或发布凭据；`pull_request_target` 一次都没有。
+  推 GHCR 用的是 GitHub 自动发的 `github.token`，只出现在推送作业的那一步。
 
 ## 3. 运行器与工具链
 
@@ -40,6 +48,7 @@
 | macOS | `macos-26-intel` | arm64、x64 | 两个架构都在 Intel x64 运行器上构建：x64 原生打包，arm64 交叉打包（electron-builder 取对应的 Electron） |
 | Windows | `windows-2025` | x64 | |
 | Linux | `ubuntu-24.04` | x64、arm64 | arm64 在 x64 运行器上交叉构建（`CGO_ENABLED=0` + `GOARCH=arm64`） |
+| Linux 镜像 | `ubuntu-24.04`、`ubuntu-24.04-arm` | amd64、arm64 | 镜像**原生**构建：amd64 在 `ubuntu-24.04`、arm64 在 `ubuntu-24.04-arm`，不做跨架构模拟 |
 
 工具链：Node 22（`22` → 取最新的 22.x）、Go 1.26.x。`GOTOOLCHAIN=local` 写死，不允许
 `go` 命令自行去下载别的工具链——装了哪个版本就用哪个版本，缺版本直接失败。
@@ -84,6 +93,8 @@ mock 替换 `electron`，不需要下载 Electron 二进制）。
 | linux-arm64 | `luwu-<版本>-linux-arm64.tar.gz` | `LuWu-<版本>-linux-arm64.AppImage`、`LuWu-<版本>-linux-arm64.deb` |
 
 服务包用 Go 的 `goos/goarch` 三元组命名，桌面包用 electron 的平台/架构叫法，两者一眼可分。
+
+镜像的东西**不在这 17 件里**：它们是单独一个产物包（见 §8），原生产物一个字节都不动。
 
 ### 同版本离线说明包
 
@@ -187,13 +198,75 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 汇总产物传成 `luwu-<版本>-bundle`，**保留 7 天**（`retention-days: 7`）：正式产物只在
 草稿 Release 里，Artifacts 只是这次发布的短期中转。
 
-## 8. 草稿 Release：不公开、不覆盖
+## 8. 镜像归档：同一个 bundle，四件平铺的上下文
+
+镜像**不在**原生产物那 17 件里，它跟着 `build.yml` 在汇总校验之后单独跑，最后合并成
+**单独一个** artifact `docker-luwu-<版本>`：
+
+| 文件 | 是什么 |
+| --- | --- |
+| `luwu-<版本>-docker-amd64.tar.gz` | `docker save \| gzip` 出来的 linux/amd64 镜像 |
+| `luwu-<版本>-docker-arm64.tar.gz` | `docker save \| gzip` 出来的 linux/arm64 镜像 |
+| `compose.yaml` | 取自 `deploy/docker/compose.yaml`（#41 提供），平铺 |
+| `docker.md` | 取自 `docs/installation/docker.md`（#41 提供），平铺 |
+| `DOCKER-SHA256SUMS` | 上面四件的 SHA-256，按文件名排序，写完立刻自核 |
+
+- **原生运行器**：amd64 在 `ubuntu-24.04`、arm64 在 `ubuntu-24.04-arm`，各跑各的，不做
+  跨架构模拟。
+- **最小构建上下文**：`prepare-docker-context.mjs` 把上下文凑成**四件平铺**——从这次构建
+  里那个已校验的 `luwu-<版本>-linux-<amd64|arm64>.tar.gz` 解出 `luwu` 与 `LICENSE`，加上
+  `deploy/docker/entrypoint.sh` 与 `deploy/docker/Dockerfile`。上下文里没有 `.git`、没有
+  `web/`、没有 `desktop/`、没有 `node_modules`，多一件少一件都失败；只按成员名解出那两件，
+  不整包解开。Dockerfile 里必须有 `RUN apk`（#41 的约定），少了直接失败。
+- **镜像里的 luwu 不另编一次**：它就是同一次构建、同一个 bundle 里那一份。
+- **OCI 标注**：`org.opencontainers.image.source` = `https://github.com/yarek-huang/LuWu`、
+  `org.opencontainers.image.revision` = `github.sha`、`org.opencontainers.image.version` =
+  本次版本。三个都用 `docker build --label` 写在命令行上，不依赖 Dockerfile 里的 ARG。
+- **只 inspect / save，绝不运行**：`docker image inspect` 核对架构、非 root `10001`、
+  健康检查（`Healthcheck.Test` 不是 `NONE`）、OCI 标注与入口，然后 `docker save | gzip`。
+  全程没有 `docker run`、没有 `docker exec`、没有 `docker compose up`——CI 里不启动产品。
+- **本地标签** `luwu:<版本>-amd64` / `luwu:<版本>-arm64`，归档名
+  `luwu-<版本>-docker-<架构>.tar.gz`；名字都在 `.github/scripts/docker-manifest.mjs` 一处定。
+- 每个架构的中间 artifact 叫 `docker-luwu-<版本>-<架构>`（前缀是 `docker-` 而不是
+  `luwu-`：汇总作业按 `luwu-*` 下载原生 17 件，两者绝不能撞在一起）。合并作业按架构分目录
+  下载（不用 `merge-multiple`），一件一件核对后再并入，最后生成 `DOCKER-SHA256SUMS` 并自核。
+
+## 9. 正式发布之后才推 GHCR
+
+`publish-image.yml` 是推镜像的**唯一**入口，触发条件只有 `release: published`——也就是
+**人**把草稿 Release 改成公开的那一刻。CI、Build、草稿 Release 都拿不到 `packages` 权限，
+所以那三步里不可能推镜像。
+
+1. **严格校验版本**：标签经 `TAG` 环境变量交给 `resolve-version.mjs`，不是 `v` 加严格
+   semver 就停。
+2. **只下同一个版本的资产**：`gh release download` 按精确文件名取那五件
+   （两个 `luwu-<版本>-docker-<架构>.tar.gz`、`compose.yaml`、`docker.md`、
+   `DOCKER-SHA256SUMS`），先 `sha256sum -c --strict DOCKER-SHA256SUMS`。
+3. **核对架构 / 版本 / 提交**：`verify-docker-assets.mjs` 把每份归档 `docker load` 回来
+   再 `docker image inspect`：架构与文件名一致、`org.opencontainers.image.version` 就是这个
+   版本、`org.opencontainers.image.revision` 就是标签指向的提交（提交号向
+   `repos/<repo>/commits/v<版本>` 问，不靠猜），顺带再核一遍非 root `10001` 与健康检查。
+4. **合成多架构**：逐架构推 `ghcr.io/yarek-huang/luwu:<版本>-amd64` / `-arm64` 拿到 digest，
+   再用 `docker buildx imagetools create` 用两个 digest 合成**精确版本**的多架构清单
+   `ghcr.io/yarek-huang/luwu:<版本>`——不是把两个标签凑一起，而是一个真正的 manifest list。
+5. **浮动标签只在当前正式最新发布**：`latest`、`<major>.<minor>`、`<major>` 只在
+   `github.event.release.prerelease` 为假、且 `releases/latest` 的 `tag_name` 就是本次标签时
+   才打。**预发布绝不会抢占 stable**：预发布一律不打浮动标签，补发旧版本也不打（那时
+   `releases/latest` 不是它）。脚本里再拦一道——`FLOATING=true` 配上带预发布后缀的版本会
+   直接失败。
+6. **认证只出现在推送作业**：`docker login ghcr.io` 只出现一次，用的就是
+   `github.token`（`packages: write`），校验作业里没有它。不引用任何 `secrets.`。
+7. **禁止执行镜像内容**：没有 `docker run`、没有 `docker exec`，也没有 `eval` 或
+   `curl | sh` 之类的东西；标签与版本只经环境变量进脚本，且先过严格 semver 校验，
+   任何东西都不拼进命令行。
+
+## 10. 草稿 Release：不公开、不覆盖
 
 `release.yml` 的发布作业只做一件事：
 
 ```bash
 gh release view "$TAG" --repo "$GITHUB_REPOSITORY"   # 已存在（含草稿）→ 直接失败
-gh release create "$TAG" --draft --verify-tag --title ... --notes-file notes.md release/*
+gh release create "$TAG" --draft --verify-tag --title ... --notes-file notes.md release/* docker/*
 ```
 
 - **永远草稿**：`--draft` 写死，脚本里没有 `gh release edit`、没有 `--latest`，全仓也没有
@@ -202,17 +275,22 @@ gh release create "$TAG" --draft --verify-tag --title ... --notes-file notes.md 
   出来；标签只由人推。
 - **绝不覆盖**：先 `gh release view` 查同名 Release，存在就 `exit 1`；没有 `--clobber`、
   没有 `gh release delete`，不会删了重来，也不会改已有草稿的内容。
+- **两包各自先复核**：原生产物按 `SHA256SUMS`、镜像产物包按 `DOCKER-SHA256SUMS` 各跑一次
+  `sha256sum -c --strict`，两处都过了才创建草稿；两包一起作为附件挂上去。
 - 只有 `verify`、`build` 都成功才会跑到这一步（`needs: [verify, build]`）。
 - Release 正文写明产物未签名、未公证，以及各平台首次打开会遇到什么。
+- 草稿阶段**不推镜像**：这个作业的权限只有 `contents: write`，连 `packages:` 都没有。
 
-## 9. 明确不做的事
+## 11. 明确不做的事
 
-- 不在 CI 里启动产品：不跑 `luwu serve`、不启动 Electron、不连节点、不碰任何真实数据目录。
-- 不 `git push`、不触发别的仓库或工作流、不发 npm 包、不推镜像。
+- 不在 CI 里启动产品：不跑 `luwu serve`、不启动 Electron、不连节点、不碰任何真实数据目录，
+  也**不运行镜像**（只有 `docker build` / `inspect` / `save` / `load` / `tag` / `push`）。
+- 不 `git push`、不触发别的仓库或工作流、不发 npm 包。
 - 不签名、不公证、不发布、不把草稿改成公开。
+- 不在测试、构建与草稿阶段推镜像：推 GHCR 只在人工正式发布之后由 `publish-image.yml` 做。
 - 不引用任何秘密；不使用第三方 action（只用 `actions/*` 官方 action 与本地可复用工作流）。
 
-## 10. 本地校验
+## 12. 本地校验
 
 ```bash
 # 工作流静态校验（读取 .github/workflows 下的文件）
@@ -230,11 +308,14 @@ go run github.com/rhysd/actionlint/cmd/actionlint@latest
 ```
 
 `internal/ci` 里断言的是本文档写下的每一条硬约束：触发条件不双跑、顶层只读、只有发布
-作业能写、`--publish never` 与签名变量清空、`run` 步骤里没有表达式插值、只钉官方 action 到精确版本、
-只用三个标准运行器、矩阵与产物清单一致、文档在位。
+作业能写、只有推送作业能写 `packages`、`--publish never` 与签名变量清空、`run` 步骤里没有
+表达式插值、只钉官方 action 到精确版本、只用标准公开运行器（含 `ubuntu-24.04-arm`）、
+矩阵与产物清单一致、镜像只 `docker image inspect` / `docker save` 而绝不运行、浮动标签只在
+当前正式最新发布上打、文档在位。
 
-## 11. 未在本轮验证的部分
+## 13. 未在本轮验证的部分
 
-本地只做了静态校验（见 [docs/acceptance/31.md](acceptance/31.md)）。真实的
-GitHub Actions 运行、五个平台的交叉打包、产物的实际可运行性，都需要推到远端由人核对：
-本轮没有推送、没有触发远端工作流。
+本地只做了静态校验（见 [docs/acceptance/31.md](acceptance/31.md) 与
+[docs/acceptance/42.md](acceptance/42.md)）。真实的 GitHub Actions 运行、五个平台的交叉
+打包、镜像的实际构建与 GHCR 推送、产物的实际可运行性，都需要推到远端由人核对：本轮没有
+推送、没有触发远端工作流，也没有在本地构建过镜像（`deploy/docker/*` 要等 #41 集成之后才有）。
