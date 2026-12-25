@@ -22,12 +22,20 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/yarek-huang/LuWu/internal/blob"
+	"github.com/yarek-huang/LuWu/internal/dispatch"
 	"github.com/yarek-huang/LuWu/internal/httpapi"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 	"github.com/yarek-huang/LuWu/internal/terminal"
 	"github.com/yarek-huang/LuWu/web"
 )
+
+// DispatchFactory 构建派发服务。派发必须用控制服务自己的存储与内容寻址存储，
+// 所以装配方给的是一个工厂而不是一个已经建好的服务：Open 在存储就绪之后调用它。
+//
+// 它拿到的存储就是这一个服务实例的存储，注册也只对这一份存储生效，因此同一个
+// 进程里的两个控制服务实例互不可见。
+type DispatchFactory func(store *sqlite.Store, blobs *blob.Store) *dispatch.Service
 
 // Version identifies this build in health reports and backup manifests.
 const Version = "0.1.0-dev"
@@ -89,6 +97,12 @@ type Config struct {
 	// TerminalOptions tunes the terminal bridge (flow control bounds, control
 	// TTL). Zero values fall back to the §6.2 defaults.
 	TerminalOptions terminal.Options
+
+	// Dispatch builds the dispatch service once the store and the content
+	// addressed store exist. Left nil (the default in this build) no dispatch
+	// service is registered and every dispatch endpoint answers 503: this build
+	// is not wired to any node runtime, so it cannot dispatch.
+	Dispatch DispatchFactory
 }
 
 func (c Config) normalize() Config {
@@ -119,6 +133,7 @@ type Control struct {
 	cfg             Config
 	store           *sqlite.Store
 	terminals       *terminal.Bridge
+	dispatch        *dispatch.Service
 	lock            *sqlite.DirLock
 	api             *httpapi.Server
 	installation    sqlite.Installation
@@ -200,6 +215,16 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		c.terminals = terminal.NewBridge(store, cfg.TerminalSource, termOpts)
 	}
 
+	// Dispatch is registered against this store instance, after the store and
+	// the blobs exist and before the browser entry can serve a request. Without
+	// a factory nothing is registered and the dispatch endpoints answer 503.
+	if cfg.Dispatch != nil {
+		if svc := cfg.Dispatch(store, blobs); svc != nil {
+			httpapi.RegisterDispatch(store, svc)
+			c.dispatch = svc
+		}
+	}
+
 	c.api, err = httpapi.New(httpapi.Deps{
 		Store:        store,
 		NodeProbe:    cfg.NodeProbe,
@@ -219,6 +244,12 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		Version:        Version,
 	})
 	if err != nil {
+		if c.dispatch != nil {
+			// The registration is keyed by this store instance; a start that
+			// fails must not leave it behind.
+			httpapi.UnregisterDispatch(store)
+			c.dispatch = nil
+		}
 		_ = store.Close()
 		_ = lock.Release()
 		return nil, err
@@ -305,6 +336,13 @@ func (c *Control) Close() error {
 		// Detaching every terminal connection comes first: no input frame may
 		// outlive the store it would be recorded in.
 		c.terminals.Close()
+	}
+	if c.dispatch != nil && c.store != nil {
+		// The dispatch service is registered against this store instance, so it
+		// goes away with it: a later instance of the same data directory must
+		// not find a service pointing at a closed store.
+		httpapi.UnregisterDispatch(c.store)
+		c.dispatch = nil
 	}
 	if c.store != nil {
 		if err := c.store.Close(); err != nil {
