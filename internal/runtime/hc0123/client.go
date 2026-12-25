@@ -87,6 +87,10 @@ const (
 
 // Dial 在已建立的传输上完成握手并返回连接。
 // 握手失败时返回的结论仍可用于诊断：调用方应把 CapabilityReport 记入能力快照。
+//
+// 传输的所有权不因调用失败而转移：只有在读循环已经启动、必须靠关闭来解除阻塞时
+// （握手超时或调用方 ctx 到期）本包才会关闭它；ctx 在动手前就已结束时，
+// 返回的连接按本地逻辑关闭收拢，不再承载任何 RPC，而传输留给调用方关闭。
 func Dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser) (*Client, runtime.CapabilitySnapshot, error) {
 	return dial(ctx, node, tr, HandshakeTimeout)
 }
@@ -105,14 +109,18 @@ func dial(ctx context.Context, node runtime.NodeID, tr io.ReadWriteCloser, limit
 		channels: make(map[uint32]*streamBuffer),
 		done:     make(chan struct{}),
 	}
-	go c.readLoop()
 
 	snap := runtime.CapabilitySnapshot{Node: node}
-	// 动手之前就已经取消的 ctx：一个字节都不写。没有任何请求在等待，
-	// 也就没有需要解除的阻塞，因此不关底层传输（连接归调用方关闭）。
+	// 动手之前就已经取消的 ctx：一个字节都不读、不写，也不启动读循环——
+	// 没有读者的连接不能再承载后续 RPC，所以按本地逻辑关闭收拢（见 closeLocal）。
+	// 没有任何请求在等待，也就没有需要解除的阻塞，因此不关底层传输（连接归调用方关闭）。
 	if err := ctx.Err(); err != nil {
-		return c, snap, handshakeError(ctx, limit)
+		reason := handshakeError(ctx, limit)
+		c.closeLocal(reason)
+		return c, snap, reason
 	}
+
+	go c.readLoop()
 
 	// 握手期间由看门狗兜底：底层只有 io.ReadWriteCloser，没有 deadline 接口，
 	// 阻塞中的写与读只能靠关闭传输来解除。
@@ -430,6 +438,25 @@ func (c *Client) fail(err error) {
 //
 // 关闭不发送任何 RPC：断开连接不等于停止远端程序，也不构成远端进程已结束的证据。
 func (c *Client) shutdown(cause error) error {
+	return c.end(cause, true)
+}
+
+// closeLocal 是只有本地语义的收拢：连接不再承载任何调用，但底层传输不归它关。
+//
+// 它用于“读循环根本没启动”的结论——握手动手之前 ctx 已经结束。这时一个字节都没有
+// 读写，没有任何阻塞需要解除，因此不关闭传输：传输的所有权始终在调用方手里，
+// 本包也不为此新增任何显式的关闭策略（不新增参数、不改 Dial 签名）。
+// 反过来，这条连接此后也不会替调用方关掉传输：Close 在这里是幂等的空操作。
+//
+// 之所以必须本地关掉而不是原样返回：没有读循环就没有读者，任何后续 RPC 都等不到
+// 响应，只有置 closed 才能让它们立刻按不可达返回，而不是挂在调用方自己的时限上。
+func (c *Client) closeLocal(cause error) {
+	_ = c.end(cause, false)
+}
+
+// end 是 shutdown 与 closeLocal 的共同实现。closeTransport 只对启动过读循环的连接
+// 为真：只有那时才存在需要靠关闭来解除的阻塞。
+func (c *Client) end(cause error, closeTransport bool) error {
 	c.mu.Lock()
 	if c.closed {
 		// 已经关过：原因归第一个调用者，其余调用者不改写它。
@@ -445,7 +472,10 @@ func (c *Client) shutdown(cause error) error {
 	c.mu.Unlock()
 
 	reason := c.closeCause()
-	closeErr := c.tr.Close()
+	var closeErr error
+	if closeTransport {
+		closeErr = c.tr.Close()
+	}
 	// done 与 pending 的释放都在上面那把锁的胜者手里，因此各自只会发生一次。
 	close(c.done)
 	c.failPending(pending, reason)

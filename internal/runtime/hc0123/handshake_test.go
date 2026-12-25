@@ -19,12 +19,15 @@ import (
 // 或真实进程。对端是一个最小的固定发行版应答器，可以停在任何一步（不读、答一半、
 // 干脆不答、直接关），用来复现阻塞写、阻塞读与断线。
 
-// countingTransport 包住底层传输，记录写与关的次数：
-// “取消时一个字节都不写”与“超时时关闭底层传输”都是可观察的事实，不靠猜。
+// countingTransport 包住底层传输，记录读、写与关的次数：
+// “取消时一个字节都不读写”与“超时时关闭底层传输”都是可观察的事实，不靠猜。
+// 读在调用底层之前计数——阻塞在读上的实现同样要暴露出来。
 type countingTransport struct {
 	tr io.ReadWriteCloser
 
 	mu      sync.Mutex
+	reads   int
+	read    int
 	writes  int
 	written int
 	closes  int
@@ -34,7 +37,16 @@ func newCountingTransport(tr io.ReadWriteCloser) *countingTransport {
 	return &countingTransport{tr: tr}
 }
 
-func (t *countingTransport) Read(p []byte) (int, error) { return t.tr.Read(p) }
+func (t *countingTransport) Read(p []byte) (int, error) {
+	t.mu.Lock()
+	t.reads++
+	t.mu.Unlock()
+	n, err := t.tr.Read(p)
+	t.mu.Lock()
+	t.read += n
+	t.mu.Unlock()
+	return n, err
+}
 
 func (t *countingTransport) Write(p []byte) (int, error) {
 	t.mu.Lock()
@@ -55,6 +67,13 @@ func (t *countingTransport) counts() (writes, written, closes int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.writes, t.written, t.closes
+}
+
+// readCounts 返回读的次数与字节数：读循环没有启动时两者都必须是 0。
+func (t *countingTransport) readCounts() (reads, read int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.reads, t.read
 }
 
 // coreMode 决定管道对端怎么扮演 core。
@@ -446,8 +465,8 @@ func TestDialDeadlineUnblocksABlockingWrite(t *testing.T) {
 	}
 }
 
-// 验收：预取消的 ctx 一个字节都不写，也不关底层传输。
-func TestDialWritesNothingWhenContextAlreadyCanceled(t *testing.T) {
+// 验收：预取消的 ctx 一个字节都不读写，也不关底层传输；返回的连接按本地逻辑关闭收拢。
+func TestDialPreCanceledReadsAndWritesNothing(t *testing.T) {
 	tr, core := dialPipe(t, coreAnswer)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -457,31 +476,97 @@ func TestDialWritesNothingWhenContextAlreadyCanceled(t *testing.T) {
 	if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
 		t.Fatalf("err = %v, want luwu_timeout", err)
 	}
-	if writes, written, _ := tr.counts(); writes != 0 || written != 0 {
-		t.Fatalf("writes = %d (%d bytes), want none", writes, written)
-	}
-	if _, _, closes := tr.counts(); closes != 0 {
-		t.Fatalf("transport closes = %d, want 0: nothing was blocking", closes)
-	}
 	if snap.Node != "node-a" {
 		t.Fatalf("snapshot node = %q", snap.Node)
 	}
 	if client == nil {
 		t.Fatal("Dial must return the client for diagnosis")
 	}
-	// 预取消之后的普通调用同样不写。
-	_, err = client.GetTerminal(ctx, runtime.TerminalRef{Address: "t7"})
-	if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
-		t.Fatalf("call err = %v, want luwu_timeout", err)
+	// 检查必须在启动读循环之前：没有读者，传输的读端也一次都不该被碰。
+	// 稍等一下再看，是为了让“偷偷起了个读者”的实现暴露出来。
+	time.Sleep(50 * time.Millisecond)
+	if writes, written, closes := tr.counts(); writes != 0 || written != 0 || closes != 0 {
+		t.Fatalf("writes = %d (%d bytes), closes = %d, want none", writes, written, closes)
 	}
-	if writes, written, _ := tr.counts(); writes != 0 || written != 0 {
-		t.Fatalf("writes = %d (%d bytes) after a canceled call, want none", writes, written)
+	if reads, read := tr.readCounts(); reads != 0 || read != 0 {
+		t.Fatalf("reads = %d (%d bytes), want none", reads, read)
 	}
+	// 没有读者就没有能应答的调用：连接在本地已经关掉（不是靠关传输）。
+	if !client.closedState() {
+		t.Fatal("a pre-canceled dial must leave the connection locally closed")
+	}
+	if n := client.pendingCount(); n != 0 {
+		t.Fatalf("pending = %d, want 0", n)
+	}
+	// 传输的所有权没有转移：本包不关它，Close 在这里是幂等的空操作。
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if _, _, closes := tr.counts(); closes != 0 {
+		t.Fatalf("transport closes = %d, want 0: the transport stays with the caller", closes)
+	}
 	if errs := core.failuresSnapshot(); len(errs) != 0 {
 		t.Fatalf("peer failures = %v", errs)
+	}
+}
+
+// 验收：预取消之后返回的连接不能再承载后续 RPC——没有读者，任何调用都必须立刻
+// 按不可达返回，既不挂在调用方自己的时限上，也不往上游写一个字节。
+func TestPreCanceledClientRejectsLaterCallsWithoutBlocking(t *testing.T) {
+	tr, _ := dialPipe(t, coreAnswer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	client, _, err := dial(ctx, "node-a", tr, 30*time.Second)
+	if !runtime.IsKind(err, runtime.ErrLuwuTimeout) {
+		t.Fatalf("err = %v, want luwu_timeout", err)
+	}
+
+	// 三个 Background 调用（普通请求、启动、订阅）：都没有时限，实现若还允许发请求，
+	// 这里就会一直挂着。
+	results := make(chan error, 3)
+	go func() {
+		_, err := client.GetTerminal(context.Background(), runtime.TerminalRef{Address: "t7"})
+		results <- err
+	}()
+	go func() {
+		_, err := client.StartOnce(context.Background(), runtime.StartRequest{Argv: []string{"claude"}})
+		results <- err
+	}()
+	go func() {
+		_, err := client.SubscribeSnapshot(context.Background(), runtime.SubscribeRequest{Node: "node-a"})
+		results <- err
+	}()
+
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-results:
+			if !runtime.IsKind(err, runtime.ErrUnreachable) {
+				t.Fatalf("call err = %v, want unreachable from a locally closed connection", err)
+			}
+			// 原因仍是握手那一次的超时：调用方看得出这台节点为什么不可用。
+			var luwu *runtime.Error
+			if !errors.As(err, &luwu) {
+				t.Fatalf("err = %T, want *runtime.Error", err)
+			}
+			if !runtime.IsKind(luwu.Cause, runtime.ErrLuwuTimeout) {
+				t.Fatalf("cause = %v, want the handshake timeout", luwu.Cause)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("a call on a pre-canceled connection blocked instead of failing")
+		}
+	}
+
+	// 没有读者的连接不往上游发任何东西：不写，也不读。
+	if writes, written, _ := tr.counts(); writes != 0 || written != 0 {
+		t.Fatalf("writes = %d (%d bytes), want none", writes, written)
+	}
+	if reads, read := tr.readCounts(); reads != 0 || read != 0 {
+		t.Fatalf("reads = %d (%d bytes), want none", reads, read)
+	}
+	if n := client.pendingCount(); n != 0 {
+		t.Fatalf("pending = %d, want 0", n)
 	}
 }
 
