@@ -263,3 +263,260 @@ describe("会话接口的线上形状", () => {
     expect(calls[0]?.headers["X-LuWu-CSRF"]).toBeUndefined();
   });
 });
+
+describe("管理员口令登录（未登录页）", () => {
+  const unauthorized = vi.fn(async () => {
+    throw Object.assign(new Error("unauthenticated"), {
+      status: 401,
+      error: { code: "UNAUTHENTICATED", message: "缺少会话 Cookie", retryable: false },
+    });
+  });
+
+  it("password_enabled 为 false 时只显示一次性引导凭据", async () => {
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: false, mode: "active", read_only: false })),
+    });
+    render(<App client={client} autoRestore />);
+
+    await waitFor(() => expect(screen.getByLabelText("一次性引导凭据")).toBeTruthy());
+    await waitFor(() => expect(client.sessionMethods).toHaveBeenCalledTimes(1));
+    expect(screen.queryByLabelText("管理员口令")).toBeNull();
+    expect(screen.queryByRole("button", { name: "口令登录" })).toBeNull();
+  });
+
+  it("替身客户端没有 sessionMethods 时优雅降级，仍只显示一次性引导凭据", async () => {
+    const client = shellClient({ session: unauthorized });
+    render(<App client={client} autoRestore />);
+
+    await waitFor(() => expect(screen.getByLabelText("一次性引导凭据")).toBeTruthy());
+    expect(screen.queryByLabelText("管理员口令")).toBeNull();
+  });
+
+  it("password_enabled 为 true 时显示管理员口令登录，成功后进入值班台", async () => {
+    const loginWithPassword = vi.fn(async () => ({ ...session, password_enabled: true }));
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: true, mode: "active", read_only: false })),
+      loginWithPassword,
+    });
+    render(<App client={client} autoRestore />);
+
+    const field = (await waitFor(() => screen.getByLabelText("管理员口令"))) as HTMLInputElement;
+    expect(field.type).toBe("password");
+    // 下方的一次性引导凭据一并保留。
+    expect(screen.getByLabelText("一次性引导凭据")).toBeTruthy();
+
+    fireEvent.change(field, { target: { value: "  pass with spaces  " } });
+    fireEvent.click(screen.getByRole("button", { name: "口令登录" }));
+
+    await waitFor(() => expect(loginWithPassword).toHaveBeenCalledWith("  pass with spaces  "));
+    await waitFor(() => expect(screen.getByRole("button", { name: "收件箱" })).toBeTruthy());
+    // 登录成功后口令输入框不再留在界面上。
+    expect(screen.queryByLabelText("管理员口令")).toBeNull();
+  });
+
+  it("空口令不提交", async () => {
+    const loginWithPassword = vi.fn(async () => ({ ...session, password_enabled: true }));
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: true, mode: "active", read_only: false })),
+      loginWithPassword,
+    });
+    render(<App client={client} autoRestore />);
+
+    const button = (await waitFor(() => screen.getByRole("button", { name: "口令登录" }))) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.submit(button.closest("form") as HTMLFormElement);
+    expect(loginWithPassword).not.toHaveBeenCalled();
+  });
+
+  it("429 限流如实显示服务端错误，下方一次性引导凭据仍能登录", async () => {
+    const bootstrap = vi.fn(async () => ({ ...session, password_enabled: true }));
+    const loginWithPassword = vi.fn(async () => {
+      throw Object.assign(new Error("rate limited"), {
+        status: 429,
+        error: {
+          code: "RATE_LIMITED",
+          message: "口令尝试过于频繁，请稍后再试或使用一次性引导凭据",
+          retryable: true,
+        },
+      });
+    });
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: true, mode: "active", read_only: false })),
+      loginWithPassword,
+      bootstrap,
+    });
+    render(<App client={client} autoRestore />);
+
+    const field = (await waitFor(() => screen.getByLabelText("管理员口令"))) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "wrong-password-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "口令登录" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("口令尝试过于频繁，请稍后再试或使用一次性引导凭据"),
+    );
+    // 仍停留在未登录页，一次性引导凭据照常可用。
+    const credential = screen.getByLabelText("一次性引导凭据") as HTMLInputElement;
+    fireEvent.change(credential, { target: { value: "bootstrap-token-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "换取会话" }));
+
+    await waitFor(() => expect(bootstrap).toHaveBeenCalledWith("bootstrap-token-1"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "收件箱" })).toBeTruthy());
+  });
+
+  it("401 口令被拒同样如实显示服务端错误", async () => {
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: true, mode: "active", read_only: false })),
+      loginWithPassword: vi.fn(async () => {
+        throw Object.assign(new Error("rejected"), {
+          status: 401,
+          error: { code: "PASSWORD_REJECTED", message: "登录口令无效或未启用", retryable: false },
+        });
+      }),
+    });
+    render(<App client={client} autoRestore />);
+
+    const field = (await waitFor(() => screen.getByLabelText("管理员口令"))) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "wrong-password-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "口令登录" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("登录口令无效或未启用"));
+    expect(screen.queryByRole("button", { name: "收件箱" })).toBeNull();
+  });
+});
+
+describe("已登录端的口令管理", () => {
+  it("readOnly 恢复模式下不显示口令管理入口", async () => {
+    const client = shellClient({
+      session: vi.fn(async () => ({ ...session, read_only: true, password_enabled: true })),
+    });
+    render(<App client={client} autoRestore />);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "退出本端" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /口令/ })).toBeNull();
+  });
+
+  it("已启用口令的会话显示「管理口令（已启用）」", async () => {
+    const client = shellClient({
+      session: vi.fn(async () => ({ ...session, read_only: false, password_enabled: true })),
+    });
+    render(<App client={client} autoRestore />);
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "管理口令（已启用）" })).toBeTruthy());
+  });
+
+  it("首次设置口令：拦截长度不足与两次不一致，成功后回调并收起面板", async () => {
+    const setPassword = vi.fn(async () => ({ password_enabled: true, updated_at: 100 }));
+    const client = shellClient({ setPassword });
+    const onPasswordChanged = vi.fn();
+    render(<SessionControls client={client} onLogout={vi.fn()} onPasswordChanged={onPasswordChanged} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "设置登录口令" }));
+    const newField = screen.getByLabelText("新口令") as HTMLInputElement;
+    const confirmField = screen.getByLabelText("确认新口令") as HTMLInputElement;
+    expect(newField.type).toBe("password");
+    expect(confirmField.type).toBe("password");
+
+    fireEvent.change(newField, { target: { value: "short" } });
+    fireEvent.change(confirmField, { target: { value: "short" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存口令" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("新口令至少需要 10 个字符"));
+    expect(setPassword).not.toHaveBeenCalled();
+
+    fireEvent.change(newField, { target: { value: "long-enough-pass-1" } });
+    fireEvent.change(confirmField, { target: { value: "long-enough-pass-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存口令" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("两次输入的口令不一致"));
+    expect(setPassword).not.toHaveBeenCalled();
+
+    fireEvent.change(confirmField, { target: { value: "long-enough-pass-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存口令" }));
+
+    await waitFor(() => expect(setPassword).toHaveBeenCalledWith("long-enough-pass-1"));
+    // 首次设置不带当前口令（只传一个参数）。
+    expect(setPassword.mock.calls[0]).toEqual(["long-enough-pass-1"]);
+    await waitFor(() => expect(onPasswordChanged).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("已启用登录口令"));
+    expect(screen.queryByLabelText("新口令")).toBeNull();
+    expect(screen.getByRole("button", { name: "管理口令（已启用）" })).toBeTruthy();
+  });
+
+  it("修改已有口令时带上当前口令；服务端拒绝时如实提示", async () => {
+    const setPassword = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error("bad"), {
+          status: 400,
+          error: { code: "INVALID_BODY", message: "当前口令不正确", retryable: false },
+        }),
+      )
+      .mockResolvedValueOnce({ password_enabled: true, updated_at: 200 });
+    const client = shellClient({ setPassword });
+    const onPasswordChanged = vi.fn();
+    render(
+      <SessionControls client={client} onLogout={vi.fn()} passwordEnabled onPasswordChanged={onPasswordChanged} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "管理口令（已启用）" }));
+    const current = screen.getByLabelText("当前口令") as HTMLInputElement;
+    const next = screen.getByLabelText("新口令") as HTMLInputElement;
+    const confirm = screen.getByLabelText("确认新口令") as HTMLInputElement;
+
+    fireEvent.change(current, { target: { value: "old-password-123" } });
+    fireEvent.change(next, { target: { value: "new-password-123" } });
+    fireEvent.change(confirm, { target: { value: "new-password-123" } });
+    fireEvent.click(screen.getByRole("button", { name: "更新口令" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("当前口令不正确"));
+    expect(setPassword).toHaveBeenCalledWith("new-password-123", "old-password-123");
+
+    fireEvent.click(screen.getByRole("button", { name: "更新口令" }));
+    await waitFor(() => expect(onPasswordChanged).toHaveBeenCalledWith(true));
+    expect(screen.queryByLabelText("当前口令")).toBeNull();
+  });
+
+  it("清除口令退回纯凭据登录，成功后清空输入并通知", async () => {
+    const clearPassword = vi.fn(async () => ({ password_enabled: false }));
+    const client = shellClient({ clearPassword });
+    const onPasswordChanged = vi.fn();
+    render(
+      <SessionControls client={client} onLogout={vi.fn()} passwordEnabled onPasswordChanged={onPasswordChanged} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "管理口令（已启用）" }));
+    fireEvent.change(screen.getByLabelText("当前口令"), { target: { value: "old-password-123" } });
+    fireEvent.click(screen.getByRole("button", { name: "清除口令（退回纯凭据登录）" }));
+
+    await waitFor(() => expect(clearPassword).toHaveBeenCalledWith("old-password-123"));
+    await waitFor(() => expect(onPasswordChanged).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("已清除登录口令"));
+    expect(screen.queryByLabelText("当前口令")).toBeNull();
+    expect(screen.getByRole("button", { name: "设置登录口令" })).toBeTruthy();
+    expect(screen.queryByDisplayValue("old-password-123")).toBeNull();
+  });
+
+  it("清除口令时当前口令为空不提交", async () => {
+    const clearPassword = vi.fn(async () => ({ password_enabled: false }));
+    const client = shellClient({ clearPassword });
+    render(<SessionControls client={client} onLogout={vi.fn()} passwordEnabled />);
+
+    fireEvent.click(screen.getByRole("button", { name: "管理口令（已启用）" }));
+    fireEvent.click(screen.getByRole("button", { name: "清除口令（退回纯凭据登录）" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("请输入当前口令"));
+    expect(clearPassword).not.toHaveBeenCalled();
+  });
+
+  it("readOnly 时连已设置口令的入口也隐藏", () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} readOnly passwordEnabled />);
+
+    expect(screen.queryByRole("button", { name: /口令/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "生成配对凭据" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "退出本端" })).toBeTruthy();
+  });
+});

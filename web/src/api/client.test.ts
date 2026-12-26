@@ -105,3 +105,82 @@ describe("客户端的写边界", () => {
     });
   });
 });
+
+describe("管理员口令登录与口令管理", () => {
+  const sessionInfo = {
+    session_id: "ses-1",
+    actor_id: "act-1",
+    csrf_token: "csrf-from-login",
+    expires_at: 2_000_000,
+    mode: "active",
+    read_only: false,
+    password_enabled: true,
+  };
+
+  it("sessionMethods 走 GET，不带 CSRF 与幂等键", async () => {
+    const { client, calls } = clientWith({ password_enabled: true, mode: "active", read_only: false });
+    const methods = await client.sessionMethods();
+
+    expect(methods).toEqual({ password_enabled: true, mode: "active", read_only: false });
+    expect(calls[0]?.url).toBe("/api/v1/session/methods");
+    expect(calls[0]?.init.method).toBe("GET");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBeUndefined();
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toBeUndefined();
+  });
+
+  it("loginWithPassword 走正文 POST，不带 CSRF 与幂等键，成功后保存返回的 CSRF", async () => {
+    const calls: Call[] = [];
+    const client = new LuWuClient({ fetchImpl: fakeFetch(sessionInfo, calls) });
+    // 即便客户端手里已有旧令牌，口令登录也不该带 CSRF。
+    client.setCSRF("stale-csrf");
+
+    const info = await client.loginWithPassword("correct horse battery");
+
+    expect(info.csrf_token).toBe("csrf-from-login");
+    expect(calls[0]?.url).toBe("/api/v1/session/password");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBeUndefined();
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toBeUndefined();
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ password: "correct horse battery" });
+
+    // 之后的写动作带上刚换回来的 CSRF 令牌。
+    await client.logout();
+    expect(calls[1]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-from-login");
+  });
+
+  it("setPassword 首次设置只传新口令，带 CSRF、不带幂等键", async () => {
+    const { client, calls } = clientWith({ password_enabled: true, updated_at: 123 });
+    const result = await client.setPassword("a-long-enough-password");
+
+    expect(result).toEqual({ password_enabled: true, updated_at: 123 });
+    expect(calls[0]?.url).toBe("/api/v1/session/password");
+    expect(calls[0]?.init.method).toBe("PUT");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toBeUndefined();
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ new_password: "a-long-enough-password" });
+  });
+
+  it("setPassword 修改已有口令时同时传当前口令", async () => {
+    const { client, calls } = clientWith({ password_enabled: true, updated_at: 456 });
+    await client.setPassword("new-password-123", "old-password-123");
+
+    expect(calls[0]?.init.method).toBe("PUT");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      current_password: "old-password-123",
+      new_password: "new-password-123",
+    });
+  });
+
+  it("clearPassword 走 POST /clear，带 CSRF、不带幂等键", async () => {
+    const { client, calls } = clientWith({ password_enabled: false });
+    const result = await client.clearPassword("old-password-123");
+
+    expect(result).toEqual({ password_enabled: false });
+    expect(calls[0]?.url).toBe("/api/v1/session/password/clear");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toBeUndefined();
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ current_password: "old-password-123" });
+  });
+});

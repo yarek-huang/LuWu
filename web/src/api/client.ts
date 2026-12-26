@@ -32,6 +32,15 @@ export type SessionInfo = {
   expires_at: number;
   mode: string;
   read_only: boolean;
+  /** 服务端是否启用了管理员登录口令；老桩数据未传时视为 false。 */
+  password_enabled?: boolean;
+};
+
+/** 未登录时也能读到的登录方式摘要（GET /api/v1/session/methods）。 */
+export type SessionMethods = {
+  password_enabled: boolean;
+  mode: string;
+  read_only: boolean;
 };
 
 export type FactView = {
@@ -702,6 +711,55 @@ export class LuWuClient {
   async logout(): Promise<void> {
     await this.request("DELETE", "/api/v1/session", undefined, { csrf: true, idempotent: false });
     this.csrf = "";
+  }
+
+  /** sessionMethods 读取登录方式摘要（未登录可调，不带 CSRF、不带幂等键）。 */
+  async sessionMethods(): Promise<SessionMethods> {
+    return this.request<SessionMethods>("GET", "/api/v1/session/methods", undefined, { csrf: false });
+  }
+
+  /**
+   * loginWithPassword 用管理员口令换取会话：与 bootstrap 一样拿回 CSRF 令牌；
+   * 不做幂等去重，也不带 CSRF（此时还没有会话）。
+   */
+  async loginWithPassword(password: string): Promise<SessionInfo> {
+    const data = await this.request<SessionInfo>(
+      "POST",
+      "/api/v1/session/password",
+      { password },
+      { idempotent: false, csrf: false },
+    );
+    this.csrf = data.csrf_token;
+    return data;
+  }
+
+  /**
+   * setPassword 设置或修改管理员登录口令。首次设置只传新口令；修改已有口令时
+   * 同时传当前口令。已登录的写动作，带 CSRF，不走幂等键。
+   */
+  async setPassword(
+    newPassword: string,
+    currentPassword?: string,
+  ): Promise<{ password_enabled: boolean; updated_at: number }> {
+    const body = currentPassword
+      ? { current_password: currentPassword, new_password: newPassword }
+      : { new_password: newPassword };
+    return this.request<{ password_enabled: boolean; updated_at: number }>(
+      "PUT",
+      "/api/v1/session/password",
+      body,
+      { idempotent: false },
+    );
+  }
+
+  /** clearPassword 清除管理员登录口令，退回纯凭据登录。 */
+  async clearPassword(currentPassword: string): Promise<{ password_enabled: boolean }> {
+    return this.request<{ password_enabled: boolean }>(
+      "POST",
+      "/api/v1/session/password/clear",
+      { current_password: currentPassword },
+      { idempotent: false },
+    );
   }
 
   /**

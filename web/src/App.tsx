@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { LuWuClient } from "./api/client";
+import { LuWuClient, type SessionInfo } from "./api/client";
 import { InboxPage } from "./features/inbox/InboxPage";
 import { NodesPage } from "./features/nodes/NodesPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
@@ -30,22 +30,52 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
   const autoRestore = props.autoRestore ?? props.client === undefined;
   const [auth, setAuth] = useState<Auth>(() => (props.client !== undefined && !props.autoRestore ? "ready" : "checking"));
   const [credential, setCredential] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [readOnly, setReadOnly] = useState(false);
+  const [passwordEnabled, setPasswordEnabled] = useState(false);
   const [route, setRoute] = useState<Route>({ name: "inbox" });
+
+  // 会话响应里带来只读标记与口令开关；老桩数据没带 password_enabled 时视为未启用。
+  const applySession = useCallback((info: SessionInfo, fallbackPasswordEnabled = false) => {
+    setReadOnly(Boolean(info.read_only));
+    setPasswordEnabled(info.password_enabled ?? fallbackPasswordEnabled);
+  }, []);
 
   const bootstrap = useCallback(
     async (token: string) => {
       try {
-        await client.bootstrap(token);
+        const info = await client.bootstrap(token);
+        applySession(info ?? ({} as SessionInfo), passwordEnabled);
         setCredential("");
         setAuth("ready");
         setError(null);
+        setPasswordError(null);
       } catch (err) {
         const failure = err as { error?: { message?: string } };
         setError(failure.error?.message ?? "引导凭据无法使用");
       }
     },
-    [client],
+    [applySession, client, passwordEnabled],
+  );
+
+  // 管理员口令换取会话：与一次性凭据一样拿到会话与 CSRF 令牌。
+  const loginWithPassword = useCallback(
+    async (secret: string) => {
+      try {
+        const info = await client.loginWithPassword(secret);
+        applySession(info ?? ({} as SessionInfo), true);
+        setPassword("");
+        setAuth("ready");
+        setPasswordError(null);
+        setError(null);
+      } catch (err) {
+        const failure = err as { error?: { message?: string } };
+        setPasswordError(failure.error?.message ?? "口令登录失败");
+      }
+    },
+    [applySession, client],
   );
 
   // 刷新恢复：Cookie 是 HttpOnly，服务端认它；页面只把 CSRF 令牌取回来。
@@ -55,8 +85,11 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     let cancelled = false;
     void (async () => {
       try {
-        await client.session();
-        if (!cancelled) setAuth("ready");
+        const info = await client.session();
+        if (!cancelled) {
+          applySession(info ?? ({} as SessionInfo));
+          setAuth("ready");
+        }
       } catch {
         if (!cancelled) setAuth("anonymous");
       }
@@ -64,7 +97,25 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     return () => {
       cancelled = true;
     };
-  }, [autoRestore, client]);
+  }, [applySession, autoRestore, client]);
+
+  // 未登录时才问登录方式：老服务没有这个端点（或替身客户端没实现）时按
+  // 未启用口令处理，界面只留一次性引导凭据，不报错也不卡住。
+  useEffect(() => {
+    if (auth !== "anonymous") return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const methods = await client.sessionMethods?.();
+        if (!cancelled && methods) setPasswordEnabled(Boolean(methods.password_enabled));
+      } catch {
+        if (!cancelled) setPasswordEnabled(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth, client]);
 
   // 地址栏带 ?task=… 时直接进任务详情；带 ?session=… 时定位到对应终端。
   useEffect(() => {
@@ -93,16 +144,63 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         <header className="masthead">
           <h1 className="masthead__title">LuWu 值班台</h1>
           <p className="masthead__hint">
-            在可信终端里取得一次性引导凭据，或从已登录的另一端生成一次性配对凭据，
-            粘贴到下面换取本机会话。凭据只能使用一次。
+            {passwordEnabled
+              ? "使用管理员口令登录；也可以粘贴一次性引导凭据，或从已登录的另一端生成一次性配对凭据。凭据只能使用一次。"
+              : "在可信终端里取得一次性引导凭据，或从已登录的另一端生成一次性配对凭据，粘贴到下面换取本机会话。凭据只能使用一次。"}
           </p>
         </header>
+
+        {passwordEnabled && (
+          <form
+            aria-label="管理员口令登录"
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              if (password === "") return;
+              void loginWithPassword(password);
+            }}
+            style={{ marginTop: 24, maxWidth: 520 }}
+          >
+            <label className="label" htmlFor="admin-password">
+              管理员口令
+            </label>
+            <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+              <input
+                id="admin-password"
+                type="password"
+                value={password}
+                onChange={(ev) => setPassword(ev.target.value)}
+                autoComplete="current-password"
+                style={{
+                  flex: "1 1 auto",
+                  padding: "7px 10px",
+                  border: "1px solid var(--rule-strong)",
+                  background: "var(--paper-raised)",
+                }}
+              />
+              <button type="submit" className="button button--primary" disabled={password === ""}>
+                口令登录
+              </button>
+            </div>
+            {passwordError && (
+              <p role="alert" style={{ color: "var(--brick)", marginTop: 10 }}>
+                {passwordError}
+              </p>
+            )}
+          </form>
+        )}
+
+        {passwordEnabled && (
+          <p className="masthead__hint" style={{ marginTop: 24, maxWidth: 520 }}>
+            或使用一次性引导 / 配对凭据
+          </p>
+        )}
+
         <form
           onSubmit={(ev) => {
             ev.preventDefault();
             void bootstrap(credential.trim());
           }}
-          style={{ marginTop: 24, maxWidth: 520 }}
+          style={{ marginTop: passwordEnabled ? 10 : 24, maxWidth: 520 }}
         >
           <label className="label" htmlFor="bootstrap">
             一次性引导凭据
@@ -144,9 +242,16 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         </p>
         <SessionControls
           client={client}
+          readOnly={readOnly}
+          passwordEnabled={passwordEnabled}
+          onPasswordChanged={(enabled) => setPasswordEnabled(enabled)}
           onLogout={() => {
             setAuth("anonymous");
             setRoute({ name: "inbox" });
+            setError(null);
+            setPasswordError(null);
+            setReadOnly(false);
+            setPasswordEnabled(false);
           }}
         />
       </header>
