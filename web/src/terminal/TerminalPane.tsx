@@ -42,6 +42,15 @@ export type TerminalPaneProps = {
 
 type Notice = { kind: "info" | "refused"; text: string };
 
+/** 视口高度档位：标准 380px / 加高 560px / 专注全屏（固定覆盖层）。 */
+type Viewport = "standard" | "tall" | "focus";
+
+const VIEWPORTS: { key: Viewport; label: string }[] = [
+  { key: "standard", label: "标准" },
+  { key: "tall", label: "加高" },
+  { key: "focus", label: "专注全屏" },
+];
+
 // 几句固定的通知：说的是同一件事，就用同一个对象——重复设成同一句不会重渲染，
 // 也就不会重复通知。
 const connectingNotice: Notice = { kind: "info", text: "正在连接终端……" };
@@ -94,6 +103,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   // 面板一挂上就在取票、开连接：这时说「正在连接」，不假装已经是只读。
   const [notice, setNotice] = useState<Notice>(connectingNotice);
   const [busy, setBusy] = useState(false);
+  const [viewport, setViewport] = useState<Viewport>("standard");
   // 换会话那一帧里上一条连接的写权还没被清掉：连接号对不上就按只读看
   // （服务端会把我们送上去的 connection_id 原样回报回来，见 attached）。
   const live = state.connectionId === connectionId ? state : { writable: false, controlEpoch: 0, connectionId };
@@ -103,17 +113,18 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     const host = hostRef.current;
     if (!host) return;
     const term = new Terminal({
-      fontFamily: '"SFMono-Regular", Menlo, Consolas, "PingFang SC", monospace',
+      fontFamily: '"JetBrains Mono", ui-monospace, "SFMono-Regular", "Menlo", "Consolas", "PingFang SC", monospace',
       fontSize: 13,
       lineHeight: 1.25,
       cursorBlink: false,
       disableStdin: true,
       convertEol: false,
       theme: {
-        background: "#111823",
-        foreground: "#e8e2ce",
-        cursor: "#e8e2ce",
-        selectionBackground: "#2b3a55",
+        // 与 styles.css 的 --terminal-* 令牌一致：明暗主题下都是同一块深色专注面。
+        background: "#0B101B",
+        foreground: "#E6EDF3",
+        cursor: "#E6EDF3",
+        selectionBackground: "#27344D",
       },
     });
     const fit = new FitAddon();
@@ -311,16 +322,71 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
 
   const writable = live.writable && status === "writable";
 
+  // 每次切换视口档位都重新量一次：xterm 只在布局变化后才知道新的 cols/rows。
+  useEffect(() => {
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // 布局尚未就绪（或测试环境无测量）时忽略，下一次切换再试。
+    }
+  }, [viewport]);
+
+  // 专注全屏下 Escape 退出——但只在只读时：可写时 ESC 属于终端程序
+  // （vim / claude / codex 都用它），界面不能截走。
+  useEffect(() => {
+    if (viewport !== "focus") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (writable) return;
+      setViewport("standard");
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [viewport, writable]);
+
   return (
     <section className="section" aria-label="终端">
-      <div className="terminal">
+      <div
+        className={`terminal terminal--${viewport}${writable ? " terminal--writable" : ""}${
+          notice.kind === "refused" ? " terminal--refused" : ""
+        }`}
+      >
         <div className="terminal__bar">
           <div className="terminal__who">
-            <span className="tick tick--ok" aria-hidden="true" />
+            <span
+              className={`tick ${writable ? "tick--ok" : "tick--readonly"}`}
+              aria-hidden="true"
+            />
             <span>{displayName}</span>
-            <span className={`terminal__mode${writable ? " terminal__mode--writable" : ""}`}>
+            <span
+              className={`terminal__mode${writable ? " terminal__mode--writable" : " terminal__mode--readonly"}`}
+            >
               {writable ? `可写 · epoch ${live.controlEpoch}` : "只读"}
             </span>
+          </div>
+          <div className="terminal__view" role="group" aria-label="视口高度">
+            {VIEWPORTS.map((option) => (
+              <button
+                key={option.key}
+                type="button"
+                className={`terminal__button terminal__button--view${
+                  viewport === option.key ? " terminal__button--active" : ""
+                }`}
+                aria-pressed={viewport === option.key}
+                onClick={() => setViewport(option.key)}
+              >
+                {option.label}
+              </button>
+            ))}
+            {viewport === "focus" && (
+              <button
+                type="button"
+                className="terminal__button"
+                onClick={() => setViewport("standard")}
+              >
+                退出全屏
+              </button>
+            )}
           </div>
           <div className="terminal__actions">
             <button

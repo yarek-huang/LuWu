@@ -3,7 +3,7 @@
 //
 // 时间全部走 vitest 的假时钟：没有真实等待，也没有真实 WebSocket。
 
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { LuWuClient, StreamTicket } from "../api/client";
@@ -17,6 +17,7 @@ const xterm = vi.hoisted(() => ({
   pending: [] as (() => void)[],
   writes: 0,
   resets: 0,
+  fit: 0,
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -42,7 +43,9 @@ vi.mock("@xterm/xterm", () => ({
 }));
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class {
-    fit(): void {}
+    fit(): void {
+      xterm.fit += 1;
+    }
   },
 }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
@@ -536,5 +539,114 @@ describe("终端面板的接管与释放边界", () => {
     view.unmount();
     // 取消的是请求本身：不是等它回来再把结果丢掉。
     expect(signals[0]!.aborted).toBe(true);
+  });
+});
+
+describe("终端面板的视口档位与专注全屏", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    xterm.autoAck = true;
+    xterm.pending = [];
+    xterm.writes = 0;
+    xterm.resets = 0;
+    xterm.fit = 0;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("切换档位重新适配；只读时 Escape 可退出专注全屏", async () => {
+    const f = fixture();
+    const view = render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, credit_bytes: 1024 });
+    });
+    const terminal = (): HTMLElement => view.container.querySelector(".terminal") as HTMLElement;
+    expect(terminal().className).toContain("terminal--standard");
+    expect(screen.getByRole("button", { name: "标准" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("只读")).toBeTruthy();
+
+    xterm.fit = 0;
+    fireEvent.click(screen.getByRole("button", { name: "加高" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // 每次切换档位都重新量一次布局并 fit。
+    expect(xterm.fit).toBeGreaterThan(0);
+    expect(terminal().className).toContain("terminal--tall");
+    expect(screen.getByRole("button", { name: "加高" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "专注全屏" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(terminal().className).toContain("terminal--focus");
+    expect(screen.getByRole("button", { name: "专注全屏" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "退出全屏" })).toBeTruthy();
+
+    // 只读态：Escape 退出全屏。
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(terminal().className).toContain("terminal--standard");
+    expect(terminal().className).not.toContain("terminal--focus");
+    expect(screen.queryByRole("button", { name: "退出全屏" })).toBeNull();
+  });
+
+  it("可写态下 Escape 交给终端程序不退出全屏；点「退出全屏」才恢复", async () => {
+    const f = fixture();
+    const view = render(pane(f, "ses-1"));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "专注全屏" }));
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, control_epoch: 1, credit_bytes: 1024 });
+      f.sockets[0]!.push({
+        type: "control_changed",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 4,
+        control_expires_at: 99_999,
+      });
+    });
+    const terminal = (): HTMLElement => view.container.querySelector(".terminal") as HTMLElement;
+    expect(screen.getByText(/可写 · epoch 4/)).toBeTruthy();
+    expect(terminal().className).toContain("terminal--focus");
+    expect(terminal().className).toContain("terminal--writable");
+
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    // ESC 没有被界面吞掉：仍停留在全屏（vim / claude / codex 需要它）。
+    expect(terminal().className).toContain("terminal--focus");
+
+    fireEvent.click(screen.getByRole("button", { name: "退出全屏" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(terminal().className).not.toContain("terminal--focus");
+    expect(terminal().className).toContain("terminal--standard");
+  });
+
+  it("可写态呈现醒目的可写边框与徽标，只读态保持克制的「只读」", async () => {
+    const f = fixture();
+    const view = render(pane(f, "ses-1"));
+    await settle();
+    const terminal = (): HTMLElement => view.container.querySelector(".terminal") as HTMLElement;
+    expect(terminal().className).not.toContain("terminal--writable");
+    expect(screen.getByText("只读")).toBeTruthy();
+
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, control_epoch: 1, credit_bytes: 1024 });
+      f.sockets[0]!.push({
+        type: "control_changed",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 2,
+        control_expires_at: 99_999,
+      });
+    });
+    expect(screen.getByText(/可写 · epoch 2/)).toBeTruthy();
+    expect(terminal().className).toContain("terminal--writable");
   });
 });

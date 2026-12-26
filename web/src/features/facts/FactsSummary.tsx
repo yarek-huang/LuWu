@@ -1,4 +1,4 @@
-// 四类状态的紧凑一行：连接、进程、Agent、交付各自独立，不互相派生。
+// 四类状态的展示：连接、进程、Agent、交付各自独立，不互相派生。
 // 未上报与过期都如实显示，不用「正常」这类词把它们糊过去。
 
 import type { FactView, FactsView } from "../../api/client";
@@ -52,10 +52,12 @@ export function FactRow(props: { kind: keyof FactsView; fact: FactView }): JSX.E
   const { kind, fact } = props;
   return (
     <>
-      <dt>{KIND_LABELS[kind]}</dt>
-      <dd>
+      <dt className="fact-matrix__term">
         <span className={`tick tick--${tickOf(kind, fact)}`} aria-hidden="true" />
-        <span>{statusText(fact.status)}</span>
+        {KIND_LABELS[kind]}
+      </dt>
+      <dd className="fact-matrix__value">
+        <span className="fact-matrix__status">{statusText(fact.status)}</span>
         {fact.source && <span className="four__source">{fact.source}</span>}
         {fact.stale && <span className="four__stale">已过期，不构成当前依据</span>}
       </dd>
@@ -63,28 +65,47 @@ export function FactRow(props: { kind: keyof FactsView; fact: FactView }): JSX.E
   );
 }
 
-/** FactsSummary 是收件箱用的紧凑一行，四类都在，缺一不可。 */
+/**
+ * FactsSummary 是收件箱用的紧凑四格事实条：四类都在，缺一不可。
+ * 每个格子里先方刻度，再「维度 取值」——一行读出四类正交事实。
+ */
 export function FactsSummary(props: { facts: FactsView }): JSX.Element {
   const order: (keyof FactsView)[] = ["connection", "process", "agent", "delivery"];
   return (
-    <span>
-      {order.map((kind) => (
-        <span key={kind} style={{ marginRight: 10 }}>
-          <span className={`tick tick--${tickOf(kind, props.facts[kind])}`} aria-hidden="true" />
-          {KIND_LABELS[kind]} {statusText(props.facts[kind].status)}
-        </span>
-      ))}
+    <span className="fact-strip" role="group" aria-label="四类状态">
+      {order.map((kind) => {
+        const fact = props.facts[kind];
+        const tick = tickOf(kind, fact);
+        return (
+          <span
+            key={kind}
+            className={`fact-strip__cell fact-strip__cell--${tick}`}
+            data-tick={tick}
+          >
+            <span className={`tick tick--${tick}`} aria-hidden="true" />
+            <span className="fact-strip__text">
+              {KIND_LABELS[kind]} {statusText(fact.status)}
+            </span>
+            {fact.stale && <span className="sr-only">（已过期）</span>}
+          </span>
+        );
+      })}
     </span>
   );
 }
 
-/** FactsBlock 是详情页的四行式，行标签在左，取值在右。 */
+/**
+ * FactsBlock 是详情页的 2×2 四格事实矩阵：每格一个维度，
+ * 展示主状态、观测来源，以及过期的醒目提示。
+ */
 export function FactsBlock(props: { facts: FactsView }): JSX.Element {
   const order: (keyof FactsView)[] = ["connection", "process", "agent", "delivery"];
   return (
-    <dl className="four">
+    <dl className="four fact-matrix">
       {order.map((kind) => (
-        <FactRow key={kind} kind={kind} fact={props.facts[kind]} />
+        <div className="fact-matrix__cell" key={kind}>
+          <FactRow kind={kind} fact={props.facts[kind]} />
+        </div>
       ))}
     </dl>
   );

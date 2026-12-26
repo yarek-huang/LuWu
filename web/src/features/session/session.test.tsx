@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { LuWuClient, PairingCredential, SessionInfo } from "../../api/client";
@@ -518,5 +518,98 @@ describe("已登录端的口令管理", () => {
     expect(screen.queryByRole("button", { name: /口令/ })).toBeNull();
     expect(screen.getByRole("button", { name: "生成配对凭据" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "退出本端" })).toBeTruthy();
+  });
+});
+
+describe("会话模态框（#48）", () => {
+  it("配对凭据在模态框里展示，Escape 关闭即销毁内存明文", async () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+
+    const dialog = await waitFor(() => screen.getByRole("dialog", { name: "配对凭据已签发" }));
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const field = within(dialog).getByLabelText("一次性配对凭据") as HTMLInputElement;
+    expect(field.value).toBe("paire-credential-1");
+    expect(field.readOnly).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByLabelText("一次性配对凭据")).toBeNull();
+  });
+
+  it("关闭后再签发：旧明文不留在界面上，只显示最新一串", async () => {
+    const client = shellClient({
+      issuePairingCredential: vi
+        .fn()
+        .mockResolvedValueOnce(pairing("paire-credential-1"))
+        .mockResolvedValueOnce(pairing("paire-credential-2")),
+    });
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("一次性配对凭据") as HTMLInputElement).value).toBe("paire-credential-1"),
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByLabelText("一次性配对凭据")).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+    await waitFor(() =>
+      expect((screen.getByLabelText("一次性配对凭据") as HTMLInputElement).value).toBe("paire-credential-2"),
+    );
+    expect(screen.queryByDisplayValue("paire-credential-1")).toBeNull();
+  });
+
+  it("复制凭据按钮把明文写入剪贴板并提示已复制", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      const client = shellClient();
+      render(<SessionControls client={client} onLogout={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+      await waitFor(() => expect(screen.getByLabelText("一次性配对凭据")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("button", { name: "复制凭据" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("paire-credential-1"));
+      await waitFor(() => expect(screen.getByText("已复制到剪贴板。")).toBeTruthy());
+      // 凭据仍只在页面里，不进存储。
+      expect(window.localStorage.length).toBe(0);
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  it("口令表单在模态框里：Escape 关闭不提交，重新打开是空表单", () => {
+    const setPassword = vi.fn();
+    const client = shellClient({ setPassword });
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "设置登录口令" }));
+    const dialog = screen.getByRole("dialog", { name: "设置登录口令" });
+    const newField = within(dialog).getByLabelText("新口令") as HTMLInputElement;
+    expect(newField.type).toBe("password");
+    fireEvent.change(newField, { target: { value: "long-enough-pass-1" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(setPassword).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置登录口令" }));
+    expect((screen.getByLabelText("新口令") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("确认新口令") as HTMLInputElement).value).toBe("");
+  });
+
+  it("打开口令模态框会丢掉已签发但未保存的配对凭据", async () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+    await waitFor(() => expect(screen.getByLabelText("一次性配对凭据")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "设置登录口令" }));
+    expect(screen.queryByLabelText("一次性配对凭据")).toBeNull();
+    expect(screen.getByRole("dialog", { name: "设置登录口令" })).toBeTruthy();
   });
 });

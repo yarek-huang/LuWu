@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { FactView, FactsView, InboxItem, LuWuClient } from "../api/client";
@@ -233,5 +233,152 @@ describe("任务详情", () => {
     expect(screen.getByText(/已读，仍在待处理/)).toBeTruthy();
     expect(screen.getByText(/未采用：verified_end_is_final/)).toBeTruthy();
     expect(screen.queryByText(/已解除 0 条/)).toBeNull();
+  });
+});
+
+describe("收件箱解除阻塞（不用 window.prompt）", () => {
+  /** 把 window.prompt 换成会记录调用的替身；返回恢复函数。 */
+  function blockPrompt(): { calls: ReturnType<typeof vi.fn>; restore: () => void } {
+    const original = window.prompt;
+    const calls = vi.fn(() => "不应调用");
+    window.prompt = calls as unknown as typeof window.prompt;
+    return {
+      calls,
+      restore: () => {
+        window.prompt = original;
+      },
+    };
+  }
+
+  it("打开模态框即可用默认原因确认；快捷原因芯片会填入输入框", async () => {
+    const item = inboxItem();
+    const inbox = vi.fn(async () => ({ items: [item], cursor: 3 }));
+    const resolveBlock = vi.fn(async () => ({
+      block: { ...item.block, state: "resolved" as const, pending: false },
+    }));
+    const client = {
+      inbox,
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+      resolveBlock,
+    } as unknown as LuWuClient;
+    const onPendingCount = vi.fn();
+    const prompt = blockPrompt();
+    try {
+      render(<InboxPage client={client} onPendingCount={onPendingCount} />);
+      await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+      await waitFor(() => expect(onPendingCount).toHaveBeenCalledWith(1));
+
+      fireEvent.click(screen.getByRole("button", { name: "解除阻塞" }));
+      const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+      const reason = within(dialog).getByLabelText("解除阻塞原因") as HTMLInputElement;
+      expect(reason.value).toBe("已在终端里确认");
+      expect(
+        within(dialog).getByRole("button", { name: "已在终端里确认" }).getAttribute("aria-pressed"),
+      ).toBe("true");
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "已补充权限" }));
+      expect(reason.value).toBe("已补充权限");
+      expect(
+        within(dialog).getByRole("button", { name: "已补充权限" }).getAttribute("aria-pressed"),
+      ).toBe("true");
+      expect(resolveBlock).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "确认解除" }));
+      await waitFor(() => expect(resolveBlock).toHaveBeenCalledWith("ses-1", "blk-1", "已补充权限"));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(prompt.calls).not.toHaveBeenCalled();
+    } finally {
+      prompt.restore();
+    }
+  });
+
+  it("原因清空后确认按钮不可点；取消关闭且不调用 resolveBlock", async () => {
+    const item = inboxItem();
+    const resolveBlock = vi.fn();
+    const client = {
+      inbox: vi.fn(async () => ({ items: [item], cursor: 3 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+      resolveBlock,
+    } as unknown as LuWuClient;
+    const prompt = blockPrompt();
+    try {
+      render(<InboxPage client={client} />);
+      await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("button", { name: "解除阻塞" }));
+      const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+      const reason = within(dialog).getByLabelText("解除阻塞原因") as HTMLInputElement;
+      fireEvent.change(reason, { target: { value: "   " } });
+      expect((within(dialog).getByRole("button", { name: "确认解除" }) as HTMLButtonElement).disabled).toBe(true);
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(resolveBlock).not.toHaveBeenCalled();
+      expect(prompt.calls).not.toHaveBeenCalled();
+    } finally {
+      prompt.restore();
+    }
+  });
+
+  it("解除失败时在模态框里显示错误并保留已填原因", async () => {
+    const item = inboxItem();
+    const resolveBlock = vi.fn(async () => {
+      throw Object.assign(new Error("unavailable"), {
+        error: { code: "INTERNAL", message: "服务端暂时不可用", retryable: true },
+      });
+    });
+    const client = {
+      inbox: vi.fn(async () => ({ items: [item], cursor: 3 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+      resolveBlock,
+    } as unknown as LuWuClient;
+    const prompt = blockPrompt();
+    try {
+      render(<InboxPage client={client} />);
+      await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("button", { name: "解除阻塞" }));
+      const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+      fireEvent.change(within(dialog).getByLabelText("解除阻塞原因"), {
+        target: { value: "人工处理完毕" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "确认解除" }));
+
+      await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("服务端暂时不可用（INTERNAL）"));
+      expect(screen.getByRole("dialog", { name: "解除阻塞" })).toBeTruthy();
+      expect((within(dialog).getByLabelText("解除阻塞原因") as HTMLInputElement).value).toBe("人工处理完毕");
+      expect(prompt.calls).not.toHaveBeenCalled();
+    } finally {
+      prompt.restore();
+    }
+  });
+
+  it("行内四类事实用紧凑四格呈现，过期事实标出已过期", async () => {
+    const item = inboxItem();
+    item.session.facts = {
+      ...facts,
+      process: fact("running", { stale: true }),
+    };
+    const client = {
+      inbox: vi.fn(async () => ({ items: [item], cursor: 1 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+    } as unknown as LuWuClient;
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText(/进程 运行中/)).toBeTruthy());
+    expect(screen.getByText(/连接 在线/)).toBeTruthy();
+    expect(screen.getByText("（已过期）")).toBeTruthy();
+  });
+
+  it("已读的阻塞行使用不同的行级标记与状态文案", async () => {
+    const item = inboxItem({ state: "read" });
+    const client = {
+      inbox: vi.fn(async () => ({ items: [item], cursor: 1 })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+    } as unknown as LuWuClient;
+    const { container } = render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("已读，仍在待处理")).toBeTruthy());
+    expect(container.querySelector(".ledger__row--read")).toBeTruthy();
+    expect(container.querySelector(".ledger__row--unread")).toBeNull();
+    expect(screen.getByRole("button", { name: "已读" })).toBeTruthy();
   });
 });

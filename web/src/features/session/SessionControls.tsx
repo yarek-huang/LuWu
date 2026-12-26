@@ -7,10 +7,14 @@
 //     链接、不写进地址栏、不进 localStorage，服务端也只存摘要。
 //
 // 口令只在表单里停留到提交成功为止：成功后立即清空输入框，页面与存储都不留。
+// 口令表单与凭据展示都走 ModalDialog：不再用内联面板把顶栏撑变形；关闭凭据模态框
+// 或退出本端都会立即丢弃内存里的明文凭据。
 
 import { useCallback, useEffect, useState } from "react";
 
 import type { LuWuClient, PairingCredential } from "../../api/client";
+import { Alert, ModalDialog, TextInput } from "../ui/controls";
+import { IconCopy, IconKey, IconLock, IconSignOut } from "../ui/icons";
 
 type PairingState =
   | { name: "idle" }
@@ -35,6 +39,7 @@ export function SessionControls(props: {
   const { client, onLogout } = props;
   const readOnly = props.readOnly ?? false;
   const [pairing, setPairing] = useState<PairingState>({ name: "idle" });
+  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,6 +64,33 @@ export function SessionControls(props: {
     setConfirmPassword("");
   }, []);
 
+  // 关闭凭据模态框即销毁内存里的明文凭据：不留在状态里等待下次打开。
+  const closePairing = useCallback(() => {
+    setPairing({ name: "idle" });
+    setCopied(false);
+  }, []);
+
+  const closePasswordPanel = useCallback(() => {
+    resetPasswordFields();
+    setPasswordError(null);
+    setPanelOpen(false);
+  }, [resetPasswordFields]);
+
+  const togglePasswordPanel = useCallback(() => {
+    setPanelOpen((open) => {
+      if (open) {
+        resetPasswordFields();
+        setPasswordError(null);
+        return false;
+      }
+      // 同一时刻只留一个模态层：打开口令表单就丢掉已签发的凭据明文。
+      setPairing({ name: "idle" });
+      setCopied(false);
+      setPasswordError(null);
+      return true;
+    });
+  }, [resetPasswordFields]);
+
   const logout = useCallback(async () => {
     setBusy(true);
     setError(null);
@@ -66,6 +98,7 @@ export function SessionControls(props: {
       await client.logout();
       // 凭据只属于这一次页面会话：退出时一并从界面上抹掉。
       setPairing({ name: "idle" });
+      setCopied(false);
       setPanelOpen(false);
       resetPasswordFields();
       setPasswordError(null);
@@ -79,6 +112,9 @@ export function SessionControls(props: {
   }, [client, onLogout, resetPasswordFields]);
 
   const issue = useCallback(async () => {
+    // 再次签发前先收起旧的凭据，也收起可能打开着的口令表单。
+    setCopied(false);
+    closePasswordPanel();
     setPairing({ name: "issuing" });
     setError(null);
     try {
@@ -87,7 +123,22 @@ export function SessionControls(props: {
     } catch (err) {
       setPairing({ name: "failed", message: errorMessageOf(err, "签发配对凭据失败") });
     }
-  }, [client]);
+  }, [client, closePasswordPanel]);
+
+  const copyCredential = useCallback(async () => {
+    if (pairing.name !== "issued") return;
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      setCopied(false);
+      return;
+    }
+    try {
+      await clipboard.writeText(pairing.credential.credential);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }, [pairing]);
 
   const validateNewPassword = useCallback((): string | null => {
     if (newPassword.length < MIN_PASSWORD_LENGTH) {
@@ -174,206 +225,213 @@ export function SessionControls(props: {
     }
   }, [client, currentPassword, props, resetPasswordFields]);
 
-  const inputStyle = {
-    width: "100%",
-    padding: "7px 10px",
-    border: "1px solid var(--rule-strong)",
-    background: "var(--paper-raised)",
-  } as const;
+  const passwordFooter = enabled ? (
+    <>
+      <button
+        type="button"
+        className="button button--quiet"
+        onClick={closePasswordPanel}
+        disabled={passwordBusy}
+      >
+        取消
+      </button>
+      <button
+        type="button"
+        className="button button--danger"
+        onClick={() => void clearPassword()}
+        disabled={passwordBusy}
+      >
+        清除口令（退回纯凭据登录）
+      </button>
+      <button
+        type="button"
+        className="button button--primary"
+        onClick={() => void updatePassword()}
+        disabled={passwordBusy}
+      >
+        更新口令
+      </button>
+    </>
+  ) : (
+    <>
+      <button
+        type="button"
+        className="button button--quiet"
+        onClick={closePasswordPanel}
+        disabled={passwordBusy}
+      >
+        取消
+      </button>
+      <button
+        type="button"
+        className="button button--primary"
+        onClick={() => void savePassword()}
+        disabled={passwordBusy}
+      >
+        保存口令
+      </button>
+    </>
+  );
 
   return (
     <section className="session-controls" aria-label="本端会话">
-      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <button type="button" className="button" onClick={() => void issue()} disabled={pairing.name === "issuing"}>
+      <div className="session-controls__actions">
+        <button
+          type="button"
+          className="button button--sm"
+          aria-haspopup="dialog"
+          onClick={() => void issue()}
+          disabled={pairing.name === "issuing"}
+        >
+          <IconKey size={14} />
           生成配对凭据
         </button>
         {!readOnly && (
           <button
             type="button"
-            className="button"
+            className="button button--sm"
+            aria-haspopup="dialog"
             aria-expanded={panelOpen}
-            onClick={() => {
-              setPanelOpen((open) => !open);
-              setPasswordError(null);
-            }}
+            onClick={togglePasswordPanel}
           >
+            <IconLock size={14} />
             {enabled ? "管理口令（已启用）" : "设置登录口令"}
           </button>
         )}
-        <button type="button" className="button" onClick={() => void logout()} disabled={busy}>
+        <button
+          type="button"
+          className="button button--sm button--quiet"
+          onClick={() => void logout()}
+          disabled={busy}
+        >
+          <IconSignOut size={14} />
           退出本端
         </button>
       </div>
 
       {passwordNotice && (
-        <p role="status" style={{ marginTop: 10, color: "var(--ink-soft)" }}>
+        <p role="status" className="session-notice">
           {passwordNotice}
         </p>
       )}
 
-      {!readOnly && panelOpen && (
-        <div
-          aria-label={enabled ? "管理登录口令" : "设置登录口令"}
-          role="group"
-          style={{
-            marginTop: 12,
-            padding: 14,
-            maxWidth: 520,
-            border: "1px solid var(--rule-strong)",
-            background: "var(--paper-raised)",
-          }}
-        >
-          {enabled ? (
-            <>
-              <label className="label" htmlFor="password-current">
-                当前口令
-              </label>
-              <input
+      {pairing.name === "issuing" && (
+        <p className="session-notice" aria-live="polite">
+          正在签发一次性配对凭据……
+        </p>
+      )}
+
+      {pairing.name === "failed" && <Alert message={pairing.message} />}
+
+      {error && <Alert message={error} />}
+
+      <ModalDialog
+        open={!readOnly && panelOpen}
+        title={enabled ? "管理登录口令" : "设置登录口令"}
+        subtitle="口令只在本机表单里停留到提交成功为止，不写入页面存储。"
+        onClose={closePasswordPanel}
+        footer={passwordFooter}
+      >
+        {enabled ? (
+          <>
+            <label className="field">
+              <span className="field__label">当前口令</span>
+              <TextInput
                 id="password-current"
                 type="password"
                 autoComplete="current-password"
                 value={currentPassword}
                 onChange={(ev) => setCurrentPassword(ev.target.value)}
-                style={{ ...inputStyle, marginTop: 6 }}
               />
-
-              <label className="label" htmlFor="password-new" style={{ display: "block", marginTop: 12 }}>
-                新口令
-              </label>
-              <input
+            </label>
+            <label className="field">
+              <span className="field__label">新口令</span>
+              <TextInput
                 id="password-new"
                 type="password"
                 autoComplete="new-password"
                 placeholder={`至少 ${MIN_PASSWORD_LENGTH} 个字符`}
                 value={newPassword}
                 onChange={(ev) => setNewPassword(ev.target.value)}
-                style={{ ...inputStyle, marginTop: 6 }}
               />
-
-              <label className="label" htmlFor="password-confirm" style={{ display: "block", marginTop: 12 }}>
-                确认新口令
-              </label>
-              <input
+            </label>
+            <label className="field">
+              <span className="field__label">确认新口令</span>
+              <TextInput
                 id="password-confirm"
                 type="password"
                 autoComplete="new-password"
                 value={confirmPassword}
                 onChange={(ev) => setConfirmPassword(ev.target.value)}
-                style={{ ...inputStyle, marginTop: 6 }}
               />
-
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
-                <button type="button" className="button button--primary" onClick={() => void updatePassword()} disabled={passwordBusy}>
-                  更新口令
-                </button>
-                <button type="button" className="button" onClick={() => void clearPassword()} disabled={passwordBusy}>
-                  清除口令（退回纯凭据登录）
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    resetPasswordFields();
-                    setPasswordError(null);
-                    setPanelOpen(false);
-                  }}
-                  disabled={passwordBusy}
-                >
-                  取消
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <label className="label" htmlFor="password-new">
-                新口令
-              </label>
-              <input
+            </label>
+          </>
+        ) : (
+          <>
+            <label className="field">
+              <span className="field__label">新口令</span>
+              <TextInput
                 id="password-new"
                 type="password"
                 autoComplete="new-password"
                 placeholder={`至少 ${MIN_PASSWORD_LENGTH} 个字符`}
                 value={newPassword}
                 onChange={(ev) => setNewPassword(ev.target.value)}
-                style={{ ...inputStyle, marginTop: 6 }}
               />
-
-              <label className="label" htmlFor="password-confirm" style={{ display: "block", marginTop: 12 }}>
-                确认新口令
-              </label>
-              <input
+            </label>
+            <label className="field">
+              <span className="field__label">确认新口令</span>
+              <TextInput
                 id="password-confirm"
                 type="password"
                 autoComplete="new-password"
                 value={confirmPassword}
                 onChange={(ev) => setConfirmPassword(ev.target.value)}
-                style={{ ...inputStyle, marginTop: 6 }}
               />
+            </label>
+          </>
+        )}
+        {passwordError && <Alert message={passwordError} />}
+      </ModalDialog>
 
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 14 }}>
-                <button type="button" className="button button--primary" onClick={() => void savePassword()} disabled={passwordBusy}>
-                  保存口令
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    resetPasswordFields();
-                    setPasswordError(null);
-                    setPanelOpen(false);
-                  }}
-                  disabled={passwordBusy}
-                >
-                  取消
-                </button>
-              </div>
-            </>
-          )}
-
-          {passwordError && (
-            <p role="alert" style={{ color: "var(--brick)", marginTop: 10 }}>
-              {passwordError}
+      <ModalDialog
+        open={pairing.name === "issued"}
+        title="配对凭据已签发"
+        subtitle="只显示这一次：服务端不保存明文，也不要把它放进链接或聊天记录里。"
+        onClose={closePairing}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => void copyCredential()}
+            >
+              <IconCopy size={14} />
+              复制凭据
+            </button>
+            <button type="button" className="button button--primary" onClick={closePairing}>
+              我已保存，关闭
+            </button>
+          </>
+        }
+      >
+        {pairing.name === "issued" && (
+          <>
+            <p className="modal__hint">
+              把下面这串凭据交给你要接入的另一端（粘贴到它的引导框里）。它只能用一次，
+              {new Date(pairing.credential.expires_at).toLocaleTimeString("zh-CN")} 失效；退出本端会让它立即作废。
             </p>
-          )}
-        </div>
-      )}
-
-      {pairing.name === "issued" && (
-        <div style={{ marginTop: 12 }}>
-          <p className="masthead__hint" style={{ margin: 0 }}>
-            把下面这串凭据交给你要接入的另一端（粘贴到它的引导框里）。它只能用一次，
-            {new Date(pairing.credential.expires_at).toLocaleTimeString("zh-CN")} 失效；退出本端会让它立即作废。
-          </p>
-          <input
-            className="mono"
-            aria-label="一次性配对凭据"
-            readOnly
-            value={pairing.credential.credential}
-            style={{
-              marginTop: 6,
-              width: "100%",
-              padding: "7px 10px",
-              border: "1px solid var(--rule-strong)",
-              background: "var(--paper-raised)",
-            }}
-          />
-          <p className="masthead__hint" style={{ marginTop: 6 }}>
-            只显示这一次：服务端不保存明文，也不要把它放进链接或聊天记录里。
-          </p>
-        </div>
-      )}
-
-      {pairing.name === "failed" && (
-        <p role="alert" style={{ color: "var(--brick)", marginTop: 10 }}>
-          {pairing.message}
-        </p>
-      )}
-
-      {error && (
-        <p role="alert" style={{ color: "var(--brick)", marginTop: 10 }}>
-          {error}
-        </p>
-      )}
+            <input
+              className="input input--block mono"
+              aria-label="一次性配对凭据"
+              readOnly
+              value={pairing.credential.credential}
+              onFocus={(ev) => ev.currentTarget.select()}
+            />
+            {copied && <p className="modal__hint">已复制到剪贴板。</p>}
+          </>
+        )}
+      </ModalDialog>
     </section>
   );
 }
