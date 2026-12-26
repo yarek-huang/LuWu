@@ -2,7 +2,8 @@
 //
 // 口径与后端一致：
 //   * 通过必须带上验收视图的 review_token，视图一变服务端就要求重读；
-//   * 打回要说明原因，重开也要说明原因，旧快照保留不删。
+//   * 打回要说明原因，重开也要说明原因，旧快照保留不删；
+//   * 只有把全部必需项判定的状态摆在同一张卡片里，人才能看出「能不能通过」。
 
 import { useCallback, useEffect, useState } from "react";
 
@@ -59,16 +60,27 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
 
       {view && review && (
         <div className="result" aria-label="验收视图">
-          <p className="result__headline">
+          <p
+            className="result__headline"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              color: review.acceptable ? "var(--fact-ok)" : "var(--fact-blocked)",
+            }}
+          >
+            <span className={`tick tick--${review.acceptable ? "ok" : "blocked"}`} aria-hidden="true" />
             {review.acceptable ? "验收条件已满足" : "仍有阻塞，不能通过"}
-            {` · 任务状态 ${taskStateLabel(view.task_state)}`}
+            <span className="label" style={{ fontWeight: 400, marginLeft: 4 }}>
+              · 任务状态 {taskStateLabel(view.task_state)}
+            </span>
           </p>
           <Facts
             rows={[
+              ["验收令牌", <span className="mono">{view.review_token}</span>],
               ["任务修订", <span className="mono">{view.task_revision}</span>],
               ["范围修订", <span className="mono">{review.scope_revision}</span>],
               ["候选集修订", <span className="mono">{review.candidate_set_revision}</span>],
-              ["验收令牌", <span className="mono">{view.review_token}</span>],
               ["已留快照", <span className="mono">{view.snapshots.count}</span>],
               ["过期证据", review.stale_evidence_ids.length > 0 ? review.stale_evidence_ids.join("、") : "无"],
             ]}
@@ -133,7 +145,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
       <div className="form-row">
         <button
           type="button"
-          className="button"
+          className="button button--danger"
           disabled={accept.busy || !reason.trim()}
           onClick={() =>
             void accept.run(async () => {
@@ -156,7 +168,11 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
         </button>
       </div>
       <Alert message={accept.error} />
-      {decision && <p className="result__headline">{decision}</p>}
+      {decision && (
+        <p className="result__headline" role="status">
+          {decision}
+        </p>
+      )}
 
       {view && view.decisions.length > 0 && (
         <ul className="history" aria-label="决定历史">
@@ -191,7 +207,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           }}
         >
           <label className="field">
-            <span className="field__label">重开原因</span>
+            <span className="field__label">重开原因（历史快照仍保留，不会删除）</span>
             <TextInput aria-label="重开原因" value={reopenReason} onChange={(ev) => setReopenReason(ev.target.value)} />
           </label>
           <button type="submit" className="button" disabled={reopen.busy}>

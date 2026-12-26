@@ -261,3 +261,111 @@ describe("任务详情按绑定隔离终端", () => {
     expect(screen.queryByText("四类状态")).toBeNull();
   });
 });
+
+// 以下为 #51 追加：任务详情在未显式传 sessionId 时自动发现绑定到本任务的终端，
+// 它必须沿用同一条安全边界——只认 binding.task_id === taskId，绝不串号，
+// 也不从列表里借一个不属于这里的会话顶替。
+describe("任务详情未传 sessionId 时的自动发现边界", () => {
+  const boundSession = (id: string, name: string, taskID?: string): TerminalSessionView => {
+    const base = sessionView(name, taskID);
+    return {
+      ...base,
+      session_id: id,
+      ...(taskID
+        ? {
+            binding: {
+              session_id: id,
+              run_id: "run-" + id,
+              assignment_id: "asg-" + id,
+              task_id: taskID,
+              node_id: "node-1",
+              process_address: "t1",
+              bound_at: 1,
+            },
+          }
+        : { binding: undefined }),
+    };
+  };
+
+  function discoveryClient(sessions: TerminalSessionView[]) {
+    const getTerminalSession = vi.fn(async (id: string) => {
+      const found = sessions.find((item) => item.session_id === id);
+      if (!found) throw new Error("no session " + id);
+      return found;
+    });
+    const getFacts = vi.fn(async () => ({ facts, history: [] }));
+    const terminalTicket = vi.fn(() => new Promise(() => undefined));
+    const client = {
+      getTask: vi.fn(async () => taskView),
+      listTerminalSessions: vi.fn(async () => sessions),
+      getTerminalSession,
+      getFacts,
+      terminalTicket,
+      takeControl: vi.fn(),
+      releaseControl: vi.fn(),
+    } as unknown as LuWuClient;
+    return { client, getTerminalSession, getFacts, terminalTicket };
+  }
+
+  it("未传 sessionId 时自动挂载绑定到本任务的终端，并能在多个绑定终端之间切换", async () => {
+    const mine = boundSession("ses-m1", "本任务终端甲", "task-9");
+    const alsoMine = { ...boundSession("ses-m2", "本任务终端乙", "task-9"), pending_blocks: 1 };
+    const other = boundSession("ses-other", "别人的终端", "task-other");
+    const free = boundSession("ses-free", "未绑定终端");
+    const { client, getTerminalSession, getFacts } = discoveryClient([mine, alsoMine, other, free]);
+    render(<TaskDetailPage client={client} taskId="task-9" />);
+
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-m1"));
+    expect(getFacts).toHaveBeenCalledWith("ses-m1");
+    await waitFor(() => expect(screen.getByText("四类状态")).toBeTruthy());
+    expect(screen.queryByText("别人的终端")).toBeNull();
+    expect(screen.queryByText("未绑定终端")).toBeNull();
+
+    // 只有绑定到本任务的会话出现在切换条里。
+    const switcher = screen.getByRole("group", { name: "本任务的终端会话" });
+    expect(switcher.textContent).toContain("本任务终端甲");
+    expect(switcher.textContent).toContain("本任务终端乙");
+    expect(switcher.textContent).not.toContain("别人的终端");
+    expect(switcher.textContent).not.toContain("未绑定终端");
+
+    fireEvent.click(screen.getByRole("button", { name: /本任务终端乙/ }));
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-m2"));
+    await waitFor(() => expect(getFacts).toHaveBeenCalledWith("ses-m2"));
+  });
+
+  it("自动发现严格过滤：别的任务的终端与未绑定终端都不挂载、不读状态", async () => {
+    const other = boundSession("ses-other", "别人的终端", "task-other");
+    const free = boundSession("ses-free", "未绑定终端");
+    const { client, getTerminalSession, getFacts, terminalTicket } = discoveryClient([other, free]);
+    render(<TaskDetailPage client={client} taskId="task-9" />);
+
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("这个任务还没有终端会话")).toBeTruthy());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getTerminalSession).not.toHaveBeenCalled();
+    expect(getFacts).not.toHaveBeenCalled();
+    expect(terminalTicket).not.toHaveBeenCalled();
+    expect(screen.queryByText("别人的终端")).toBeNull();
+    expect(screen.queryByText("未绑定终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    expect(screen.queryByText("状态历史")).toBeNull();
+  });
+
+  it("显式传入的会话绑定不符时，不从列表借一个本任务的合法终端来顶替", async () => {
+    const explicit = boundSession("ses-explicit", "被拒的显式终端", "task-other");
+    const legit = boundSession("ses-legit", "本任务的合法终端", "task-9");
+    const { client, getTerminalSession, getFacts, terminalTicket } = discoveryClient([explicit, legit]);
+    render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-explicit" />);
+
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-explicit"));
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getTerminalSession).not.toHaveBeenCalledWith("ses-legit");
+    expect(getFacts).not.toHaveBeenCalled();
+    expect(terminalTicket).not.toHaveBeenCalled();
+    expect(screen.queryByText("被拒的显式终端")).toBeNull();
+    expect(screen.queryByText("本任务的合法终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    expect(screen.queryByRole("group", { name: "本任务的终端会话" })).toBeNull();
+  });
+});

@@ -4,13 +4,40 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   AcceptanceReviewView,
   AssignmentView,
+  FactView,
+  FactsView,
   LuWuClient,
   PreflightView,
   ProjectView,
   RunView,
   TaskView,
+  TerminalSessionView,
 } from "../../api/client";
+import { TaskDetailPage } from "./TaskDetailPage";
 import { TasksPage } from "./TasksPage";
+
+// xterm 需要 canvas 与布局，jsdom 里没有：与 pages.test.tsx / link.test.tsx 一样用替身。
+vi.mock("@xterm/xterm", () => ({
+  Terminal: class {
+    loadAddon(): void {}
+    open(): void {}
+    reset(): void {}
+    write(): void {}
+    dispose(): void {}
+    onData(): { dispose: () => void } {
+      return { dispose: () => undefined };
+    }
+    onResize(): { dispose: () => void } {
+      return { dispose: () => undefined };
+    }
+  },
+}));
+vi.mock("@xterm/addon-fit", () => ({
+  FitAddon: class {
+    fit(): void {}
+  },
+}));
+vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
 const project: ProjectView = {
   id: "proj-1",
@@ -303,19 +330,29 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
+/** 打开选中任务的工作台面板（右侧主从详情区）。 */
+async function openWorkbench(): Promise<HTMLElement> {
+  fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+  return screen.findByLabelText("任务 把派发做成人工确认");
+}
+
 describe("任务页", () => {
-  it("按项目列任务，创建任务时把验收项一起发出去", async () => {
+  it("按项目列任务，新建任务在抽屉里创建并把验收项一起发出去", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
 
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    expect(screen.getByText("草稿")).toBeTruthy();
+    expect(within(screen.getByRole("list")).getByText("草稿")).toBeTruthy();
     expect(screen.getByText("修订 3")).toBeTruthy();
+    // 首屏不再常驻大表单：新建任务收进抽屉。
+    expect(screen.queryByLabelText("任务标题")).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("任务标题"), { target: { value: "新任务" } });
-    fireEvent.change(screen.getByLabelText("任务目标"), { target: { value: "先预检再派发" } });
-    fireEvent.change(screen.getByLabelText("验收项 1 描述"), { target: { value: "预检不过不许派发" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建任务" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+    const drawer = await screen.findByRole("dialog", { name: "新建任务" });
+    fireEvent.change(within(drawer).getByLabelText("任务标题"), { target: { value: "新任务" } });
+    fireEvent.change(within(drawer).getByLabelText("任务目标"), { target: { value: "先预检再派发" } });
+    fireEvent.change(within(drawer).getByLabelText("验收项 1 描述"), { target: { value: "预检不过不许派发" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建任务" }));
 
     await waitFor(() =>
       expect(client.createTask).toHaveBeenCalledWith("proj-1", {
@@ -326,20 +363,58 @@ describe("任务页", () => {
         ],
       }),
     );
+    // 创建成功后抽屉自动关闭，并自动选中新建的任务。
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建任务" })).toBeNull());
+    await waitFor(() => expect(client.getTask).toHaveBeenCalledWith("task-2"));
   });
 
-  it("分工创建后可以预演就绪、生成预检，只有勾选确认才能派发", async () => {
+  it("项目没有任务时给空态与新建任务快捷按钮", async () => {
+    const client = makeClient({ listTasks: vi.fn(async () => []) });
+    render(<TasksPage client={client} />);
+
+    await waitFor(() => expect(screen.getByText("这个项目还没有任务")).toBeTruthy());
+    // 工具栏与空态各有一个「新建任务」。
+    const buttons = screen.getAllByRole("button", { name: "新建任务" });
+    expect(buttons.length).toBe(2);
+    fireEvent.click(buttons[1]!);
+    expect(await screen.findByRole("dialog", { name: "新建任务" })).toBeTruthy();
+  });
+
+  it("任务状态筛选按状态收窄列表，任务行的「详情与终端」把任务 id 交给详情页", async () => {
+    const onOpenDetail = vi.fn();
+    const client = makeClient({
+      listTasks: vi.fn(async () => [
+        task({ id: "task-1", title: "草稿里的任务", state: "draft" }),
+        task({ id: "task-2", title: "已验收的任务", state: "accepted" }),
+      ]),
+    });
+    render(<TasksPage client={client} onOpenDetail={onOpenDetail} />);
+
+    await waitFor(() => expect(screen.getByText("草稿里的任务")).toBeTruthy());
+    expect(screen.getByText("已验收的任务")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "accepted" } });
+    await waitFor(() => expect(screen.queryByText("草稿里的任务")).toBeNull());
+    expect(screen.getByText("已验收的任务")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "" } });
+    await waitFor(() => expect(screen.getByText("草稿里的任务")).toBeTruthy());
+    fireEvent.click(screen.getAllByRole("button", { name: "详情与终端" })[0]!);
+    expect(onOpenDetail).toHaveBeenCalledWith("task-1");
+  });
+
+  it("分工创建（抽屉）后可以预演就绪、生成预检，只有勾选确认才能派发", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
-    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const panel = await openWorkbench();
 
-    // 创建分工：Bot 来自本项目，目标必填。
-    fireEvent.change(within(panel).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
-    fireEvent.change(within(panel).getByLabelText("分工目标"), { target: { value: "补上验收面板" } });
-    fireEvent.click(within(panel).getByRole("button", { name: "创建分工" }));
+    // 新建分工收进抽屉：Bot 来自本项目，目标必填。
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    fireEvent.change(within(drawer).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
+    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "补上验收面板" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
     await waitFor(() =>
       expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
         bot_id: "bot-1",
@@ -347,6 +422,7 @@ describe("任务页", () => {
         goal: "补上验收面板",
       }),
     );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "创建分工" })).toBeNull());
 
     const assignmentPanel = await screen.findByLabelText("分工 asg-1");
 
@@ -359,8 +435,16 @@ describe("任务页", () => {
     // 预检带分工修订（If-Match）。
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "生成预检" }));
     await waitFor(() => expect(client.createPreflight).toHaveBeenCalledWith("asg-1", {}, 2));
+    // 预检完成后自动推进到「派发确认」，计划摘要就在眼前。
+    const planBox = await within(assignmentPanel).findByLabelText("派发计划摘要");
+    expect(within(planBox).getByText("digest-1")).toBeTruthy();
+    expect(within(assignmentPanel).getByText(/与确认时一致/)).toBeTruthy();
+
+    // 切回第一阶段也能看到完整的预检结果（可点击步进器任意切换）。
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "就绪与预检" }));
     const preflightBox = await within(assignmentPanel).findByLabelText("预检结果");
     expect(within(preflightBox).getByText("digest-1")).toBeTruthy();
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "派发确认" }));
 
     // 没勾确认之前不能派发。
     const dispatchButton = within(assignmentPanel).getByRole("button", { name: "确认派发" }) as HTMLButtonElement;
@@ -380,13 +464,66 @@ describe("任务页", () => {
     expect(within(assignmentPanel).getByText("luwu/task-1")).toBeTruthy();
   });
 
+  it("分工四阶段步进器可切换查看，派发成功自动把 run_id 带入运行核对阶段", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    // 初始停在第一步：其它阶段的表单不占屏幕。
+    expect(within(assignmentPanel).getByRole("button", { name: "就绪与预检" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(within(assignmentPanel).queryByLabelText("运行 ID")).toBeNull();
+    expect(within(assignmentPanel).queryByLabelText("交付的逻辑仓库")).toBeNull();
+
+    // 点击步进器直接切到任意阶段。
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
+    expect(within(assignmentPanel).getByLabelText("运行 ID")).toBeTruthy();
+    expect(within(assignmentPanel).queryByRole("button", { name: "生成预检" })).toBeNull();
+
+    // 没有预检时「派发确认」给出前置引导并禁用提交。
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "派发确认" }));
+    expect(within(assignmentPanel).getByText(/先完成一次预检/)).toBeTruthy();
+    expect((within(assignmentPanel).getByRole("button", { name: "确认派发" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    // 预检 → 派发成功 → 自动落在「运行与核对」，运行 ID 已自动带入。
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "就绪与预检" }));
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "生成预检" }));
+    await within(assignmentPanel).findByLabelText("派发计划摘要");
+    fireEvent.click(within(assignmentPanel).getByLabelText("我已核对这份计划，确认派发"));
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "确认派发" }));
+    await waitFor(() => expect(client.dispatch).toHaveBeenCalled());
+
+    await waitFor(() =>
+      expect((within(assignmentPanel).getByLabelText("运行 ID") as HTMLInputElement).value).toBe("run-1"),
+    );
+    expect(within(assignmentPanel).getByRole("button", { name: "运行与核对" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(within(assignmentPanel).getByRole("button", { name: "运行与核对" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+
+    // 展开全部阶段后四个阶段同时可读。
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "展开全部阶段" }));
+    expect(within(assignmentPanel).getByText("1 · 就绪与预检")).toBeTruthy();
+    expect(within(assignmentPanel).getByLabelText("运行 ID")).toBeTruthy();
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "只看当前阶段" }));
+    expect(within(assignmentPanel).queryByText("1 · 就绪与预检")).toBeNull();
+  });
+
   it("交付登记与复核分开，复核结论发给交付接口", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
+    await openWorkbench();
     const assignmentPanel = await screen.findByLabelText("分工 asg-1");
 
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "交付与复核" }));
     fireEvent.change(within(assignmentPanel).getByLabelText("交付的逻辑仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(assignmentPanel).getByLabelText("提交对象 ID"), { target: { value: "c".repeat(40) } });
     fireEvent.change(within(assignmentPanel).getByLabelText("交付摘要"), { target: { value: "实现工作台" } });
@@ -413,9 +550,10 @@ describe("任务页", () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
+    await openWorkbench();
     const assignmentPanel = await screen.findByLabelText("分工 asg-1");
 
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
     fireEvent.change(within(assignmentPanel).getByLabelText("运行 ID"), { target: { value: "run-1" } });
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "读取运行" }));
     const runBox = await within(assignmentPanel).findByLabelText("运行状态");
@@ -426,24 +564,56 @@ describe("任务页", () => {
     await waitFor(() => expect(client.reconcileRun).toHaveBeenCalledWith("run-1"));
     expect(await within(assignmentPanel).findByText(/核对结论 released · proven_over/)).toBeTruthy();
 
-    // 没有勾风险确认之前不能隔离。
-    fireEvent.change(within(assignmentPanel).getByLabelText("隔离原因"), { target: { value: "进程状态不明" } });
-    const isolateButton = within(assignmentPanel).getByRole("button", { name: "隔离这次执行" }) as HTMLButtonElement;
+    // 高危操作在独立的危险区里；没有勾风险确认之前不能隔离。
+    const danger = within(assignmentPanel).getByLabelText("异常与风险处置");
+    fireEvent.change(within(danger).getByLabelText("隔离原因"), { target: { value: "进程状态不明" } });
+    const isolateButton = within(danger).getByRole("button", { name: "隔离这次执行" }) as HTMLButtonElement;
     expect(isolateButton.disabled).toBe(true);
-    fireEvent.click(within(assignmentPanel).getByLabelText("我知道旧进程可能仍在运行并继续计费"));
+    fireEvent.click(within(danger).getByLabelText("我知道旧进程可能仍在运行并继续计费"));
     await waitFor(() => expect(isolateButton.disabled).toBe(false));
     fireEvent.click(isolateButton);
 
     await waitFor(() => expect(client.isolateRun).toHaveBeenCalledWith("run-1", "进程状态不明", true, 4));
     expect(await within(assignmentPanel).findByText("已记录隔离 iso-1")).toBeTruthy();
+
+    // 带预检重试：只有拿到预检后才可提交。
+    expect((within(danger).getByRole("button", { name: "以这份预检重试" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(danger).getByText(/需要先在「就绪与预检」生成预检/)).toBeTruthy();
+  });
+
+  it("带预检重试用同一份预检凭据，成功后自动带入新的运行 ID", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "生成预检" }));
+    await within(assignmentPanel).findByLabelText("派发计划摘要");
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
+    fireEvent.change(within(assignmentPanel).getByLabelText("运行 ID"), { target: { value: "run-1" } });
+    const danger = within(assignmentPanel).getByLabelText("异常与风险处置");
+    fireEvent.click(within(danger).getByRole("button", { name: "以这份预检重试" }));
+
+    await waitFor(() =>
+      expect(client.retryAssignment).toHaveBeenCalledWith(
+        "asg-1",
+        { old_run_id: "run-1", preflight_id: "pf-1", plan_digest: "digest-1", confirmed: true },
+        2,
+      ),
+    );
+    await waitFor(() =>
+      expect((within(assignmentPanel).getByLabelText("运行 ID") as HTMLInputElement).value).toBe("run-2"),
+    );
   });
 
   it("验收通过带 review_token，打回与重开都要写原因", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
-    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
     const acceptance = await within(panel).findByLabelText("验收");
 
     await waitFor(() => expect(within(acceptance).getByText(/验收条件已满足/)).toBeTruthy());
@@ -480,9 +650,9 @@ describe("任务页", () => {
     });
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
-    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const panel = await openWorkbench();
 
+    fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
     const reopen = await within(panel).findByRole("button", { name: "显式重开" });
     fireEvent.change(within(panel).getByLabelText("重开原因"), { target: { value: "漏了一个验收项" } });
     fireEvent.click(reopen);
@@ -491,20 +661,27 @@ describe("任务页", () => {
     expect(await within(panel).findByText(/已重开，任务状态 草稿，保留快照 1 份/)).toBeTruthy();
   });
 
-  it("取消任务写明停止意图与「不释放现场」", async () => {
+  it("取消任务在危险区里，写明停止意图与「不释放现场」并要二次确认", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
-    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const panel = await openWorkbench();
 
+    fireEvent.click(within(panel).getByRole("button", { name: "任务风险操作（取消任务）" }));
     fireEvent.change(within(panel).getByLabelText("取消原因"), { target: { value: "不再需要" } });
     fireEvent.click(within(panel).getByRole("button", { name: "取消任务" }));
+
+    // 二次确认之后才真正发出取消。
+    expect(client.cancelTask).not.toHaveBeenCalled();
+    const confirm = await screen.findByRole("dialog", { name: "确认取消这个任务？" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "确认取消" }));
 
     await waitFor(() => expect(client.cancelTask).toHaveBeenCalledWith("task-1", "不再需要", 3));
     expect(await within(panel).findByText(/已记下取消 · 任务状态 已取消/)).toBeTruthy();
     expect(within(panel).getByText("stop（requested）")).toBeTruthy();
     expect(within(panel).getByText(/它不会自己停掉远端进程/)).toBeTruthy();
+    // 取消结果里执行已释放与现场已删除都如实写「否」。
+    expect(within(panel).getAllByText("否").length).toBe(2);
   });
 
   it("服务端拒绝派发时把原因与错误码显示出来", async () => {
@@ -517,11 +694,11 @@ describe("任务页", () => {
     });
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
+    await openWorkbench();
     const assignmentPanel = await screen.findByLabelText("分工 asg-1");
 
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "生成预检" }));
-    await waitFor(() => expect(within(assignmentPanel).getByLabelText("预检结果")).toBeTruthy());
+    await waitFor(() => expect(within(assignmentPanel).getByLabelText("派发计划摘要")).toBeTruthy());
     fireEvent.click(within(assignmentPanel).getByLabelText("我已核对这份计划，确认派发"));
     await waitFor(() =>
       expect((within(assignmentPanel).getByRole("button", { name: "确认派发" }) as HTMLButtonElement).disabled).toBe(
@@ -532,5 +709,173 @@ describe("任务页", () => {
 
     await waitFor(() => expect(within(assignmentPanel).getByRole("alert").textContent).toContain("计划已变化"));
     expect(within(assignmentPanel).getByRole("alert").textContent).toContain("PLAN_CHANGED");
+  });
+});
+
+describe("任务详情的多终端自动挂载", () => {
+  const fact = (status: string, extra: Partial<FactView> = {}): FactView => ({
+    status,
+    source: "node_observed",
+    stale: false,
+    ...extra,
+  });
+
+  const terminalFacts: FactsView = {
+    connection: fact("online"),
+    process: fact("running"),
+    agent: fact("idle"),
+    delivery: fact("none"),
+  };
+
+  const sessionView = (id: string, name: string, taskId?: string, pending = 0): TerminalSessionView => ({
+    session_id: id,
+    display_name: name,
+    node_label: "本机",
+    node_trusted: true,
+    isolated: false,
+    interactive: true,
+    cols: 120,
+    rows: 32,
+    facts: terminalFacts,
+    control: { writable: false, control_epoch: 0 },
+    pending_blocks: pending,
+    blocks: [],
+    ...(taskId
+      ? {
+          binding: {
+            session_id: id,
+            run_id: `run-${id}`,
+            assignment_id: "asg-1",
+            task_id: taskId,
+            node_id: "node-1",
+            process_address: "p1",
+            bound_at: 1,
+          },
+        }
+      : {}),
+  });
+
+  function terminalClient(views: Record<string, TerminalSessionView>) {
+    const client = {
+      getTask: vi.fn(async () => task({ id: "task-1" })),
+      listTerminalSessions: vi.fn(async () => Object.values(views)),
+      getTerminalSession: vi.fn(async (id: string) => views[id]),
+      getFacts: vi.fn(async () => ({
+        facts: terminalFacts,
+        history: [
+          {
+            id: 1,
+            kind: "process",
+            status: "running",
+            source: "node_observed",
+            stale: false,
+            recorded_at: 1,
+          },
+        ],
+      })),
+      terminalTicket: vi.fn(() => new Promise(() => undefined)),
+      takeControl: vi.fn(),
+      releaseControl: vi.fn(),
+    } as unknown as LuWuClient;
+    return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
+  }
+
+  it("未传 sessionId 时自动发现并挂载绑定到本任务的终端，多个绑定终端可切换", async () => {
+    const views: Record<string, TerminalSessionView> = {
+      "ses-1": sessionView("ses-1", "本任务终端一", "task-1", 2),
+      "ses-2": sessionView("ses-2", "本任务终端二", "task-1"),
+      "ses-other": sessionView("ses-other", "别的任务终端", "task-2"),
+      "ses-free": sessionView("ses-free", "未绑定终端"),
+    };
+    const client = terminalClient(views);
+    render(<TaskDetailPage client={client} taskId="task-1" />);
+
+    // 自动发现：读取列表，并激活第一个严格绑定到本任务的会话。
+    await waitFor(() => expect(within(screen.getByLabelText("终端")).getByText("本任务终端一")).toBeTruthy());
+    expect(client.listTerminalSessions).toHaveBeenCalled();
+    expect(client.getTerminalSession).toHaveBeenCalledWith("ses-1");
+    expect(client.getFacts).toHaveBeenCalledWith("ses-1");
+    // 四类状态与阻塞来自激活的会话。
+    expect(screen.getByText("四类状态")).toBeTruthy();
+    expect(screen.getByText("阻塞")).toBeTruthy();
+    expect(within(screen.getByLabelText("终端")).getByText("本任务终端一")).toBeTruthy();
+
+    // 别的任务与未绑定的终端不展示，也不被挂载。
+    expect(screen.queryByText("别的任务终端")).toBeNull();
+    expect(screen.queryByText("未绑定终端")).toBeNull();
+
+    // 多个绑定会话：终端上方给切换芯片，点一下换终端。
+    const switcher = screen.getByRole("group", { name: "本任务的终端会话" });
+    const first = within(switcher).getByRole("button", { name: /本任务终端一/ });
+    const second = within(switcher).getByRole("button", { name: /本任务终端二/ });
+    expect(first.getAttribute("aria-pressed")).toBe("true");
+    expect(second.getAttribute("aria-pressed")).toBe("false");
+    expect(within(first).getByText("2")).toBeTruthy();
+    expect(within(second).queryByText("2")).toBeNull();
+
+    fireEvent.click(second);
+    await waitFor(() => expect(client.getTerminalSession).toHaveBeenCalledWith("ses-2"));
+    await waitFor(() => expect(client.getFacts).toHaveBeenCalledWith("ses-2"));
+    await waitFor(() =>
+      expect(within(screen.getByLabelText("终端")).getByText("本任务终端二")).toBeTruthy(),
+    );
+    expect(within(switcher).getByRole("button", { name: /本任务终端二/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  it("自动发现只认绑定到本任务的会话：别的任务与未绑定终端都不挂载", async () => {
+    const views: Record<string, TerminalSessionView> = {
+      "ses-other": sessionView("ses-other", "别的任务终端", "task-2"),
+      "ses-free": sessionView("ses-free", "未绑定终端"),
+    };
+    const client = terminalClient(views);
+    render(<TaskDetailPage client={client} taskId="task-1" />);
+
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await waitFor(() => expect(client.listTerminalSessions).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText("这个任务还没有终端会话")).toBeTruthy());
+    // 列表里虽然有会话，但没有一个严格绑定到本任务：不取会话、不读四类状态、不挂终端。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.getTerminalSession).not.toHaveBeenCalled();
+    expect(client.getFacts).not.toHaveBeenCalled();
+    expect(client.terminalTicket).not.toHaveBeenCalled();
+    expect(screen.queryByText("别的任务终端")).toBeNull();
+    expect(screen.queryByText("未绑定终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    expect(screen.queryByText("状态历史")).toBeNull();
+  });
+
+  it("显式传入的会话校验失败时不借用本任务别的合法终端", async () => {
+    const views: Record<string, TerminalSessionView> = {
+      "ses-good": sessionView("ses-good", "本任务的另一终端", "task-1"),
+      "ses-bad": sessionView("ses-bad", "别的任务终端", "task-2"),
+    };
+    const client = terminalClient(views);
+    render(<TaskDetailPage client={client} taskId="task-1" sessionId="ses-bad" />);
+
+    await waitFor(() => expect(client.getTerminalSession).toHaveBeenCalledWith("ses-bad"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(client.getFacts).not.toHaveBeenCalled();
+    expect(client.terminalTicket).not.toHaveBeenCalled();
+    expect(client.listTerminalSessions).not.toHaveBeenCalled();
+    expect(screen.queryByText("别的任务终端")).toBeNull();
+    expect(screen.queryByText("本任务的另一终端")).toBeNull();
+    expect(screen.queryByText("四类状态")).toBeNull();
+    expect(screen.queryByRole("group", { name: "本任务的终端会话" })).toBeNull();
+  });
+
+  it("任务详情页内切到「分工与验收」可直接操作工作台，无需退回任务列表", async () => {
+    const client = makeClient();
+    render(<TaskDetailPage client={client} taskId="task-1" />);
+
+    await waitFor(() => expect(screen.getByText("这个任务还没有终端会话")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "分工与验收" }));
+
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    await waitFor(() => expect(client.getTask).toHaveBeenCalledWith("task-1"));
+    // 工作台里的「新建分工」抽屉在详情页内也能用。
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    expect(await screen.findByRole("dialog", { name: "创建分工" })).toBeTruthy();
   });
 });
