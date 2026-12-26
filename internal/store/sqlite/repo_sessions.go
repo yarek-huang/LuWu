@@ -9,21 +9,34 @@ import (
 
 // BootstrapToken is a single use credential exchanged for a browser session.
 // Only the digest is persisted.
+//
+// UntilFirstSession marks a credential issued while the installation had no
+// live session at all: it stays valid until it is used, and the moment any
+// session is established (bootstrap or password) every unused one of them is
+// retired (see ExpireFirstSessionBootstrapTokens). It is how an operator who
+// is still setting up a fresh machine never gets locked out by the 30 minute
+// window, without leaving a permanent door open.
 type BootstrapToken struct {
-	ID             string
-	InstallationID string
-	Hash           []byte
-	CreatedAt      int64
-	ExpiresAt      int64
-	UsedAt         *int64
-	UsedSessionID  *string
+	ID                string
+	InstallationID    string
+	Hash              []byte
+	CreatedAt         int64
+	ExpiresAt         int64
+	UsedAt            *int64
+	UsedSessionID     *string
+	UntilFirstSession bool
 }
 
 // InsertBootstrapToken stores a freshly generated bootstrap credential.
 func (s *Store) InsertBootstrapToken(ctx context.Context, q Querier, t BootstrapToken) error {
+	until := 0
+	if t.UntilFirstSession {
+		until = 1
+	}
 	_, err := q.ExecContext(ctx,
-		`INSERT INTO session_bootstrap_tokens (id, installation_id, token_hash, created_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?)`, t.ID, t.InstallationID, t.Hash, t.CreatedAt, t.ExpiresAt)
+		`INSERT INTO session_bootstrap_tokens
+		   (id, installation_id, token_hash, created_at, expires_at, until_first_session)
+		 VALUES (?, ?, ?, ?, ?, ?)`, t.ID, t.InstallationID, t.Hash, t.CreatedAt, t.ExpiresAt, until)
 	if err != nil {
 		return fmt.Errorf("sqlite: insert bootstrap token: %w", err)
 	}
@@ -33,14 +46,16 @@ func (s *Store) InsertBootstrapToken(ctx context.Context, q Querier, t Bootstrap
 // BootstrapTokenByHash looks a credential up by digest.
 func (s *Store) BootstrapTokenByHash(ctx context.Context, q Querier, hash []byte) (*BootstrapToken, error) {
 	var (
-		t    BootstrapToken
-		used sql.NullInt64
-		sess sql.NullString
+		t     BootstrapToken
+		used  sql.NullInt64
+		sess  sql.NullString
+		until int
 	)
 	err := q.QueryRowContext(ctx,
-		`SELECT id, installation_id, token_hash, created_at, expires_at, used_at, used_session_id
+		`SELECT id, installation_id, token_hash, created_at, expires_at, used_at, used_session_id,
+		        until_first_session
 		   FROM session_bootstrap_tokens WHERE token_hash = ?`, hash).
-		Scan(&t.ID, &t.InstallationID, &t.Hash, &t.CreatedAt, &t.ExpiresAt, &used, &sess)
+		Scan(&t.ID, &t.InstallationID, &t.Hash, &t.CreatedAt, &t.ExpiresAt, &used, &sess, &until)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -55,6 +70,7 @@ func (s *Store) BootstrapTokenByHash(ctx context.Context, q Querier, hash []byte
 		v := sess.String
 		t.UsedSessionID = &v
 	}
+	t.UntilFirstSession = until != 0
 	return &t, nil
 }
 
@@ -85,6 +101,42 @@ func (s *Store) ExpireOpenBootstrapTokens(ctx context.Context, q Querier, now in
 		return 0, fmt.Errorf("sqlite: expire bootstrap tokens: %w", err)
 	}
 	return res.RowsAffected()
+}
+
+// ExpireFirstSessionBootstrapTokens retires every unused credential that was
+// issued for an installation with no session yet. It runs in the same
+// transaction that creates the first session (bootstrap or password), so the
+// door that stayed open for the operator closes behind the first one through
+// it: a credential printed at startup can no longer be replayed once the
+// operator is logged in.
+func (s *Store) ExpireFirstSessionBootstrapTokens(ctx context.Context, q Querier, now int64) (int64, error) {
+	res, err := q.ExecContext(ctx,
+		`UPDATE session_bootstrap_tokens SET expires_at = ?
+		  WHERE used_at IS NULL AND until_first_session = 1 AND expires_at > ?`, now, now)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: expire first session bootstrap tokens: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// CountLiveSessions counts the sessions of one installation that are still
+// usable at now: not revoked, not past their expiry and, when idleTTLMS is
+// positive, not idle past that window. A count of zero is what tells a
+// starting service that nobody has logged in yet (see
+// BootstrapToken.UntilFirstSession).
+func (s *Store) CountLiveSessions(ctx context.Context, q Querier, installationID string, now, idleTTLMS int64) (int64, error) {
+	query := `SELECT count(*) FROM browser_sessions
+	           WHERE installation_id = ? AND revoked_at IS NULL AND expires_at > ?`
+	args := []any{installationID, now}
+	if idleTTLMS > 0 {
+		query += ` AND last_seen_at + ? > ?`
+		args = append(args, idleTTLMS, now)
+	}
+	var n int64
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("sqlite: count live sessions: %w", err)
+	}
+	return n, nil
 }
 
 // Session is a browser session. The cookie value is stored as a digest only.

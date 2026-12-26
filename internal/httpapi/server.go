@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,11 +36,15 @@ const (
 	defaultStreamPoll  = 200 * time.Millisecond
 )
 
-// DefaultSessionTTL is how long a browser session may live.
-const DefaultSessionTTL = 12 * time.Hour
+// DefaultSessionTTL is how long a browser session may live: a month, because a
+// personal control service is a tool the operator leaves open on a laptop and
+// should not have to log into every working day.
+const DefaultSessionTTL = 30 * 24 * time.Hour
 
-// DefaultIdleTTL is how long a session may sit unused.
-const DefaultIdleTTL = 4 * time.Hour
+// DefaultIdleTTL is how long a session may sit unused before it is refused: a
+// week. Long enough to survive a holiday, short enough that an abandoned
+// browser on a shared machine does not stay logged in forever.
+const DefaultIdleTTL = 7 * 24 * time.Hour
 
 // DefaultTicketTTL is how long a WebSocket handshake ticket may live.
 const DefaultTicketTTL = 30 * time.Second
@@ -83,7 +88,36 @@ type Deps struct {
 	StreamPoll time.Duration
 	// Version is reported by the health endpoint.
 	Version string
+
+	// SessionKey is the installation's session key (32 bytes) used to derive
+	// the stored digest of a session cookie. It is read from session.key in
+	// the data directory, so a browser session survives an ordinary restart.
+	// Left empty (a bare httpapi.New in a test) the per process instance key
+	// is used for session digests too, and nothing about sessions outlives the
+	// process.
+	//
+	// WS tickets and pairing credentials are always keyed by the per process
+	// instance key, never by this one: they are short lived and must not be
+	// reproducible from anything on disk.
+	SessionKey []byte
+
+	// PasswordIterations is the PBKDF2 cost of a newly set administrator
+	// password; zero selects DefaultPBKDF2Iterations. Tests lower it to keep a
+	// unit test fast; production never does.
+	PasswordIterations int
+
+	// LocalAdminSecret authenticates the loopback administration channel
+	// (X-LuWu-Local-Admin). Empty disables the channel: every local-admin
+	// request is refused. The secret is written to <data dir>/.luwu.admin for
+	// the local CLI and removed when the service stops.
+	LocalAdminSecret string
+	// LocalAdmin wires the control level operations the loopback channel
+	// exposes. Left zero, the channel answers 503.
+	LocalAdmin LocalAdminHooks
 }
+
+// sessionKeyBytes is the length of a session key.
+const sessionKeyBytes = 32
 
 // Server is the http.Handler of the control service.
 type Server struct {
@@ -91,6 +125,13 @@ type Server struct {
 	h    http.Handler
 	// key binds the credentials of this instance; it never leaves memory.
 	key instanceKey
+	// sessionKey is the installation session key when one was configured; nil
+	// means "derive session digests from key". Guarded by sessionMu because
+	// revoking every session rotates it while requests are in flight.
+	sessionMu  sync.RWMutex
+	sessionKey []byte
+	// passwordLimiter throttles password guesses (in memory, per process).
+	passwordLimiter passwordLimiter
 }
 
 // New builds the HTTP entry. Every instance gets its own credential key, so a
@@ -126,8 +167,28 @@ func New(deps Deps) (*Server, error) {
 		deps.StreamPoll = defaultStreamPoll
 	}
 	s := &Server{deps: deps, key: key}
+	if len(deps.SessionKey) == sessionKeyBytes {
+		s.sessionKey = append([]byte(nil), deps.SessionKey...)
+	}
+	if deps.PasswordIterations <= 0 {
+		s.deps.PasswordIterations = DefaultPBKDF2Iterations
+	}
 	s.h = s.buildHandler()
 	return s, nil
+}
+
+// RotateSessionKey replaces the key that binds browser session cookies. Every
+// cookie issued under the previous key stops resolving in the same instant, so
+// this is how "revoke every session" also kills the ones whose rows a
+// concurrent request already read. The key is copied; the caller keeps
+// ownership of its slice.
+func (s *Server) RotateSessionKey(key []byte) {
+	if len(key) != sessionKeyBytes {
+		return
+	}
+	s.sessionMu.Lock()
+	s.sessionKey = append([]byte(nil), key...)
+	s.sessionMu.Unlock()
 }
 
 // Handler returns the composed handler.

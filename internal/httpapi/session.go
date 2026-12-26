@@ -154,14 +154,29 @@ func (s *Server) guard(w http.ResponseWriter, r *http.Request) (*http.Request, *
 
 // sessionView is the body of a session response.
 type sessionView struct {
-	SessionID      string `json:"session_id"`
-	ActorID        string `json:"actor_id"`
-	WorkspaceID    string `json:"workspace_id"`
-	InstallationID string `json:"installation_id"`
-	CSRFToken      string `json:"csrf_token"`
-	ExpiresAt      int64  `json:"expires_at"`
-	Mode           string `json:"mode"`
-	ReadOnly       bool   `json:"read_only"`
+	SessionID       string `json:"session_id"`
+	ActorID         string `json:"actor_id"`
+	WorkspaceID     string `json:"workspace_id"`
+	InstallationID  string `json:"installation_id"`
+	CSRFToken       string `json:"csrf_token"`
+	ExpiresAt       int64  `json:"expires_at"`
+	Mode            string `json:"mode"`
+	ReadOnly        bool   `json:"read_only"`
+	PasswordEnabled bool   `json:"password_enabled"`
+}
+
+// passwordEnabled reports whether the current installation has a usable
+// administrator password. A recovery read-only copy never does, even if the
+// row survived the restore: it must not become a way into a copy that is only
+// meant to be inspected.
+func (s *Server) passwordEnabled(ctx context.Context, inst *sqlite.Installation) bool {
+	if inst == nil || inst.Mode == sqlite.ModeRecovery {
+		return false
+	}
+	if _, err := s.deps.Store.GetOperatorPassword(ctx, s.deps.Store.Read(), inst.ID); err != nil {
+		return false
+	}
+	return true
 }
 
 // bootstrapRequest exchanges the printed credential for a session.
@@ -275,6 +290,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			return err
 		}
+		// 首次登录前有效: the credential that stayed open while nobody was
+		// logged in closes behind the first session, in the same transaction.
+		if _, err := s.deps.Store.ExpireFirstSessionBootstrapTokens(ctx, tx, now); err != nil {
+			return err
+		}
 		return s.deps.Store.AppendAudit(ctx, tx, audit.Event{
 			RequestID: requestID(r),
 			ActorID:   identity.Actor.ID,
@@ -297,14 +317,15 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	s.writeResult(w, r, result{
 		status: http.StatusOK,
 		data: sessionView{
-			SessionID:      sessionID,
-			ActorID:        identity.Actor.ID,
-			WorkspaceID:    identity.Workspace.ID,
-			InstallationID: inst.ID,
-			CSRFToken:      csrfPlain,
-			ExpiresAt:      expiresAt,
-			Mode:           string(inst.Mode),
-			ReadOnly:       inst.Mode == sqlite.ModeRecovery,
+			SessionID:       sessionID,
+			ActorID:         identity.Actor.ID,
+			WorkspaceID:     identity.Workspace.ID,
+			InstallationID:  inst.ID,
+			CSRFToken:       csrfPlain,
+			ExpiresAt:       expiresAt,
+			Mode:            string(inst.Mode),
+			ReadOnly:        inst.Mode == sqlite.ModeRecovery,
+			PasswordEnabled: s.passwordEnabled(ctx, inst),
 		},
 	}, false)
 }
@@ -359,14 +380,15 @@ func (s *Server) handleSessionInfo(w http.ResponseWriter, r *http.Request) {
 	s.writeResult(w, r, result{
 		status: http.StatusOK,
 		data: sessionView{
-			SessionID:      sc.session.ID,
-			ActorID:        sc.session.ActorID,
-			WorkspaceID:    identity.Workspace.ID,
-			InstallationID: inst.ID,
-			CSRFToken:      sc.session.CSRFToken,
-			ExpiresAt:      sc.session.ExpiresAt,
-			Mode:           string(inst.Mode),
-			ReadOnly:       inst.Mode == sqlite.ModeRecovery,
+			SessionID:       sc.session.ID,
+			ActorID:         sc.session.ActorID,
+			WorkspaceID:     identity.Workspace.ID,
+			InstallationID:  inst.ID,
+			CSRFToken:       sc.session.CSRFToken,
+			ExpiresAt:       sc.session.ExpiresAt,
+			Mode:            string(inst.Mode),
+			ReadOnly:        inst.Mode == sqlite.ModeRecovery,
+			PasswordEnabled: s.passwordEnabled(r.Context(), inst),
 		},
 	}, false)
 }
@@ -445,13 +467,14 @@ func (s *Server) handleSessionRotate(w http.ResponseWriter, r *http.Request) {
 	s.writeResult(w, r, result{
 		status: http.StatusOK,
 		data: sessionView{
-			SessionID:      newID,
-			ActorID:        sc.session.ActorID,
-			InstallationID: sc.session.InstallationID,
-			CSRFToken:      csrfPlain,
-			ExpiresAt:      expiresAt,
-			Mode:           string(inst.Mode),
-			ReadOnly:       inst.Mode == sqlite.ModeRecovery,
+			SessionID:       newID,
+			ActorID:         sc.session.ActorID,
+			InstallationID:  sc.session.InstallationID,
+			CSRFToken:       csrfPlain,
+			ExpiresAt:       expiresAt,
+			Mode:            string(inst.Mode),
+			ReadOnly:        inst.Mode == sqlite.ModeRecovery,
+			PasswordEnabled: s.passwordEnabled(ctx, inst),
 		},
 	}, false)
 }

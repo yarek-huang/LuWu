@@ -14,6 +14,23 @@ func (s *Server) routes(rt *router) {
 	rt.handle("GET /api/v1/session", s.handleSessionInfo)
 	rt.handle("POST /api/v1/session/rotate", s.handleSessionRotate)
 	rt.handle("DELETE /api/v1/session", s.handleSessionLogout)
+	// Login methods and the optional administrator password. GET methods is
+	// unauthenticated (the login screen asks before it has a session); the
+	// password exchange is throttled; setting or clearing a password needs a
+	// logged in session.
+	rt.handle("GET /api/v1/session/methods", s.handleSessionMethods)
+	rt.handle("POST /api/v1/session/password", s.handlePasswordLogin)
+	rt.handle("PUT /api/v1/session/password", s.handlePasswordSet)
+	rt.handle("POST /api/v1/session/password/clear", s.handlePasswordClear)
+
+	// Loopback administration channel: only a process that can read the 0600
+	// <data dir>/.luwu.admin file can call these (no cookie, no Origin). They
+	// exist so an operator never has to restart the service to get a fresh
+	// bootstrap credential, to revoke every session, or to reset a forgotten
+	// password from the server itself.
+	rt.handle("POST /api/v1/local-admin/bootstrap", s.handleLocalAdminBootstrap)
+	rt.handle("POST /api/v1/local-admin/sessions/revoke-all", s.handleLocalAdminRevokeAll)
+	rt.handle("POST /api/v1/local-admin/password", s.handleLocalAdminPassword)
 	// Pairing: an explicitly clicked, authenticated request mints one short
 	// lived single use credential for another end. It is plumbing as well, and
 	// it is the only place the credential value ever appears.

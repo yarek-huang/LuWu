@@ -16,6 +16,10 @@
 #   restore        只读恢复，凭据 → /run/luwu/bootstrap（随容器一起消失，见 docker.md）
 #   backup         备份，未给 --data-dir 时用 $LUWU_DATA_DIR
 #   verify         校验备份
+#   bootstrap      向正在运行的服务实时签发一张一次性引导凭据（标准输出直接回到 exec 的终端，
+#                  不进 docker logs，也不进凭据文件）
+#   session        会话维护（revoke-all），未给 --data-dir 时用 $LUWU_DATA_DIR
+#   password       管理员登录口令（set / clear），标准输入读口令，未给 --data-dir 时用 $LUWU_DATA_DIR
 #   version、help  原样交给 luwu
 #
 # 为什么不把「其他」原样交给 luwu：cmd/luwu 的 run() 在第一个参数以 - 开头时把子命令
@@ -123,6 +127,50 @@ backup)
 verify)
     exec "$LUWU_BIN" verify "$@"
     ;;
+bootstrap)
+    # 标准输出不重定向：`docker compose exec luwu luwu bootstrap` 的凭据要直接回到
+    # 管理员手里。它只存在于这次 exec 的终端，不进 docker logs，也不写凭据文件。
+    require_data_dir
+    has_data_dir=false
+    for arg in "$@"; do
+        case "$arg" in
+        --data-dir | --data-dir=*) has_data_dir=true ;;
+        esac
+    done
+    if [ "$has_data_dir" = true ]; then
+        exec "$LUWU_BIN" bootstrap "$@"
+    fi
+    exec "$LUWU_BIN" bootstrap --data-dir "$DATA_DIR" "$@"
+    ;;
+session)
+    # 子命令在前（session revoke-all），--data-dir 补在后面：luwu 的子命令解析与
+    # backup 一样按参数位置走。
+    require_data_dir
+    has_data_dir=false
+    for arg in "$@"; do
+        case "$arg" in
+        --data-dir | --data-dir=*) has_data_dir=true ;;
+        esac
+    done
+    if [ "$has_data_dir" = true ]; then
+        exec "$LUWU_BIN" session "$@"
+    fi
+    exec "$LUWU_BIN" session "$@" --data-dir "$DATA_DIR"
+    ;;
+password)
+    # 口令从标准输入读（`docker compose exec -i`），绝不从命令行参数读。
+    require_data_dir
+    has_data_dir=false
+    for arg in "$@"; do
+        case "$arg" in
+        --data-dir | --data-dir=*) has_data_dir=true ;;
+        esac
+    done
+    if [ "$has_data_dir" = true ]; then
+        exec "$LUWU_BIN" password "$@"
+    fi
+    exec "$LUWU_BIN" password "$@" --data-dir "$DATA_DIR"
+    ;;
 version)
     # 版本号与用法文本本来就是给人看的，不是凭据，原样到终端。
     exec "$LUWU_BIN" version "$@"
@@ -135,9 +183,9 @@ help | -h | --help)
 -*)
     # 第一个参数是选项而不是子命令。绝不能往下传：luwu 会把 --data-dir 这类首参数
     # 当成 serve 的选项，于是起一次服务、把一次性引导凭据打到标准输出。
-    fail "第一个参数 ${command_name} 是选项，不是子命令。请写明子命令（serve、restore、backup、verify、version、help），选项写在子命令后面，例如 compose run --rm luwu backup --out /var/backups/luwu/20260101-120000" 2
+    fail "第一个参数 ${command_name} 是选项，不是子命令。请写明子命令（serve、restore、backup、verify、bootstrap、session、password、version、help），选项写在子命令后面，例如 compose run --rm luwu backup --out /var/backups/luwu/20260101-120000" 2
     ;;
 *)
-    fail "未知子命令 ${command_name}。容器入口只接受 serve、restore、backup、verify、version、help：不写子命令时 luwu 会默认 serve 并把一次性引导凭据打到标准输出，所以这里一律拒绝" 2
+    fail "未知子命令 ${command_name}。容器入口只接受 serve、restore、backup、verify、bootstrap、session、password、version、help：不写子命令时 luwu 会默认 serve 并把一次性引导凭据打到标准输出，所以这里一律拒绝" 2
     ;;
 esac

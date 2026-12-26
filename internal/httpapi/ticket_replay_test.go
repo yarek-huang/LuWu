@@ -201,10 +201,14 @@ func TestTicketReplayStopsWhenTheTicketExpires(t *testing.T) {
 }
 
 // TestTicketDerivationDoesNotSurviveARestart covers the other half of the
-// instance key rule: the key lives only in the process, so a restarted service
-// refuses the previous process's session cookie, its ticket, and it cannot
-// derive the old ticket value again — a new session asking with the same key
-// gets a different credential.
+// instance key rule: WS tickets stay keyed by the per process instance key, so
+// a restarted service refuses the previous process's ticket and cannot derive
+// the old ticket value again.
+//
+// Browser sessions are the deliberate exception: their digest is keyed by the
+// installation session key (session.key), so an ordinary restart keeps the
+// operator logged in. What kills a session is a revocation — revoke-all
+// rotates that key, and a restored copy gets a new installation and a new key.
 func TestTicketDerivationDoesNotSurviveARestart(t *testing.T) {
 	h := newHarness(t, nil)
 	csrf := h.mustBootstrap()
@@ -224,7 +228,7 @@ func TestTicketDerivationDoesNotSurviveARestart(t *testing.T) {
 	}
 
 	// A backup taken while the ticket is live holds neither the value nor the
-	// key that derives it, so a restored copy cannot reproduce it either.
+	// keys that derive it, so a restored copy cannot reproduce it either.
 	backupDir := filepath.Join(t.TempDir(), "backup")
 	if _, err := control.CreateBackup(context.Background(), h.dataDir, backupDir,
 		control.Config{Now: h.clock.Now}); err != nil {
@@ -242,20 +246,23 @@ func TestTicketDerivationDoesNotSurviveARestart(t *testing.T) {
 		t.Fatalf("an ordinary restart changed the mode to %q", got)
 	}
 
-	// The previous session died with the old key: no digest matches any more.
-	stale := restarted.do(http.MethodGet, "/api/v1/session", nil,
+	// The browser session survives an ordinary restart: the session key is on
+	// disk and the installation identity did not change.
+	stillThere := restarted.do(http.MethodGet, "/api/v1/session", nil,
 		map[string]string{"Cookie": httpapi.CookieName + "=" + oldCookie})
-	if stale.status != http.StatusUnauthorized || stale.errorCode() != httpapi.CodeSessionInvalid {
-		t.Fatalf("old cookie after a restart: status=%d code=%q body=%s",
-			stale.status, stale.errorCode(), stale.body)
+	if stillThere.status != http.StatusOK {
+		t.Fatalf("old cookie after an ordinary restart: status=%d code=%q body=%s",
+			stillThere.status, stillThere.errorCode(), stillThere.body)
 	}
+	// The ticket does not: its digest was keyed by the previous process's
+	// instance key, which never touched the disk.
 	if status, _ := restarted.dialRawWS(oldTicket, oldCookie, []string{restarted.origin}); status != http.StatusUnauthorized {
 		t.Errorf("old ticket after a restart: status=%d want 401", status)
 	}
 
-	// The operator comes back through the credential the new process printed,
-	// and the same key now yields a different ticket: the old value is not
-	// reproducible outside the process that minted it.
+	// A new session asking with the same idempotency key gets a different
+	// ticket: the old value is not reproducible outside the process that
+	// minted it.
 	csrf2 := restarted.mustBootstrap()
 	again := restarted.do(http.MethodPost, "/api/v1/streams/tickets", map[string]string{"kind": "events"},
 		restarted.writeHeaders(csrf2, key))
@@ -274,4 +281,26 @@ func TestTicketDerivationDoesNotSurviveARestart(t *testing.T) {
 		t.Errorf("the restarted service reused the ticket id %q", got)
 	}
 	assertDirectoryHasNoSecret(t, restarted.dataDir, newTicket, "the plaintext WS ticket of the new process")
+
+	// Revoking every session rotates the session key: the old cookie dies on
+	// the spot, even though its row was issued by this same process.
+	if _, err := restarted.ctrl.RevokeAllSessions(context.Background(), ""); err != nil {
+		t.Fatalf("revoke all sessions: %v", err)
+	}
+	revoked := restarted.do(http.MethodGet, "/api/v1/session", nil,
+		map[string]string{"Cookie": httpapi.CookieName + "=" + oldCookie})
+	if revoked.status != http.StatusUnauthorized {
+		t.Fatalf("old cookie after revoke-all: status=%d want 401 body=%s", revoked.status, revoked.body)
+	}
+
+	// And a restored copy issues its own session key: the cookie of the
+	// original never works there either.
+	if _, target := h.backupAndRestore(t); target != "" {
+		restored := newHarnessAt(t, target, nil)
+		stale := restored.do(http.MethodGet, "/api/v1/session", nil,
+			map[string]string{"Cookie": httpapi.CookieName + "=" + oldCookie})
+		if stale.status != http.StatusUnauthorized {
+			t.Errorf("old cookie on a restored copy: status=%d want 401", stale.status)
+		}
+	}
 }

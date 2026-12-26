@@ -39,12 +39,14 @@ func writeInstallMarker(dataDir, installationID string) error {
 	return nil
 }
 
-// prepareInstallation resolves the installation identity and issues the first
-// bootstrap credential.
-func (c *Control) prepareInstallation(ctx context.Context) error {
+// prepareInstallation resolves the installation identity. It reports whether a
+// new identity was created (an empty database or a recovered copy), which is
+// what forces a new session key; the startup bootstrap credential is issued
+// afterwards by issueStartupCredential, once the session count is known.
+func (c *Control) prepareInstallation(ctx context.Context) (bool, error) {
 	marker, err := readInstallMarker(c.cfg.DataDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := c.cfg.Now().UTC().UnixMilli()
 	newID := uuid.NewString()
@@ -101,12 +103,19 @@ func (c *Control) prepareInstallation(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			// The administrator password of the old installation must not be
+			// inherited by the copy: drop it explicitly rather than relying on
+			// the identity mismatch alone.
+			clearedPasswords, err := c.store.DeleteAllOperatorPasswords(ctx, tx)
+			if err != nil {
+				return err
+			}
 			if err := c.store.AppendAudit(ctx, tx, audit.Event{
 				Action: audit.ActionRecoveryDetected,
 				Result: audit.ResultOK,
 				Summary: fmt.Sprintf(
-					"检测到恢复副本，创建新安装身份并进入只读恢复模式；撤销会话 %d、ticket %d、引导凭据 %d",
-					revokedSessions, revokedTickets, expiredTokens),
+					"检测到恢复副本，创建新安装身份并进入只读恢复模式；撤销会话 %d、ticket %d、引导凭据 %d、清除管理员口令 %d",
+					revokedSessions, revokedTickets, expiredTokens, clearedPasswords),
 			}, now); err != nil {
 				return err
 			}
@@ -126,19 +135,13 @@ func (c *Control) prepareInstallation(ctx context.Context) error {
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("control: prepare installation: %w", err)
+		return false, fmt.Errorf("control: prepare installation: %w", err)
 	}
 
 	if newInstallation {
 		if err := writeInstallMarker(c.cfg.DataDir, c.installation.ID); err != nil {
-			return err
+			return false, err
 		}
 	}
-
-	token, err := c.IssueBootstrapToken(ctx)
-	if err != nil {
-		return err
-	}
-	c.freshToken = token
-	return nil
+	return newInstallation, nil
 }

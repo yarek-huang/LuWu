@@ -91,13 +91,47 @@ docker compose logs --tail 20 luwu
 
 ## 5. 取一次性引导凭据
 
+**首选免重启实时签发**：
+
+```bash
+docker compose exec luwu luwu bootstrap
+```
+
+它向正在运行的服务要一张新的一次性引导凭据，直接打印在你当前这条 `docker compose exec` 的终端上：**不进 `docker logs`，也不写 `/run/luwu/bootstrap`**。所以无论容器刚启动还是已经运行多日，都不需要重启，也不需要重新 `up`；每签发一张，之前没用过的那张立即作废（同一时间只有一张有效）。凭据 30 分钟有效、只能用一次。
+
+服务启动时还会自己打印一张「启动凭据」，放在 tmpfs 上的 `/run/luwu/bootstrap`（权限 0600、只有容器用户 `10001` 可读；路径写死在入口脚本里，没有可调的环境变量）。仍可以这样看：
+
 ```bash
 docker compose exec luwu cat /run/luwu/bootstrap
 ```
 
-凭据文件在 tmpfs 上、权限 0600、只有容器用户 `10001` 可读；这个路径写死在入口脚本里，没有可调的环境变量（换掉它就等于把凭据写到宿主目录或可写卷上）。**就在终端里看、当场用，不要再往别处存一份**：复制到宿主上的文件、粘进聊天或工单、写进命令行参数，都会让它多留一份（宿主文件、shell 历史、屏幕录制）。
+- **首次登录前有效**：当这个安装还没有任何存活会话（刚初始化，或刚恢复的副本还没人登录过）时，启动凭据是「首次登录前有效，单次使用」的——它不会在 30 分钟后过期，而是在第一张会话建立（用引导凭据或登录口令）的那一刻作废。第一张会话建立后，下一次启动打印的就是普通的 30 分钟凭据。
+- **已经用过的那一串，再 `cat` 一次还是同一串**——文件里放的是这次启动签发的值，读它不会签新的，也不会变成另一张。凭据过期或作废了就再 `docker compose exec luwu luwu bootstrap` 要一张新的（不用重启）、在已经登录的一端「生成配对凭据」接入另一端（5 分钟、一次性），或者安排重启后再取。
+- **就在终端里看、当场用，不要再往别处存一份**：复制到宿主上的文件、粘进聊天或工单、写进命令行参数，都会让它多留一份（宿主文件、shell 历史、屏幕录制）。不要用 `docker logs` 找凭据——那里没有。
 
-引导凭据默认 30 分钟有效、只能用一次；**每次启动都会作废旧的、发一个新的**，所以重启后要重新取。**已经用过的那一串，再 `cat` 一次还是同一串**——文件里放的是这次启动签发的值，读它不会签新的。凭据作废了只有两条路：在已经登录的一端「生成配对凭据」接入另一端（5 分钟、一次性），或者安排重启后再取（重启会让现有会话失效）。不要用 `docker logs` 找凭据——那里没有。
+### 可选：管理员登录口令
+
+不想每次都用一次性凭据，可以在服务器本机给这个安装设一个登录口令（之后登录页可以直接输口令登录，引导凭据仍然可用）：
+
+```bash
+docker compose exec -i luwu luwu password set     # 从标准输入读一行口令，不回显
+docker compose exec -i luwu luwu password clear   # 清除口令，回到只用引导凭据
+```
+
+- 口令只从标准输入读（`-i` 让 stdin 进容器）：**命令行里没有 `--password` 这样的参数**，传了会被当作未知选项直接拒绝，免得口令留在 shell 历史与进程列表里。
+- 长度 10 到 256 个字符（首尾空格也算口令的一部分）。口令只以 PBKDF2-HMAC-SHA256 的加盐哈希存在数据库里，日志、审计与备份里都没有明文。
+- 口令登录连续失败 5 次会冷却 60 秒（429），冷却期间引导凭据照常可用。忘记口令时在服务器本机重新 `luwu password set` 即可覆盖（不需要旧口令）；恢复只读副本上不允许设置或清除口令。
+- 会话默认 30 天有效、7 天不用才失效（宿主 `.env` 里的 `LUWU_SESSION_TTL` / `LUWU_IDLE_TTL` 可改）。
+
+### 会话应急吊销
+
+怀疑 Cookie 泄漏或笔记本丢失时：
+
+```bash
+docker compose exec luwu luwu session revoke-all
+```
+
+它立即撤销全部浏览器会话、ticket、配对凭据与未用的引导凭据，并轮换数据目录里的会话密钥（`./data/session.key`）；在线走本机管理通道，服务没运行时（`docker compose run --rm luwu session revoke-all`）直接拿数据目录锁离线完成。吊销之后按上面的方式重新取一张引导凭据登录。普通重启（`restart`）**不会**把已登录的会话踢掉——会话密钥在 `./data/session.key` 里。
 
 ## 6. 确认服务与页面
 
@@ -133,7 +167,7 @@ docker compose ps                                 # 应为 healthy
 ```
 
 - 回退：把 `.env` 里的标签换回旧版本再 `up -d`。数据库迁移**只向前**，回退前请用第 9 节从旧版本做的那份备份恢复到新目录核对。
-- 换版本、重启都会让已登录的会话与未用引导凭据作废（会话密钥只在内存里），重新取凭据即可。
+- 换版本、重启不会把已登录的浏览器踢掉：会话密钥保存在 `./data/session.key`（0600），普通重启复用它。每次启动仍会作废未用的旧引导凭据并发一张新的；需要让所有会话立即失效时用第 5 节的 `docker compose exec luwu luwu session revoke-all`。
 - 不要为了「不中断」而同时起两个容器指向同一个 `./data`：数据目录锁会拒绝第二个实例（「数据目录已被另一个控制服务实例占用」）。
 
 ## 9. 备份、校验与只读恢复
@@ -176,7 +210,7 @@ curl -fsS http://127.0.0.1:17778/api/v1/health
 ## 10. 安全重启与停止
 
 ```bash
-docker compose restart luwu     # 重启：会话与未用凭据全部作废，需重新取凭据
+docker compose restart luwu     # 重启：已登录会话保留（session.key 在 ./data），启动凭据重新签发
 docker compose stop luwu        # 停止
 docker compose start luwu       # 再启动
 docker compose down             # 删除容器（不删 ./data 与 ./backups）
@@ -185,7 +219,7 @@ docker compose down             # 删除容器（不删 ./data 与 ./backups）
 - 入口脚本最后一行是 `exec`，容器里的 PID 1 就是 `luwu` 本身，`docker stop` 的 SIGTERM 直接送到服务：它停止接受新请求、让已开始的短事务收尾、释放数据目录锁，预算 15 秒；compose 给了 30 秒（`stop_grace_period`）。
 - 不要用 `docker kill`、`docker rm -f` 代替正常停止，也不要在服务运行时直接复制 `./data` 当备份。
 - 不要删除 `.luwu.lock` 来「解锁」数据目录；进程退出时操作系统自己会释放它。
-- 怀疑凭据泄漏时按这个顺序：`docker compose restart luwu`（作废所有会话与未用引导凭据）→ 看 `docker compose logs luwu` 与审计里的 `session.*`、`installation.*` → 需要时按第 9 节从干净备份恢复到新目录。
+- 怀疑凭据泄漏时按这个顺序：`docker compose exec luwu luwu session revoke-all`（撤销全部会话与未用引导凭据并轮换会话密钥）→ 看 `docker compose logs luwu` 与审计里的 `session.*`、`installation.*` → 需要时按第 9 节从干净备份恢复到新目录。
 
 ## 11. 常见错误
 
@@ -201,8 +235,9 @@ docker compose down             # 删除容器（不删 ./data 与 ./backups）
 | 「数据目录已被另一个控制服务实例占用」 | 有另一个实例（原生安装或另一个容器）在用同一个 `./data`。停掉其中一个，保留锁文件。 |
 | 健康正常但首页 503 | 镜像里应是内嵌 Web 的构建；确认用的是本页的 Docker 归档而不是自己编的 `luwu`。 |
 | `403 HOST_NOT_ALLOWED` / Origin 被拒 | 直接访问回环 HTTP 地址，不要在中间放改写 `Host` 的反向代理，也不要为了「方便」加 `--allow-origin`。 |
-| 401，引导凭据被拒 | 引导凭据 30 分钟、一次性，且每次启动都会作废旧凭据。**再 `cat` 一次还是同一串，不会变成新的**（文件里是这次启动签发的那一个）：要么在已登录的一端「生成配对凭据」接入另一端，要么安排重启后再取（`docker compose restart luwu`；重启会让现有会话失效）。 |
-| 容器说「未知子命令 …」或「第一个参数 … 是选项」 | 入口脚本只接受 `serve`、`restore`、`backup`、`verify`、`version`、`help`，而且第一个参数必须是子命令，选项写在它后面（`docker compose run --rm luwu backup --out /var/backups/luwu/20260101-120000`）。不写子命令时 luwu 会默认 `serve` 并把一次性引导凭据打到标准输出，所以这类调用一律拒绝。 |
+| 401，引导凭据被拒 | 引导凭据 30 分钟、一次性，且每次启动都会作废旧凭据。**再 `cat` 一次还是同一串，不会变成新的**（文件里是这次启动签发的那一个）：用 `docker compose exec luwu luwu bootstrap` 实时签发一张（免重启），或在已登录的一端「生成配对凭据」接入另一端，或者安排重启后再取。 |
+| 容器说「未知子命令 …」或「第一个参数 … 是选项」 | 入口脚本只接受 `serve`、`restore`、`backup`、`verify`、`bootstrap`、`session`、`password`、`version`、`help`，而且第一个参数必须是子命令，选项写在它后面（`docker compose run --rm luwu backup --out /var/backups/luwu/20260101-120000`）。不写子命令时 luwu 会默认 `serve` 并把一次性引导凭据打到标准输出，所以这类调用一律拒绝。 |
+| `luwu bootstrap` 说控制服务未在运行 | 容器没在跑（`docker compose ps`），或 `LUWU_DATA_DIR` 指到了别的目录：管理文件 `.luwu.admin` 只在服务运行期间存在于数据目录里。 |
 | `docker compose exec` 说容器没在运行 | 服务已退出或被停掉；先 `docker compose ps`，再看 `docker compose logs luwu`。 |
 | 备份或恢复报权限错误 | `./backups` 也必须是 0700、属主 10001；恢复的目标目录必须是新目录。 |
 

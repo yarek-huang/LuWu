@@ -38,6 +38,10 @@ services:
       LUWU_DATA_DIR: ${LUWU_DATA_DIR:-/var/lib/luwu}
       LUWU_LISTEN: ${LUWU_LISTEN:-127.0.0.1:7777}
       LUWU_LOG_LEVEL: ${LUWU_LOG_LEVEL:-info}
+      # 浏览器会话的有效期（可选）：默认 720h（30 天）与 168h（7 天不用即失效）。
+      # 需要改就在宿主的同名环境变量（或同目录 .env）里设置，平时不用动。
+      LUWU_SESSION_TTL: ${LUWU_SESSION_TTL:-720h}
+      LUWU_IDLE_TTL: ${LUWU_IDLE_TTL:-168h}
       # 凭据文件不在 environment 里：它写死在入口脚本里的 /run/luwu/bootstrap，
       # 没有可调的环境变量（换成别处就等于把凭据写到宿主目录或可写卷上）。
     volumes:

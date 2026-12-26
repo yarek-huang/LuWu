@@ -69,6 +69,10 @@ type harness struct {
 // controlConfig aliases the control configuration so tests can tune it inline.
 type controlConfig = control.Config
 
+// testAdminSecret is the loopback admin channel secret the harness configures
+// the control service with; local-admin tests present it in the header.
+const testAdminSecret = "harness-local-admin-secret-0123456789"
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -108,6 +112,10 @@ func newHarnessAt(t *testing.T, dataDir string, tune func(*control.Config)) *har
 		TicketTTL:      30 * time.Second,
 		BootstrapTTL:   10 * time.Minute,
 		CredentialSink: credBuf,
+		// The harness lowers the PBKDF2 cost so password tests stay fast; the
+		// production default is 600 000 iterations.
+		PasswordIterations: 2000,
+		LocalAdminSecret:   testAdminSecret,
 	}
 	if tune != nil {
 		tune(&cfg)

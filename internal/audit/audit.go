@@ -33,6 +33,17 @@ const (
 	ActionSessionBootstrap = "session.bootstrap"
 	ActionSessionRotate    = "session.rotate"
 	ActionSessionRevoke    = "session.revoke"
+	// A bootstrap credential issued on demand over the loopback admin channel
+	// (or by the CLI) instead of at startup. The summary names the expiry,
+	// never the credential.
+	ActionSessionBootstrapIssue = "session.bootstrap_issue"
+	// The optional administrator password: logging in with it, refusing a
+	// wrong one, setting or replacing it, and clearing it. No summary ever
+	// carries the password or a byte of its hash.
+	ActionSessionPasswordLogin  = "session.password_login"
+	ActionSessionPasswordFailed = "session.password_failed"
+	ActionSessionPasswordSet    = "session.password_set"
+	ActionSessionPasswordClear  = "session.password_clear"
 	// A pairing credential is issued by one logged in end for another; the
 	// summary names the credential row, never the credential.
 	ActionPairingIssue    = "session.pairing_issue"

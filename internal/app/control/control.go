@@ -71,6 +71,17 @@ type Config struct {
 	// for another stays usable. Zero falls back to the httpapi default.
 	PairingTTL time.Duration
 
+	// LocalAdminSecret authenticates the loopback administration channel. It
+	// is generated per process by `luwu serve` and written to .luwu.admin in
+	// the data directory for the local CLI; left empty the channel is disabled
+	// and every local-admin request is refused.
+	LocalAdminSecret string
+
+	// PasswordIterations is the PBKDF2 cost of a newly set administrator
+	// password; zero selects the production default (600 000). Tests lower it
+	// to keep a unit test fast.
+	PasswordIterations int
+
 	// Web serves the built React page on the API's own origin. Left nil the
 	// build's own handler is used (embedded artifacts with `-tags webui`, a
 	// "not built" answer otherwise). It is a field so a test can serve a
@@ -142,6 +153,9 @@ type Control struct {
 	recoveredCopy   bool
 	closed          bool
 	previousInstall string
+	// freshTokenFirstSession records that the credential printed at startup
+	// stays valid until the first session exists rather than for BootstrapTTL.
+	freshTokenFirstSession bool
 }
 
 // Open locks the data directory, migrates the database, resolves the install
@@ -182,7 +196,18 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 	}
 
 	c := &Control{cfg: cfg, store: store, lock: lock}
-	if err := c.prepareInstallation(ctx); err != nil {
+	newInstallation, err := c.prepareInstallation(ctx)
+	if err != nil {
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
+	// The session key lives in session.key so browser sessions survive an
+	// ordinary restart; a fresh installation, a recovered copy or a restore
+	// rotates it, which is what kills the sessions of the previous one.
+	sessionKey, err := loadOrCreateSessionKey(cfg.DataDir, newInstallation || c.recoveredCopy)
+	if err != nil {
 		_ = store.Close()
 		_ = lock.Release()
 		return nil, err
@@ -236,12 +261,30 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		IdleTTL:      cfg.IdleTTL,
 		TicketTTL:    cfg.TicketTTL,
 		PairingTTL:   cfg.PairingTTL,
+		SessionKey:   sessionKey,
 		Web:          cfg.Web,
 		AllowedHosts: cfg.AllowedHosts,
 		// The browser entry accepts the request's own origin, and the SSH
 		// tunnel case is an explicit opt-in here rather than a wildcard.
-		AllowedOrigins: cfg.AllowedOrigins,
-		Version:        Version,
+		AllowedOrigins:     cfg.AllowedOrigins,
+		Version:            Version,
+		PasswordIterations: cfg.PasswordIterations,
+		LocalAdminSecret:   cfg.LocalAdminSecret,
+		LocalAdmin: httpapi.LocalAdminHooks{
+			// The running service answers the loopback admin channel: the
+			// closures read c.api at call time, after it has been built.
+			IssueBootstrap: func(ctx context.Context) (string, int64, error) {
+				plain, err := c.IssueBootstrapToken(ctx)
+				if err != nil {
+					return "", 0, err
+				}
+				expiresAt := cfg.Now().UTC().UnixMilli() + cfg.BootstrapTTL.Milliseconds()
+				return plain, expiresAt, nil
+			},
+			RevokeAll: func(ctx context.Context, requestID string) (int64, error) {
+				return c.RevokeAllSessions(ctx, requestID)
+			},
+		},
 	})
 	if err != nil {
 		if c.dispatch != nil {
@@ -254,12 +297,30 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		_ = lock.Release()
 		return nil, err
 	}
-	// The credential goes to the trusted terminal, never to the log.
+
+	// The credential goes to the trusted terminal, never to the log. With no
+	// live session at all (a fresh installation, or a recovered copy nobody
+	// has logged into yet) it stays valid until the first session exists, so
+	// setting the machine up cannot be raced by the 30 minute window.
+	if err := c.issueStartupCredential(ctx); err != nil {
+		if c.dispatch != nil {
+			httpapi.UnregisterDispatch(store)
+			c.dispatch = nil
+		}
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
 	fmt.Fprintf(cfg.CredentialSink, "LuWu 控制服务已就绪 数据目录=%s 模式=%s 安装=%s\n",
 		cfg.DataDir, c.installation.Mode, c.installation.ID)
 	if c.freshToken != "" {
-		fmt.Fprintf(cfg.CredentialSink, "一次性引导凭据（有效期 %s，请粘贴到浏览器）：%s\n",
-			cfg.BootstrapTTL, c.freshToken)
+		if c.freshTokenFirstSession {
+			fmt.Fprintf(cfg.CredentialSink,
+				"一次性引导凭据（首次登录前有效，单次使用，请粘贴到浏览器）：%s\n", c.freshToken)
+		} else {
+			fmt.Fprintf(cfg.CredentialSink,
+				"一次性引导凭据（有效期 %s，请粘贴到浏览器）：%s\n", cfg.BootstrapTTL, c.freshToken)
+		}
 	}
 	return c, nil
 }
@@ -295,9 +356,24 @@ func (c *Control) CurrentInstallation(ctx context.Context) (sqlite.Installation,
 	return *inst, nil
 }
 
+// firstSessionCredentialLifetime is how long a credential issued while nobody
+// was logged in stays valid: effectively until it is used. It exists only to
+// give the row an expiry; the credential is retired the moment the first
+// session is created (see sqlite.ExpireFirstSessionBootstrapTokens).
+const firstSessionCredentialLifetime = 100 * 365 * 24 * time.Hour
+
 // IssueBootstrapToken mints a fresh one time credential and invalidates any
-// unused one, then returns the plain value for the local terminal.
+// unused one, then returns the plain value for the local terminal. It is the
+// on-demand path (`luwu bootstrap`, the loopback admin channel) and always
+// issues a short lived credential (BootstrapTTL, 30 minutes by default).
 func (c *Control) IssueBootstrapToken(ctx context.Context) (string, error) {
+	return c.issueBootstrapToken(ctx, false, c.cfg.BootstrapTTL)
+}
+
+// issueBootstrapToken mints one credential, retiring every unused one first so
+// exactly one bootstrap credential is ever live. untilFirstSession marks the
+// credential printed at startup for an installation with no session at all.
+func (c *Control) issueBootstrapToken(ctx context.Context, untilFirstSession bool, lifetime time.Duration) (string, error) {
 	plain, digest, err := newCredential()
 	if err != nil {
 		return "", err
@@ -312,17 +388,51 @@ func (c *Control) IssueBootstrapToken(ctx context.Context) (string, error) {
 			return err
 		}
 		return c.store.InsertBootstrapToken(ctx, tx, sqlite.BootstrapToken{
-			ID:             uuid.NewString(),
-			InstallationID: inst.ID,
-			Hash:           digest,
-			CreatedAt:      now,
-			ExpiresAt:      now + c.cfg.BootstrapTTL.Milliseconds(),
+			ID:                uuid.NewString(),
+			InstallationID:    inst.ID,
+			Hash:              digest,
+			CreatedAt:         now,
+			ExpiresAt:         now + lifetime.Milliseconds(),
+			UntilFirstSession: untilFirstSession,
 		})
 	})
 	if err != nil {
 		return "", err
 	}
 	return plain, nil
+}
+
+// issueStartupCredential issues the credential printed to the trusted terminal
+// when the service starts. When the installation has no live session at all
+// (a fresh install, or a recovered copy nobody has logged into yet) it stays
+// valid until the first session exists; when there are live sessions it is the
+// ordinary 30 minute credential.
+func (c *Control) issueStartupCredential(ctx context.Context) error {
+	now := c.cfg.Now().UTC().UnixMilli()
+	inst, err := c.CurrentInstallation(ctx)
+	if err != nil {
+		return err
+	}
+	live, err := c.store.CountLiveSessions(ctx, c.store.Read(), inst.ID, now, c.cfg.IdleTTL.Milliseconds())
+	if err != nil {
+		return err
+	}
+	if live == 0 {
+		plain, err := c.issueBootstrapToken(ctx, true, firstSessionCredentialLifetime)
+		if err != nil {
+			return err
+		}
+		c.freshToken = plain
+		c.freshTokenFirstSession = true
+		return nil
+	}
+	plain, err := c.IssueBootstrapToken(ctx)
+	if err != nil {
+		return err
+	}
+	c.freshToken = plain
+	c.freshTokenFirstSession = false
+	return nil
 }
 
 // Close releases the database and the data directory lock.

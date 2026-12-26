@@ -727,9 +727,15 @@ func TestDockerGuideCoversTheOfflinePath(t *testing.T) {
 		"LUWU_IMAGE",
 		// 宿主目录预创建：属主与权限。
 		"sudo install -d -m 0700 -o 10001 -g 10001 ./data ./backups",
-		// 凭据：从 tmpfs 读，不从 docker logs 找。
+		// 凭据：首选免重启实时签发，启动凭据留在 tmpfs；都不从 docker logs 找。
+		"docker compose exec luwu luwu bootstrap",
 		"docker compose exec luwu cat /run/luwu/bootstrap",
+		"首次登录前有效",
 		"docker logs",
+		// 可选的管理员登录口令与会话应急吊销：标准输入读口令，在线管理通道免重启。
+		"docker compose exec -i luwu luwu password set",
+		"docker compose exec -i luwu luwu password clear",
+		"docker compose exec luwu luwu session revoke-all",
 		// 健康检查与页面。
 		healthRoute,
 		"healthy",
@@ -870,9 +876,25 @@ func TestEntrypointRefusesUnknownCommandsInsteadOfDefaultingToServe(t *testing.T
 		mustContain(t, "entrypoint.sh 的 "+command+" 分支", body, `exec "$LUWU_BIN" `+command)
 	}
 
+	// 免重启的本地管理入口：bootstrap / session / password 也是白名单里的子命令，
+	// 未显式给 --data-dir 时用 $LUWU_DATA_DIR 补上。
+	for _, command := range []string{"bootstrap", "session", "password"} {
+		body, ok := branches[command]
+		if !ok {
+			t.Errorf("entrypoint.sh 里找不到 %s 分支", command)
+			continue
+		}
+		mustContain(t, "entrypoint.sh 的 "+command+" 分支", body,
+			`exec "$LUWU_BIN" `+command, "--data-dir", `"$DATA_DIR"`)
+		// 这三条路径的标准输出是给人看的（凭据 / 提示），不重定向到凭据文件：
+		// `docker compose exec luwu luwu bootstrap` 的输出要直接回到管理员终端。
+		mustNotContain(t, "entrypoint.sh 的 "+command+" 分支", body, `>"$BOOTSTRAP_FILE"`)
+	}
+
 	// 会执行 luwu 的模式只能是认识的子命令；* 与 -* 都不在此列。
 	allowed := map[string]bool{
 		"serve": true, "restore": true, "backup": true, "verify": true,
+		"bootstrap": true, "session": true, "password": true,
 		"version": true, "help": true, "-h": true, "--help": true,
 	}
 	for pattern, body := range branches {

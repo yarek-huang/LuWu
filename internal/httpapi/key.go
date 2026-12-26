@@ -56,7 +56,20 @@ func newInstanceKey() (instanceKey, error) {
 // derive computes HMAC-SHA256 over a label and the parts, separated by NUL so
 // two different splits of the same text cannot collide.
 func (k instanceKey) derive(label string, parts ...string) []byte {
-	mac := hmac.New(sha256.New, k[:])
+	return deriveWith(k[:], label, parts...)
+}
+
+// deriveWith is derive over an arbitrary key. It exists because the two key
+// families of the service are not the same thing:
+//
+//   - the session cookie digest is keyed by the installation's session key
+//     (session.key on disk when one is configured, the process key otherwise),
+//     so a browser session can outlive an ordinary restart;
+//   - every other credential — WS tickets and pairing credentials — is keyed by
+//     the per process instance key and never by a key on disk, so nothing a
+//     backup or the database holds can be turned into one of them.
+func deriveWith(key []byte, label string, parts ...string) []byte {
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(label))
 	for _, part := range parts {
 		mac.Write([]byte{0})
@@ -67,7 +80,18 @@ func (k instanceKey) derive(label string, parts ...string) []byte {
 
 // sessionDigest is the stored form of a session cookie. Only the digest is
 // persisted (browser_sessions.token_hash); the cookie value never is.
+//
+// When the service was given a session key (control keeps one in session.key
+// so ordinary restarts do not log the operator out), the digest is derived
+// under that key; without one — a bare httpapi.New in a test — the process
+// key is used, which is exactly the old behaviour.
 func (s *Server) sessionDigest(cookieValue string) []byte {
+	s.sessionMu.RLock()
+	key := s.sessionKey
+	s.sessionMu.RUnlock()
+	if len(key) == sessionKeyBytes {
+		return deriveWith(key, labelSessionCookie, cookieValue)
+	}
 	return s.key.derive(labelSessionCookie, cookieValue)
 }
 

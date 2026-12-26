@@ -193,14 +193,15 @@ func (s *Server) redeemPairingCredential(r *http.Request, plain string) (session
 
 	state(r).actorID = identity.Actor.ID
 	return sessionView{
-		SessionID:      sessionID,
-		ActorID:        identity.Actor.ID,
-		WorkspaceID:    identity.Workspace.ID,
-		InstallationID: inst.ID,
-		CSRFToken:      csrfPlain,
-		ExpiresAt:      expiresAt,
-		Mode:           string(inst.Mode),
-		ReadOnly:       inst.Mode == sqlite.ModeRecovery,
+		SessionID:       sessionID,
+		ActorID:         identity.Actor.ID,
+		WorkspaceID:     identity.Workspace.ID,
+		InstallationID:  inst.ID,
+		CSRFToken:       csrfPlain,
+		ExpiresAt:       expiresAt,
+		Mode:            string(inst.Mode),
+		ReadOnly:        inst.Mode == sqlite.ModeRecovery,
+		PasswordEnabled: s.passwordEnabled(ctx, inst),
 	}, plainSession, expiresAt, nil
 }
 

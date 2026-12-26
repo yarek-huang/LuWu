@@ -140,6 +140,13 @@ func Restore(ctx context.Context, fromDir, dataDir string, cfg Config) (RestoreR
 		if _, err := store.RevokeAllPairingCredentials(ctx, tx, now, "installation_restored"); err != nil {
 			return err
 		}
+		// The administrator password of the previous installation is not
+		// inherited: the copy is read-only and must not be a way in with a
+		// password that belonged to another identity.
+		clearedPasswords, err := store.DeleteAllOperatorPasswords(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if _, err := store.EnsurePersonalIdentity(ctx, tx, now); err != nil {
 			return err
 		}
@@ -148,9 +155,9 @@ func Restore(ctx context.Context, fromDir, dataDir string, cfg Config) (RestoreR
 			Action:   audit.ActionRecoveryRestored,
 			Result:   audit.ResultOK,
 			Summary: fmt.Sprintf(
-				"从备份恢复：备份安装 %s 于 %d 写出，新安装 %s 进入只读恢复模式；撤销会话 %d、ticket %d、引导凭据 %d",
+				"从备份恢复：备份安装 %s 于 %d 写出，新安装 %s 进入只读恢复模式；撤销会话 %d、ticket %d、引导凭据 %d、清除管理员口令 %d",
 				report.Manifest.InstallationID, report.Manifest.CreatedAt, newID,
-				revokedSessions, revokedTickets, expired),
+				revokedSessions, revokedTickets, expired, clearedPasswords),
 		}, now)
 	})
 	if err != nil {
@@ -158,6 +165,15 @@ func Restore(ctx context.Context, fromDir, dataDir string, cfg Config) (RestoreR
 	}
 
 	if err := writeInstallMarker(dataDir, newID); err != nil {
+		return out, err
+	}
+	// A new session key: the restored copy must not accept any cookie the
+	// backed-up installation handed out, even one whose row escaped revocation.
+	sessionKey, err := newSessionKey()
+	if err != nil {
+		return out, err
+	}
+	if err := writeSessionKey(dataDir, sessionKey); err != nil {
 		return out, err
 	}
 
