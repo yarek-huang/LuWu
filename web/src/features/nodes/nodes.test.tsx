@@ -43,7 +43,12 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   const client = {
     listNodes: vi.fn(async () => [node()]),
     createNode: vi.fn(async () => node({ id: "node-2", display_name: "远端机", revision: 1 })),
-    addNodeEndpoint: vi.fn(async () => ({ id: "ep-2", connection_ref: "tcp://10.0.0.2:7000", state: "pending", revision: 1 })),
+    addNodeEndpoint: vi.fn(async () => ({
+      id: "ep-2",
+      connection_ref: "tcp://10.0.0.2:7000",
+      state: "pending",
+      revision: 1,
+    })),
     nodeCheck: vi.fn(async () => ({
       check: capability(),
       trusted: true,
@@ -55,20 +60,53 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
+/** 进入某个节点的详情（主从双栏默认不自动选中，需要点一下「查看节点」）。 */
+async function openFirstNode() {
+  fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
+  await waitFor(() => expect(screen.getByLabelText("检查方式")).toBeTruthy());
+}
+
 describe("节点页", () => {
-  it("列出节点与入口状态，登记节点时把四个字段交给服务端", async () => {
-    const client = makeClient();
+  it("列出节点与入口核实摘要，登记节点走抽屉提交四个字段，成功后收起并自动选中新节点", async () => {
+    let created: NodeView | null = null;
+    const client = makeClient({
+      listNodes: vi.fn(async () => (created ? [node(), created] : [node()])),
+      createNode: vi.fn(async (input: {
+        display_name: string;
+        allowed_root: string;
+        os: string;
+        connection_ref: string;
+      }) => {
+        created = node({
+          id: "node-2",
+          display_name: input.display_name,
+          os: input.os,
+          allowed_root: input.allowed_root,
+          revision: 1,
+          endpoints: [
+            { id: "ep-9", connection_ref: input.connection_ref, state: "pending", revision: 1 },
+          ],
+        });
+        return created;
+      }),
+    });
     render(<NodesPage client={client} />);
 
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
     expect(screen.getByText("未确认")).toBeTruthy();
     expect(screen.getByText(/unix:\/\/\/run\/luwu.sock（待核实）/)).toBeTruthy();
+    // 渐进式披露：首屏不铺登记表单，只有「登记节点」入口。
+    expect(screen.queryByLabelText("节点显示名")).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("节点显示名"), { target: { value: "远端机" } });
-    fireEvent.change(screen.getByLabelText("允许的根目录"), { target: { value: "/srv/luwu" } });
-    fireEvent.change(screen.getByLabelText("操作系统"), { target: { value: "darwin" } });
-    fireEvent.change(screen.getByLabelText("连接地址"), { target: { value: "tcp://10.0.0.2:7000" } });
     fireEvent.click(screen.getByRole("button", { name: "登记节点" }));
+    const drawer = screen.getByRole("dialog", { name: "登记节点" });
+    fireEvent.change(within(drawer).getByLabelText("节点显示名"), { target: { value: "远端机" } });
+    fireEvent.change(within(drawer).getByLabelText("允许的根目录"), { target: { value: "/srv/luwu" } });
+    fireEvent.change(within(drawer).getByLabelText("操作系统"), { target: { value: "darwin" } });
+    fireEvent.change(within(drawer).getByLabelText("连接地址"), {
+      target: { value: "tcp://10.0.0.2:7000" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "登记节点" }));
 
     await waitFor(() =>
       expect(client.createNode).toHaveBeenCalledWith({
@@ -78,34 +116,88 @@ describe("节点页", () => {
         connection_ref: "tcp://10.0.0.2:7000",
       }),
     );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记节点" })).toBeNull());
+    await waitFor(() => expect(client.listNodes).toHaveBeenCalledTimes(2));
+    // 登记成功后自动选中新节点，右侧详情落到它。
+    await waitFor(() => expect(screen.getByRole("heading", { name: "远端机" })).toBeTruthy());
   });
 
-  it("追加端点、发起观测检查并展示可信结论", async () => {
+  it("登记节点抽屉可用 ESC 关闭且不发请求，重开不残留草稿", async () => {
     const client = makeClient();
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
+    fireEvent.click(screen.getByRole("button", { name: "登记节点" }));
+    const drawer = screen.getByRole("dialog", { name: "登记节点" });
+    fireEvent.change(within(drawer).getByLabelText("节点显示名"), { target: { value: "写了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog", { name: "登记节点" })).toBeNull();
+    expect(client.createNode).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "登记节点" }));
+    expect((screen.getByLabelText("节点显示名") as HTMLInputElement).value).toBe("");
+  });
+
+  it("追加端点走弹窗：ESC 关闭不发请求，提交后收起并刷新节点", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
     await waitFor(() => expect(screen.getByLabelText("端点")).toBeTruthy());
 
-    fireEvent.change(screen.getByLabelText("新的连接地址"), { target: { value: "tcp://10.0.0.2:7000" } });
     fireEvent.click(screen.getByRole("button", { name: "追加端点" }));
+    let dialog = screen.getByRole("dialog", { name: "追加连接端点" });
+    fireEvent.change(within(dialog).getByLabelText("新的连接地址"), {
+      target: { value: "tcp://10.0.0.2:7000" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "追加连接端点" })).toBeNull();
+    expect(client.addNodeEndpoint).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "追加端点" }));
+    dialog = screen.getByRole("dialog", { name: "追加连接端点" });
+    expect((within(dialog).getByLabelText("新的连接地址") as HTMLInputElement).value).toBe("");
+    fireEvent.change(within(dialog).getByLabelText("新的连接地址"), {
+      target: { value: "tcp://10.0.0.2:7000" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "追加端点" }));
+
     await waitFor(() => expect(client.addNodeEndpoint).toHaveBeenCalledWith("node-1", "tcp://10.0.0.2:7000"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "追加连接端点" })).toBeNull());
+    await waitFor(() => expect(client.listNodes).toHaveBeenCalledTimes(2));
+  });
+
+  it("发起观测检查并展示可信结论：绿色刻度标出节点观测（可信）与身份已确认", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    // 默认 probe：不展开任何自报字段。
+    expect(screen.queryByLabelText("自报的版本")).toBeNull();
+    expect(screen.queryByRole("note")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "发起检查" }));
-    await waitFor(() =>
-      expect(client.nodeCheck).toHaveBeenCalledWith("node-1", { mode: "probe" }),
-    );
+    await waitFor(() => expect(client.nodeCheck).toHaveBeenCalledWith("node-1", { mode: "probe" }));
+
     const result = await screen.findByLabelText("检查结果");
     expect(within(result).getByText(/节点观测（可信）/)).toBeTruthy();
     expect(within(result).getByText(/身份 已确认/)).toBeTruthy();
     expect(within(result).getByText("codex 1.2：可用")).toBeTruthy();
+    expect(result.querySelector(".tick--ok")).toBeTruthy();
+    expect(within(result).queryByText(/客户端自报（不可信）/)).toBeNull();
   });
 
-  it("客户端自报如实标为不可信，不当成确认", async () => {
+  it("客户端自报：动态展开琥珀提示框与自报字段，结果标为不可信，不当成确认", async () => {
     const client = makeClient({
       nodeCheck: vi.fn(async () => ({
-        check: capability({ source: "client_report", trusted: false, decision: "unavailable", result: "unknown" }),
+        check: capability({
+          source: "client_report",
+          trusted: false,
+          decision: "unavailable",
+          result: "unknown",
+        }),
         trusted: false,
         identity_state: "unverified",
         note: "客户端自报只作记录；节点身份与工具可用性仍按未确认处理",
@@ -113,10 +205,13 @@ describe("节点页", () => {
     });
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
-    await waitFor(() => expect(screen.getByLabelText("检查方式")).toBeTruthy());
+    await openFirstNode();
 
+    expect(screen.queryByLabelText("自报的版本")).toBeNull();
     fireEvent.change(screen.getByLabelText("检查方式"), { target: { value: "self_report" } });
+    const warning = screen.getByRole("note");
+    expect(warning.textContent).toContain("客户端自报只作记录");
+
     fireEvent.change(screen.getByLabelText("自报的版本"), { target: { value: "0.4.0" } });
     fireEvent.change(screen.getByLabelText("自报的代号"), { target: { value: "3" } });
     fireEvent.change(screen.getByLabelText("自报的工具"), { target: { value: "codex:1.2:y" } });
@@ -136,24 +231,98 @@ describe("节点页", () => {
     expect(within(result).getByText(/客户端自报（不可信）/)).toBeTruthy();
     expect(within(result).getByText("否（客户端自报）")).toBeTruthy();
     expect(within(result).getByText(/仍按未确认处理/)).toBeTruthy();
+    // 不可信结果绝不写成已确认，也不用可信的绿色刻度。
+    expect(within(result).queryByText(/已确认/)).toBeNull();
+    expect(result.querySelector(".tick--ok")).toBeNull();
   });
 
-  it("能力记录按观测逐条列出，缺失与降级都显示", async () => {
+  it("能力快照记录子页签逐条列出，可信「节点观测」与「客户端自报」分开标记，可切回端点页签", async () => {
     const client = makeClient({
       listNodeCapabilities: vi.fn(async () => [
         capability({ id: "cap-1", missing: ["git"], degradations: ["no_tty"] }),
-        capability({ id: "cap-2", source: "client_report", trusted: false, decision: "unavailable", result: "unknown" }),
+        capability({
+          id: "cap-2",
+          source: "client_report",
+          trusted: false,
+          decision: "unavailable",
+          result: "unknown",
+        }),
       ]),
     });
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
+    await openFirstNode();
 
-    const section = await screen.findByLabelText("能力");
+    // 默认停在「端点与检查」；能力快照在另一个子页签里。
+    expect(screen.queryByLabelText("能力快照记录")).toBeNull();
+    expect(screen.getByLabelText("端点")).toBeTruthy();
+
+    await waitFor(() =>
+      expect(within(screen.getByRole("button", { name: /能力快照记录/ })).getByText("2")).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /能力快照记录/ }));
+    expect(screen.queryByLabelText("端点")).toBeNull();
+
+    const section = await screen.findByLabelText("能力快照记录");
     await waitFor(() => expect(within(section).getAllByText("节点观测").length).toBeGreaterThan(0));
     expect(within(section).getByText("客户端自报")).toBeTruthy();
     expect(within(section).getByText("git")).toBeTruthy();
     expect(within(section).getByText("no_tty")).toBeTruthy();
+    // 不可信那条不带绿色刻度，可信那条带。
+    expect(section.querySelectorAll(".tick--ok").length).toBe(1);
+
+    // 切回端点与检查。
+    fireEvent.click(screen.getByRole("button", { name: /端点与检查/ }));
+    expect(screen.getByLabelText("端点")).toBeTruthy();
+    expect(screen.queryByLabelText("能力快照记录")).toBeNull();
+  });
+
+  it("搜索按名称、根目录或入口过滤，无匹配有交代，清空后恢复并可切换选中节点", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [
+        node(),
+        node({
+          id: "node-2",
+          display_name: "远端机",
+          identity_state: "confirmed",
+          os: "darwin",
+          allowed_root: "/Users/ci",
+          endpoints: [
+            { id: "ep-2", connection_ref: "tcp://10.0.0.2:7000", state: "verified", revision: 1 },
+          ],
+        }),
+      ]),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const search = screen.getByLabelText("搜索节点");
+    const list = screen.getByLabelText("节点列表");
+    fireEvent.change(search, { target: { value: "远端" } });
+    expect(within(list).getByText("远端机")).toBeTruthy();
+    expect(within(list).queryByText("本机")).toBeNull();
+    expect(within(list).getByText("已确认")).toBeTruthy();
+    expect(within(list).getByText(/tcp:\/\/10\.0\.0\.2:7000（已核实）/)).toBeTruthy();
+
+    // 根目录与入口也能匹配。
+    fireEvent.change(search, { target: { value: "/srv/luwu" } });
+    expect(within(list).getByText("本机")).toBeTruthy();
+    expect(within(list).queryByText("远端机")).toBeNull();
+    fireEvent.change(search, { target: { value: "unix:///run/luwu.sock" } });
+    expect(within(list).getByText("本机")).toBeTruthy();
+
+    fireEvent.change(search, { target: { value: "不存在的节点" } });
+    expect(screen.getByText("没有匹配的节点")).toBeTruthy();
+    expect(screen.queryByLabelText("节点列表")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "" } });
+    const rows = within(screen.getByLabelText("节点列表")).getAllByRole("listitem");
+    fireEvent.click(within(rows[0]!).getByRole("button", { name: "查看节点" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "本机" })).toBeTruthy());
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "查看节点" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "远端机" })).toBeTruthy());
+    expect(within(rows[1]!).getByRole("button", { name: "查看节点" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(rows[0]!).getByRole("button", { name: "查看节点" }).getAttribute("aria-pressed")).toBe("false");
   });
 
   it("没有节点时给出下一步，而不是空白", async () => {
