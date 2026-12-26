@@ -99,6 +99,21 @@ const node: NodeView = {
   endpoints: [{ id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "pending", revision: 1 }],
 };
 
+/** 11 个 Bot 配置项在创建抽屉里的可访问名称（分组见下）。 */
+const BOT_CREATE_LABELS = [
+  "Bot 名字",
+  "并发名额上限",
+  "角色",
+  "约定（可选）",
+  "编程工具名",
+  "允许的工具",
+  "作用域",
+  "输入上限（字节）",
+  "预留输出（字节）",
+  "预留系统（字节）",
+  "成本来源",
+];
+
 function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   const client = {
     listProjects: vi.fn(async () => ({ projects: [project()], workspaceId: "ws-1" })),
@@ -118,55 +133,212 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
+/** 进入某个项目的详情（主从双栏默认不自动选中，需要点一下「查看项目」）。 */
+async function openFirstProject() {
+  fireEvent.click(screen.getByRole("button", { name: "查看项目" }));
+  await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+}
+
 describe("项目页", () => {
-  it("列出项目与修订，创建项目后重新读取列表", async () => {
-    const client = makeClient();
+  it("列出项目与修订，新建项目走模态框并在提交后自动选中、收起", async () => {
+    let created: ProjectView | null = null;
+    const client = makeClient({
+      listProjects: vi.fn(async () => ({
+        projects: created ? [project(), created] : [project()],
+        workspaceId: "ws-1",
+      })),
+      createProject: vi.fn(async (name: string) => {
+        created = project({ id: "proj-2", name, revision: 1 });
+        return created;
+      }),
+    });
     render(<ProjectsPage client={client} />);
 
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     expect(screen.getByText("修订 4")).toBeTruthy();
+    // 渐进式披露：首屏不铺表单，只有「新建项目」入口。
+    expect(screen.queryByLabelText("项目名")).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("项目名"), { target: { value: "第二个项目" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    const dialog = screen.getByRole("dialog", { name: "新建项目" });
+    fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "第二个项目" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "创建项目" }));
 
     await waitFor(() => expect(client.createProject).toHaveBeenCalledWith("第二个项目"));
     await waitFor(() => expect(client.listProjects).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull());
+
+    // 新项目进入列表，并且自动选中：右侧详情切到它，行上的「查看项目」亮起。
+    await waitFor(() => expect(screen.getByRole("heading", { name: "第二个项目" })).toBeTruthy());
+    const row = within(screen.getByLabelText("项目列表"))
+      .getByText("第二个项目")
+      .closest("li")!;
+    expect(within(row).getByRole("button", { name: "查看项目" }).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("改名把页面读到的修订交给服务端（If-Match）", async () => {
+  it("新建项目弹窗可用 ESC 关闭且不发请求，重开不残留草稿", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    const dialog = screen.getByRole("dialog", { name: "新建项目" });
+    fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "写了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(client.createProject).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    expect((screen.getByLabelText("项目名") as HTMLInputElement).value).toBe("");
+  });
+
+  it("改名走模态框，把页面读到的修订交给服务端（If-Match）并在成功后收起", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
 
     fireEvent.click(screen.getByRole("button", { name: "改名" }));
-    fireEvent.change(screen.getByLabelText("新的项目名"), { target: { value: "改名后的项目" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存改名" }));
+    const dialog = screen.getByRole("dialog", { name: "修改项目名称" });
+    expect((within(dialog).getByLabelText("新的项目名") as HTMLInputElement).value).toBe("控制面");
+    fireEvent.change(within(dialog).getByLabelText("新的项目名"), {
+      target: { value: "改名后的项目" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存改名" }));
 
-    await waitFor(() => expect(client.renameProject).toHaveBeenCalledWith("proj-1", "改名后的项目", 4));
+    await waitFor(() =>
+      expect(client.renameProject).toHaveBeenCalledWith("proj-1", "改名后的项目", 4),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "修改项目名称" })).toBeNull(),
+    );
+    await waitFor(() => expect(client.listProjects).toHaveBeenCalledTimes(2));
   });
 
-  it("项目内列出并登记逻辑仓库、绑定与 Bot", async () => {
+  it("改名遇到 409 修订冲突时在弹窗内显示错误码，保留输入且不关闭", async () => {
+    const client = makeClient({
+      renameProject: vi.fn(async () => {
+        throw Object.assign(new Error("修订已变化"), {
+          error: { code: "REVISION_CONFLICT", message: "修订已变化", retryable: false },
+        });
+      }),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    fireEvent.click(screen.getByRole("button", { name: "改名" }));
+    const dialog = screen.getByRole("dialog", { name: "修改项目名称" });
+    fireEvent.change(within(dialog).getByLabelText("新的项目名"), {
+      target: { value: "改名后的项目" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存改名" }));
+
+    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("修订已变化"));
+    expect(within(dialog).getByRole("alert").textContent).toContain("REVISION_CONFLICT");
+    expect(screen.getByRole("dialog", { name: "修改项目名称" })).toBeTruthy();
+    expect((within(dialog).getByLabelText("新的项目名") as HTMLInputElement).value).toBe(
+      "改名后的项目",
+    );
+    expect(client.listProjects).toHaveBeenCalledTimes(1);
+  });
+
+  it("项目详情三个子页签（逻辑仓库 / 仓库绑定 / Bot 成员）切换并显示各自数量", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "查看项目" }));
+    // 主从双栏默认不自动选中，右侧给出选择提示。
+    expect(screen.getByText("从左侧选择一个项目")).toBeTruthy();
+    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
+
+    await openFirstProject();
     await waitFor(() => expect(screen.getAllByText("luwu-core").length).toBeGreaterThan(0));
-    // 绑定区里显示的是人工可读的仓库标识，不是裸 id。
+
+    // 默认停在逻辑仓库页签。
+    expect(
+      screen.getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByLabelText("逻辑仓库")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: /逻辑仓库/ })).getByText("1")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: /仓库绑定/ })).getByText("1")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: /Bot 成员/ })).getByText("1")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
     const bindingSection = screen.getByLabelText("仓库绑定");
+    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
+    // 绑定区里显示的是人工可读的仓库与节点名，不是裸 id。
     expect(within(bindingSection).getAllByText("luwu-core").length).toBeGreaterThan(0);
     expect(within(bindingSection).getByText("/srv/luwu/core")).toBeTruthy();
-    expect(screen.getByText("实现 Bot")).toBeTruthy();
-    expect(screen.getByText(/第 1 版 · 实现工程师 · codex/)).toBeTruthy();
+    expect(within(bindingSection).getByText("待确认")).toBeTruthy();
+    expect(within(bindingSection).getByText("本机")).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText("逻辑仓库标识"), { target: { value: "luwu-web" } });
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    const botSection = screen.getByLabelText("Bot 成员");
+    expect(within(botSection).getByText("实现 Bot")).toBeTruthy();
+    expect(within(botSection).getByText(/第 1 版 · 实现工程师 · codex/)).toBeTruthy();
+  });
+
+  it("登记逻辑仓库走弹窗，提交后收起并刷新仓库列表", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+
     fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-    await waitFor(() => expect(client.createRepository).toHaveBeenCalledWith("proj-1", "luwu-web", ""));
+    const dialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
+    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
+      target: { value: "luwu-web" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("默认基线"), {
+      target: { value: "0123456789abcdef0123456789abcdef01234567" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "登记仓库" }));
 
-    fireEvent.change(screen.getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
-    fireEvent.change(screen.getByLabelText("绑定的节点"), { target: { value: "node-1" } });
-    fireEvent.change(screen.getByLabelText("绑定目录"), { target: { value: "/srv/luwu/web" } });
+    await waitFor(() =>
+      expect(client.createRepository).toHaveBeenCalledWith(
+        "proj-1",
+        "luwu-web",
+        "0123456789abcdef0123456789abcdef01234567",
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记逻辑仓库" })).toBeNull());
+    await waitFor(() => expect(client.listRepositories).toHaveBeenCalledTimes(2));
+
+    // 默认基线是可选项：留空就原样传空串，不在前端补值。
+    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
+    const again = screen.getByRole("dialog", { name: "登记逻辑仓库" });
+    fireEvent.change(within(again).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-cli" } });
+    fireEvent.click(within(again).getByRole("button", { name: "登记仓库" }));
+    await waitFor(() => expect(client.createRepository).toHaveBeenCalledWith("proj-1", "luwu-cli", ""));
+  });
+
+  it("登记仓库绑定走抽屉：ESC 可关闭且不发请求，提交后收起并刷新", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+    await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
+
     fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
+    let drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
+    fireEvent.change(within(drawer).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "登记仓库绑定" })).toBeNull();
+    expect(client.createBinding).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
+    drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
+    // 重新打开不残留上次草稿。
+    expect((within(drawer).getByLabelText("绑定的逻辑仓库") as HTMLSelectElement).value).toBe("");
+    fireEvent.change(within(drawer).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(drawer).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
+    fireEvent.change(within(drawer).getByLabelText("绑定目录"), { target: { value: "/srv/luwu/web" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "登记绑定" }));
+
     await waitFor(() =>
       expect(client.createBinding).toHaveBeenCalledWith("proj-1", {
         repo_id: "repo-1",
@@ -175,29 +347,71 @@ describe("项目页", () => {
         confirmed: false,
       }),
     );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记仓库绑定" })).toBeNull());
+    await waitFor(() => expect(client.listBindings).toHaveBeenCalledTimes(2));
   });
 
-  it("确认绑定与新增 Bot 版本都带上修订", async () => {
+  it("确认绑定打开人工确认弹窗，保存时带上绑定修订与未提交改动标记", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "查看项目" }));
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
     await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
 
     fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
-    fireEvent.change(screen.getByLabelText("确认的 HEAD"), { target: { value: "b".repeat(40) } });
-    fireEvent.click(screen.getByRole("button", { name: "保存确认" }));
-    await waitFor(() => expect(client.confirmBinding).toHaveBeenCalledWith("bind-1", "b".repeat(40), false, 2));
+    let dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
+    expect((within(dialog).getByLabelText("确认的 HEAD") as HTMLInputElement).value).toBe("");
+    fireEvent.change(within(dialog).getByLabelText("确认的 HEAD"), {
+      target: { value: "b".repeat(40) },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存确认" }));
 
-    // Bot 区里的「新增版本」按钮在 Bot 行上；打开后表单预填当前版本。
-    const botSection = screen.getByLabelText("Bot");
-    fireEvent.click(within(botSection).getByRole("button", { name: "新增版本" }));
-    await waitFor(() => expect(screen.getByLabelText("实现 Bot 新版本 角色")).toBeTruthy());
-    expect((screen.getByLabelText("实现 Bot 新版本 角色") as HTMLInputElement).value).toBe("实现工程师");
-    fireEvent.click(within(botSection).getByRole("button", { name: "保存新版本" }));
+    await waitFor(() =>
+      expect(client.confirmBinding).toHaveBeenCalledWith("bind-1", "b".repeat(40), false, 2),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull(),
+    );
+    await waitFor(() => expect(client.listBindings).toHaveBeenCalledTimes(2));
 
+    // 第二次勾选「工作区有未提交改动」：dirty 原样为 true，修订仍取页面读到的值。
+    fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
+    dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
+    fireEvent.change(within(dialog).getByLabelText("确认的 HEAD"), {
+      target: { value: "c".repeat(40) },
+    });
+    fireEvent.click(within(dialog).getByLabelText("工作区有未提交改动"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存确认" }));
+    await waitFor(() =>
+      expect(client.confirmBinding).toHaveBeenCalledWith("bind-1", "c".repeat(40), true, 2),
+    );
+  });
+
+  it("新增 Bot 版本在分组抽屉里预填当前版本，保存时带上 bot 修订", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "新增版本" }));
+    const drawer = screen.getByRole("dialog", { name: "实现 Bot · 新增不可变版本" });
+    // 版本抽屉只有 9 个配置项：Bot 名字与并发名额属于 Bot 本体，仅创建时出现。
+    expect(within(drawer).queryByLabelText("Bot 名字")).toBeNull();
+    expect(within(drawer).queryByLabelText("并发名额上限")).toBeNull();
+    expect((within(drawer).getByLabelText("角色") as HTMLInputElement).value).toBe("实现工程师");
+    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("codex");
+    expect((within(drawer).getByLabelText("作用域") as HTMLInputElement).value).toBe("src");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "保存新版本" }));
     await waitFor(() => expect(client.createBotVersion).toHaveBeenCalled());
-    const [botId, config, revision] = callsOf(client.createBotVersion)[0] as [string, BotConfigView, number];
+    const [botId, config, revision] = callsOf(client.createBotVersion)[0] as [
+      string,
+      BotConfigView,
+      number,
+    ];
     expect(botId).toBe("bot-1");
     expect(revision).toBe(5);
     expect(config).toEqual({
@@ -209,20 +423,35 @@ describe("项目页", () => {
       budget: { input_limit_bytes: 200000, reserved_output_bytes: 40000, reserved_system_bytes: 20000 },
       materials: [],
     });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: /新增不可变版本/ })).toBeNull(),
+    );
+    await waitFor(() => expect(client.listBots).toHaveBeenCalledTimes(2));
   });
 
-  it("创建 Bot 时把表单里的配置原样发出去", async () => {
+  it("创建 Bot 抽屉把 11 个配置项分三组，提交时把表单原样发给服务端并收起", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "查看项目" }));
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
     await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
 
-    fireEvent.change(screen.getByLabelText("Bot 名字"), { target: { value: "复核 Bot" } });
-    fireEvent.change(screen.getByLabelText("新 Bot 角色"), { target: { value: "复核者" } });
-    fireEvent.change(screen.getByLabelText("新 Bot 编程工具名"), { target: { value: "codex" } });
-    fireEvent.change(screen.getByLabelText("新 Bot 成本来源"), { target: { value: "subscription" } });
     fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
+    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+    expect(within(drawer).getByRole("group", { name: "身份与调度" })).toBeTruthy();
+    expect(within(drawer).getByRole("group", { name: "编程工具与作用域" })).toBeTruthy();
+    expect(within(drawer).getByRole("group", { name: "上下文预算与成本" })).toBeTruthy();
+    for (const label of BOT_CREATE_LABELS) {
+      expect(within(drawer).getByLabelText(label)).toBeTruthy();
+    }
+    expect(within(within(drawer).getByRole("group", { name: "身份与调度" })).getByLabelText("并发名额上限")).toBeTruthy();
+
+    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "复核 Bot" } });
+    fireEvent.change(within(drawer).getByLabelText("角色"), { target: { value: "复核者" } });
+    fireEvent.change(within(drawer).getByLabelText("编程工具名"), { target: { value: "codex" } });
+    fireEvent.change(within(drawer).getByLabelText("成本来源"), { target: { value: "subscription" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
 
     await waitFor(() => expect(client.createBot).toHaveBeenCalled());
     const [projectId, input] = callsOf(client.createBot)[0] as [string, Record<string, unknown>];
@@ -241,9 +470,36 @@ describe("项目页", () => {
         materials: [],
       },
     });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "创建 Bot" })).toBeNull());
+    await waitFor(() => expect(client.listBots).toHaveBeenCalledTimes(2));
   });
 
-  it("服务端拒绝时把原因显示出来", async () => {
+  it("创建 Bot 被服务端拒绝时，在抽屉内显示错误码并保留输入", async () => {
+    const client = makeClient({
+      createBot: vi.fn(async () => {
+        throw Object.assign(new Error("配置非法"), {
+          error: { code: "INVALID_BOT_CONFIG", message: "缺少角色", retryable: false },
+        });
+      }),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
+    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "缺配置 Bot" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
+
+    await waitFor(() => expect(within(drawer).getByRole("alert").textContent).toContain("缺少角色"));
+    expect(within(drawer).getByRole("alert").textContent).toContain("INVALID_BOT_CONFIG");
+    expect(screen.getByRole("dialog", { name: "创建 Bot" })).toBeTruthy();
+    expect((within(drawer).getByLabelText("Bot 名字") as HTMLInputElement).value).toBe("缺配置 Bot");
+  });
+
+  it("服务端拒绝项目创建时，把原因与错误码显示在弹窗内", async () => {
     const client = makeClient({
       createProject: vi.fn(async () => {
         throw Object.assign(new Error("名字过长"), {
@@ -254,10 +510,76 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
 
-    fireEvent.change(screen.getByLabelText("项目名"), { target: { value: "超长名字" } });
-    fireEvent.click(screen.getByRole("button", { name: "创建项目" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+    const dialog = screen.getByRole("dialog", { name: "新建项目" });
+    fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "超长名字" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "创建项目" }));
 
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("name 过长"));
-    expect(screen.getByRole("alert").textContent).toContain("INVALID_BODY");
+    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("name 过长"));
+    expect(within(dialog).getByRole("alert").textContent).toContain("INVALID_BODY");
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+  });
+
+  it("搜索按项目名或 ID 过滤列表，归档徽标保留，无匹配与清空都有交代", async () => {
+    const client = makeClient({
+      listProjects: vi.fn(async () => ({
+        projects: [
+          project(),
+          project({ id: "proj-2", name: "结算网关", revision: 1, archived_at: 1 }),
+        ],
+        workspaceId: "ws-1",
+      })),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+
+    const list = screen.getByLabelText("项目列表");
+    expect(within(list).getByText("已归档")).toBeTruthy();
+
+    const search = screen.getByLabelText("搜索项目");
+    fireEvent.change(search, { target: { value: "网关" } });
+    expect(within(list).getByText("结算网关")).toBeTruthy();
+    expect(within(list).queryByText("控制面")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "proj-1" } });
+    expect(within(list).getByText("控制面")).toBeTruthy();
+    expect(within(list).queryByText("结算网关")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "不存在的项目" } });
+    expect(screen.getByText("没有匹配的项目")).toBeTruthy();
+    expect(screen.queryByLabelText("项目列表")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "" } });
+    const restored = screen.getByLabelText("项目列表");
+    expect(within(restored).getByText("结算网关")).toBeTruthy();
+    expect(within(restored).getByText("控制面")).toBeTruthy();
+  });
+
+  it("主从选中在两个项目间切换，右侧详情跟随，看任务带上所选项目 id", async () => {
+    const onOpenTasks = vi.fn();
+    const client = makeClient({
+      listProjects: vi.fn(async () => ({
+        projects: [project(), project({ id: "proj-2", name: "结算网关", revision: 1 })],
+        workspaceId: "ws-1",
+      })),
+    });
+    render(<ProjectsPage client={client} onOpenTasks={onOpenTasks} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    expect(screen.getByText("从左侧选择一个项目")).toBeTruthy();
+
+    const rows = within(screen.getByLabelText("项目列表")).getAllByRole("listitem");
+    fireEvent.click(within(rows[0]!).getByRole("button", { name: "查看项目" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+    expect(client.listRepositories).toHaveBeenCalledWith("proj-1");
+
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "查看项目" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "结算网关" })).toBeTruthy());
+    expect(client.listRepositories).toHaveBeenCalledWith("proj-2");
+    expect(within(rows[1]!).getByRole("button", { name: "查看项目" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(rows[0]!).getByRole("button", { name: "查看项目" }).getAttribute("aria-pressed")).toBe("false");
+
+    // 行上的「看任务」直接把那个项目的 id 交给上层（nav.test.tsx 依赖这条路径）。
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "看任务" }));
+    expect(onOpenTasks).toHaveBeenCalledWith("proj-2");
   });
 });

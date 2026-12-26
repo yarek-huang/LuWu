@@ -1,10 +1,11 @@
-// 项目页：项目本身的列表、创建与改名，以及项目内的逻辑仓库、仓库绑定与 Bot。
+// 项目页：主从双栏工作台（左列项目清单，右列项目详情三子页签），
+// 新建 / 改名走模态框，登记仓库 / 绑定 / Bot 走弹窗或分组抽屉，首屏不再铺开 11 个字段的表单墙。
 //
 // 两条与后端一致的口径：
 //   * 改名与新增 Bot 版本都要带页面读到的修订（If-Match），服务端不认盲写；
 //   * Bot 的改动永远是新增一个不可变版本，不原地改写已有版本。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import type {
   BindingView,
@@ -15,7 +16,20 @@ import type {
   ProjectView,
   RepositoryView,
 } from "../../api/client";
-import { Alert, Field, Facts, Select, TextInput, describeError, formatTime, useAction } from "../ui/controls";
+import {
+  Alert,
+  Drawer,
+  Facts,
+  Field,
+  ModalDialog,
+  SegmentedTabs,
+  Select,
+  TextInput,
+  describeError,
+  formatTime,
+  useAction,
+} from "../ui/controls";
+import { IconCheck, IconEye, IconFolder, IconPlus } from "../ui/icons";
 
 export type ProjectsPageProps = {
   client: LuWuClient;
@@ -23,11 +37,26 @@ export type ProjectsPageProps = {
   onOpenTasks?: (projectId: string) => void;
 };
 
+// 版式只用既有设计系统的类，个别排布（工具栏、分组栅格）就近用内联样式，
+// 不改 styles.css（与并行 #51 零文件交集）。
+const TOOLBAR: CSSProperties = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
+const FORM_STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 12 };
+const GROUP_GRID: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+  gap: "10px 12px",
+};
+const GROUP_LEGEND: CSSProperties = { padding: "0 4px", fontWeight: 600, color: "var(--text-primary)" };
+
+type ProjectTab = "repos" | "bindings" | "bots";
+
 export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   const { client } = props;
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState("");
+  const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
   const create = useAction();
@@ -49,130 +78,281 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
 
   const selected = (projects ?? []).find((p) => p.id === selectedId) ?? null;
 
+  const visible = useMemo(() => {
+    const list = projects ?? [];
+    const q = filter.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (p) => p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q),
+    );
+  }, [projects, filter]);
+
+  const openCreate = () => {
+    create.clear();
+    setNewName("");
+    setCreating(true);
+  };
+  const closeCreate = () => {
+    if (create.busy) return;
+    setCreating(false);
+    create.clear();
+  };
+  const submitCreate = async () => {
+    const name = newName.trim();
+    if (!name) return;
+    const ok = await create.run(async () => {
+      const created = await client.createProject(name);
+      setNewName("");
+      await refresh();
+      // 新项目建立后自动选中，右侧直接落到它的详情。
+      if (created?.id) setSelectedId(created.id);
+    });
+    if (ok) {
+      setCreating(false);
+      create.clear();
+    }
+  };
+
+  const openRename = (project: ProjectView) => {
+    rename.clear();
+    setRenaming({ id: project.id, name: project.name });
+  };
+  const closeRename = () => {
+    if (rename.busy) return;
+    setRenaming(null);
+    rename.clear();
+  };
+  const submitRename = async () => {
+    if (!renaming) return;
+    const name = renaming.name.trim();
+    // 修订取页面刚读到的项目，不另起一份缓存值。
+    const target = (projects ?? []).find((p) => p.id === renaming.id);
+    if (!name || !target) return;
+    const ok = await rename.run(async () => {
+      await client.renameProject(target.id, name, target.revision);
+      await refresh();
+    });
+    if (ok) {
+      setRenaming(null);
+      rename.clear();
+    }
+  };
+
   return (
     <section aria-label="项目">
-      <h2 className="page__title">项目</h2>
-      <p className="label page__hint">
-        项目是任务与仓库的归属。改名要带上页面读到的修订：别人先改了，这里会收到「修订已变化」而不是覆盖掉对方。
-      </p>
+      <div className="page__head">
+        <div>
+          <h2 className="page__title">项目</h2>
+          <p className="label page__hint">
+            项目是任务与仓库的归属。改名要带上页面读到的修订：别人先改了，这里会收到「修订已变化」而不是覆盖掉对方。
+          </p>
+        </div>
+        <div style={TOOLBAR}>
+          {projects !== null && projects.length > 0 && (
+            <TextInput
+              aria-label="搜索项目"
+              placeholder="按项目名或 ID 过滤"
+              value={filter}
+              onChange={(ev) => setFilter(ev.target.value)}
+              style={{ width: 210 }}
+            />
+          )}
+          <button type="button" className="button button--primary" onClick={openCreate}>
+            <IconPlus size={14} />
+            新建项目
+          </button>
+        </div>
+      </div>
 
       <Alert message={loadError} />
 
-      <form
-        className="form-row"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          const name = newName.trim();
-          if (!name) return;
-          void create.run(async () => {
-            await client.createProject(name);
-            setNewName("");
-            await refresh();
-          });
-        }}
-      >
-        <Field label="新建项目">
-          <TextInput
-            aria-label="项目名"
-            value={newName}
-            onChange={(ev) => setNewName(ev.target.value)}
-            placeholder="例如：LuWu 控制面"
-          />
-        </Field>
-        <button type="submit" className="button button--primary" disabled={create.busy}>
-          创建项目
-        </button>
-      </form>
-      <Alert message={create.error} />
-
-      {projects === null && <p className="label">正在读取项目……</p>}
+      {projects === null && !loadError && <p className="label">正在读取项目……</p>}
 
       {projects !== null && projects.length === 0 && (
         <div className="empty">
           <strong>还没有项目</strong>
           先创建一个项目，再往里登记逻辑仓库、绑定与 Bot。
+          <div style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="button button--sm button--primary"
+              onClick={openCreate}
+            >
+              <IconPlus size={14} />
+              新建第一个项目
+            </button>
+          </div>
         </div>
       )}
 
-      {projects !== null && projects.length > 0 && (
-        <ul className="rows">
-          {projects.map((project) => (
-            <li className="row" key={project.id}>
-              <div>
-                <div className="row__headline">
-                  <span className="row__title">{project.name}</span>
-                  <span className="label mono">修订 {project.revision}</span>
-                  {project.archived_at ? <span className="label">已归档</span> : null}
-                </div>
-                <p className="label mono row__id">{project.id}</p>
-                {renaming?.id === project.id && (
-                  <form
-                    className="form-row"
-                    onSubmit={(ev) => {
-                      ev.preventDefault();
-                      const name = renaming.name.trim();
-                      if (!name) return;
-                      void rename.run(async () => {
-                        await client.renameProject(project.id, name, project.revision);
-                        setRenaming(null);
-                        await refresh();
-                      });
-                    }}
-                  >
-                    <Field label="新的项目名">
-                      <TextInput
-                        aria-label="新的项目名"
-                        value={renaming.name}
-                        onChange={(ev) => setRenaming({ id: project.id, name: ev.target.value })}
-                      />
-                    </Field>
-                    <button type="submit" className="button button--primary" disabled={rename.busy}>
-                      保存改名
-                    </button>
-                    <button type="button" className="button button--quiet" onClick={() => setRenaming(null)}>
-                      取消
-                    </button>
-                  </form>
-                )}
-                <Alert message={renaming?.id === project.id ? rename.error : null} />
-              </div>
-              <div className="row__actions">
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => setSelectedId(project.id)}
-                  aria-current={selectedId === project.id ? "true" : undefined}
-                >
-                  查看项目
-                </button>
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    rename.clear();
-                    setRenaming({ id: project.id, name: project.name });
-                  }}
-                >
-                  改名
-                </button>
-                {props.onOpenTasks && (
-                  <button type="button" className="button button--quiet" onClick={() => props.onOpenTasks?.(project.id)}>
-                    看任务
-                  </button>
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
+      {projects !== null && projects.length > 0 && visible.length === 0 && (
+        <div className="empty">
+          <strong>没有匹配的项目</strong>
+          换个关键词，或清空筛选框查看全部项目。
+        </div>
       )}
 
-      {selected && <ProjectDetail client={client} project={selected} />}
+      {visible.length > 0 && (
+        <div className="master-detail">
+          <ul className="rows master-detail__list" aria-label="项目列表">
+            {visible.map((project) => {
+              const active = project.id === selectedId;
+              return (
+                <li className="row" key={project.id}>
+                  <div>
+                    <div className="row__headline">
+                      <IconFolder size={14} />
+                      <span className="row__title">{project.name}</span>
+                      <span className="badge">修订 {project.revision}</span>
+                      {project.archived_at ? <span className="badge badge--warning">已归档</span> : null}
+                    </div>
+                    <p className="label mono row__id">{project.id}</p>
+                  </div>
+                  <div className="row__actions">
+                    <button
+                      type="button"
+                      className={`button button--sm${active ? " button--primary" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => setSelectedId(project.id)}
+                    >
+                      <IconEye size={14} />
+                      查看项目
+                    </button>
+                    {props.onOpenTasks && (
+                      <button
+                        type="button"
+                        className="button button--sm button--quiet"
+                        onClick={() => props.onOpenTasks?.(project.id)}
+                      >
+                        看任务
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="master-detail__detail">
+            {selected ? (
+              <ProjectDetail
+                client={client}
+                project={selected}
+                onRename={openRename}
+                onOpenTasks={props.onOpenTasks}
+              />
+            ) : (
+              <div className="empty">
+                <strong>从左侧选择一个项目</strong>
+                点击「查看项目」，在右侧查看逻辑仓库、仓库绑定与 Bot 成员。
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <ModalDialog
+        open={creating}
+        title="新建项目"
+        subtitle="创建成功后自动选中这个项目。"
+        onClose={closeCreate}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeCreate}
+              disabled={create.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitCreate()}
+              disabled={create.busy || !newName.trim()}
+            >
+              创建项目
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitCreate();
+          }}
+        >
+          <Field label="项目名">
+            <TextInput
+              aria-label="项目名"
+              value={newName}
+              onChange={(ev) => setNewName(ev.target.value)}
+              placeholder="例如：LuWu 控制面"
+            />
+          </Field>
+        </form>
+        <Alert message={create.error} />
+      </ModalDialog>
+
+      <ModalDialog
+        open={renaming !== null}
+        title="修改项目名称"
+        subtitle="改名带上页面读到的修订：别人先改了，这里会收到修订冲突而不是覆盖掉对方。"
+        onClose={closeRename}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeRename}
+              disabled={rename.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitRename()}
+              disabled={rename.busy || !(renaming?.name.trim() ?? "")}
+            >
+              保存改名
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitRename();
+          }}
+        >
+          <Field label="新的项目名">
+            <TextInput
+              aria-label="新的项目名"
+              value={renaming?.name ?? ""}
+              onChange={(ev) =>
+                setRenaming((cur) => (cur ? { id: cur.id, name: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={rename.error} />
+      </ModalDialog>
     </section>
   );
 }
 
-function ProjectDetail(props: { client: LuWuClient; project: ProjectView }): JSX.Element {
-  const { client, project } = props;
+function ProjectDetail(props: {
+  client: LuWuClient;
+  project: ProjectView;
+  onRename: (project: ProjectView) => void;
+  onOpenTasks?: (projectId: string) => void;
+}): JSX.Element {
+  const { client, project, onRename, onOpenTasks } = props;
+  const [tab, setTab] = useState<ProjectTab>("repos");
   const [repositories, setRepositories] = useState<RepositoryView[] | null>(null);
   const [bindings, setBindings] = useState<BindingView[] | null>(null);
   const [bots, setBots] = useState<BotView[] | null>(null);
@@ -183,9 +363,6 @@ function ProjectDetail(props: { client: LuWuClient; project: ProjectView }): JSX
 
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
-    setRepositories(null);
-    setBindings(null);
-    setBots(null);
     setError(null);
     try {
       const [repos, binds, botList, nodeList] = await Promise.all([
@@ -213,8 +390,27 @@ function ProjectDetail(props: { client: LuWuClient; project: ProjectView }): JSX
   }, [refresh]);
 
   return (
-    <div className="panel" aria-label={`项目 ${project.name}`}>
-      <h3 className="panel__title">{project.name}</h3>
+    <>
+      <div className="panel__head">
+        <h3 className="section__title" style={{ margin: 0 }}>
+          {project.name}
+        </h3>
+        <div className="row__actions">
+          <button type="button" className="button button--sm" onClick={() => onRename(project)}>
+            改名
+          </button>
+          {onOpenTasks && (
+            <button
+              type="button"
+              className="button button--sm button--primary"
+              onClick={() => onOpenTasks(project.id)}
+            >
+              看任务
+            </button>
+          )}
+        </div>
+      </div>
+
       <Facts
         rows={[
           ["项目 ID", <span className="mono">{project.id}</span>],
@@ -224,17 +420,43 @@ function ProjectDetail(props: { client: LuWuClient; project: ProjectView }): JSX
       />
       <Alert message={error} />
 
-      <RepositorySection client={client} projectId={project.id} repositories={repositories} onChanged={refresh} />
-      <BindingSection
-        client={client}
-        projectId={project.id}
-        repositories={repositories ?? []}
-        nodes={nodes}
-        bindings={bindings}
-        onChanged={refresh}
-      />
-      <BotSection client={client} projectId={project.id} bots={bots} onChanged={refresh} />
-    </div>
+      <div style={{ marginTop: 14 }}>
+        <SegmentedTabs<ProjectTab>
+          label="项目子视图"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "repos", label: "逻辑仓库", count: repositories?.length },
+            { value: "bindings", label: "仓库绑定", count: bindings?.length },
+            { value: "bots", label: "Bot 成员", count: bots?.length },
+          ]}
+        />
+      </div>
+
+      <div style={{ marginTop: 14 }}>
+        {tab === "repos" && (
+          <RepositorySection
+            client={client}
+            projectId={project.id}
+            repositories={repositories}
+            onChanged={refresh}
+          />
+        )}
+        {tab === "bindings" && (
+          <BindingSection
+            client={client}
+            projectId={project.id}
+            repositories={repositories ?? []}
+            nodes={nodes}
+            bindings={bindings}
+            onChanged={refresh}
+          />
+        )}
+        {tab === "bots" && (
+          <BotSection client={client} projectId={project.id} bots={bots} onChanged={refresh} />
+        )}
+      </div>
+    </>
   );
 }
 
@@ -245,58 +467,121 @@ function RepositorySection(props: {
   onChanged: () => Promise<void>;
 }): JSX.Element {
   const { client, projectId, repositories, onChanged } = props;
+  const [open, setOpen] = useState(false);
   const [logicalKey, setLogicalKey] = useState("");
   const [baseline, setBaseline] = useState("");
   const action = useAction();
 
+  const openDialog = () => {
+    action.clear();
+    setLogicalKey("");
+    setBaseline("");
+    setOpen(true);
+  };
+  const closeDialog = () => {
+    if (action.busy) return;
+    setOpen(false);
+    action.clear();
+  };
+  const submit = async () => {
+    const key = logicalKey.trim();
+    if (!key) return;
+    const ok = await action.run(async () => {
+      await client.createRepository(projectId, key, baseline);
+      await onChanged();
+    });
+    if (ok) {
+      setOpen(false);
+      action.clear();
+    }
+  };
+
   return (
-    <section className="section" aria-label="逻辑仓库">
-      <h4 className="section__title">逻辑仓库</h4>
-      <form
-        className="form-row"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          if (!logicalKey.trim()) return;
-          void action.run(async () => {
-            await client.createRepository(projectId, logicalKey.trim(), baseline);
-            setLogicalKey("");
-            setBaseline("");
-            await onChanged();
-          });
-        }}
-      >
-        <Field label="逻辑仓库标识">
-          <TextInput aria-label="逻辑仓库标识" value={logicalKey} onChange={(ev) => setLogicalKey(ev.target.value)} />
-        </Field>
-        <Field label="默认基线（可选）">
-          <TextInput aria-label="默认基线" mono value={baseline} onChange={(ev) => setBaseline(ev.target.value)} />
-        </Field>
-        <button type="submit" className="button" disabled={action.busy}>
+    <section aria-label="逻辑仓库">
+      <div className="panel__head">
+        <h4 className="section__title">逻辑仓库</h4>
+        <button type="button" className="button button--sm" onClick={openDialog}>
+          <IconPlus size={14} />
           登记仓库
         </button>
-      </form>
-      <Alert message={action.error} />
+      </div>
+      <p className="label section__note">一个逻辑仓库对应一份源码基线；绑定负责把它落到具体节点上的目录。</p>
 
       {repositories === null && <p className="label">正在读取仓库……</p>}
-      {repositories !== null && repositories.length === 0 && <p className="label">这个项目还没有登记逻辑仓库。</p>}
+      {repositories !== null && repositories.length === 0 && (
+        <p className="label">这个项目还没有登记逻辑仓库。</p>
+      )}
       {repositories !== null && repositories.length > 0 && (
         <ul className="rows">
           {repositories.map((repo) => (
             <li className="row" key={repo.id}>
               <div>
                 <div className="row__headline">
+                  <IconFolder size={14} />
                   <span className="row__title">{repo.logical_key}</span>
-                  <span className="label mono">修订 {repo.revision}</span>
+                  <span className="badge">修订 {repo.revision}</span>
                 </div>
                 <p className="label mono row__id">
-                  {repo.id}
-                  {repo.default_baseline ? ` · 基线 ${repo.default_baseline}` : " · 未设置基线"}
+                  {repo.id} · {repo.default_baseline ? `基线 ${repo.default_baseline}` : "未设置基线"}
                 </p>
               </div>
             </li>
           ))}
         </ul>
       )}
+
+      <ModalDialog
+        open={open}
+        title="登记逻辑仓库"
+        subtitle="默认基线可选：留空表示暂不指定基线，保存时不做任何补全。"
+        onClose={closeDialog}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeDialog}
+              disabled={action.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submit()}
+              disabled={action.busy || !logicalKey.trim()}
+            >
+              登记仓库
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submit();
+          }}
+        >
+          <Field label="逻辑仓库标识">
+            <TextInput
+              aria-label="逻辑仓库标识"
+              value={logicalKey}
+              onChange={(ev) => setLogicalKey(ev.target.value)}
+              placeholder="例如：luwu-core"
+            />
+          </Field>
+          <Field label="默认基线（可选）">
+            <TextInput
+              aria-label="默认基线"
+              mono
+              value={baseline}
+              onChange={(ev) => setBaseline(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={action.error} />
+      </ModalDialog>
     </section>
   );
 }
@@ -310,64 +595,86 @@ function BindingSection(props: {
   onChanged: () => Promise<void>;
 }): JSX.Element {
   const { client, projectId, repositories, nodes, bindings, onChanged } = props;
+  const [createOpen, setCreateOpen] = useState(false);
   const [repoId, setRepoId] = useState("");
   const [nodeId, setNodeId] = useState("");
   const [path, setPath] = useState("");
-  const [confirming, setConfirming] = useState<{ id: string; headOid: string; dirty: boolean } | null>(null);
+  const [confirming, setConfirming] = useState<{ id: string; headOid: string; dirty: boolean } | null>(
+    null,
+  );
   const create = useAction();
   const confirm = useAction();
 
+  const openCreate = () => {
+    create.clear();
+    setRepoId("");
+    setNodeId("");
+    setPath("");
+    setCreateOpen(true);
+  };
+  const closeCreate = () => {
+    if (create.busy) return;
+    setCreateOpen(false);
+    create.clear();
+  };
+  const submitCreate = async () => {
+    if (!repoId || !nodeId || !path.trim()) return;
+    const ok = await create.run(async () => {
+      await client.createBinding(projectId, {
+        repo_id: repoId,
+        node_id: nodeId,
+        path: path.trim(),
+        confirmed: false,
+      });
+      await onChanged();
+    });
+    if (ok) {
+      setCreateOpen(false);
+      create.clear();
+    }
+  };
+
+  const openConfirm = (binding: BindingView) => {
+    confirm.clear();
+    setConfirming({
+      id: binding.id,
+      headOid: binding.observed_head ?? "",
+      dirty: binding.observed_dirty ?? false,
+    });
+  };
+  const closeConfirm = () => {
+    if (confirm.busy) return;
+    setConfirming(null);
+    confirm.clear();
+  };
+  const submitConfirm = async () => {
+    if (!confirming) return;
+    const head = confirming.headOid.trim();
+    // 修订取页面刚读到的绑定，服务端按 If-Match 核对。
+    const target = (bindings ?? []).find((b) => b.id === confirming.id);
+    if (!head || !target) return;
+    const ok = await confirm.run(async () => {
+      await client.confirmBinding(target.id, head, confirming.dirty, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setConfirming(null);
+      confirm.clear();
+    }
+  };
+
   return (
-    <section className="section" aria-label="仓库绑定">
-      <h4 className="section__title">仓库绑定</h4>
+    <section aria-label="仓库绑定">
+      <div className="panel__head">
+        <h4 className="section__title">仓库绑定</h4>
+        <button type="button" className="button button--sm" onClick={openCreate}>
+          <IconPlus size={14} />
+          登记绑定
+        </button>
+      </div>
       <p className="label section__note">
         绑定把逻辑仓库对到一个节点上的目录。路径必须在节点的允许根目录内，同一节点上的重复占用会被拒绝。
       </p>
-      <form
-        className="form-row"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          if (!repoId || !nodeId || !path.trim()) return;
-          void create.run(async () => {
-            await client.createBinding(projectId, {
-              repo_id: repoId,
-              node_id: nodeId,
-              path: path.trim(),
-              confirmed: false,
-            });
-            setPath("");
-            await onChanged();
-          });
-        }}
-      >
-        <Field label="逻辑仓库">
-          <Select aria-label="绑定的逻辑仓库" value={repoId} onChange={(ev) => setRepoId(ev.target.value)}>
-            <option value="">选择仓库</option>
-            {repositories.map((repo) => (
-              <option key={repo.id} value={repo.id}>
-                {repo.logical_key}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="节点">
-          <Select aria-label="绑定的节点" value={nodeId} onChange={(ev) => setNodeId(ev.target.value)}>
-            <option value="">选择节点</option>
-            {nodes.map((node) => (
-              <option key={node.id} value={node.id}>
-                {node.display_name}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label="节点上的目录">
-          <TextInput aria-label="绑定目录" mono value={path} onChange={(ev) => setPath(ev.target.value)} />
-        </Field>
-        <button type="submit" className="button" disabled={create.busy}>
-          登记绑定
-        </button>
-      </form>
-      <Alert message={create.error} />
 
       {bindings === null && <p className="label">正在读取绑定……</p>}
       {bindings !== null && bindings.length === 0 && <p className="label">这个项目还没有绑定。</p>}
@@ -378,69 +685,41 @@ function BindingSection(props: {
               <div>
                 <div className="row__headline">
                   <span className="row__title mono">{binding.canonical_path}</span>
-                  <span className="label">{binding.state === "confirmed" ? "已确认" : "待确认"}</span>
-                  <span className="label mono">修订 {binding.revision}</span>
+                  {binding.state === "confirmed" ? (
+                    <span className="badge">
+                      <IconCheck size={12} />
+                      已确认
+                    </span>
+                  ) : (
+                    <span className="badge badge--warning">待确认</span>
+                  )}
                 </div>
                 <Facts
                   rows={[
                     ["仓库", <span className="mono">{labelOfRepo(repositories, binding.repo_id)}</span>],
-                    ["节点", <span className="mono">{binding.node_id}</span>],
+                    ["节点", <span className="mono">{labelOfNode(nodes, binding.node_id)}</span>],
                     [
                       "观测到的 HEAD",
-                      binding.observed_head ? <span className="mono">{binding.observed_head}</span> : "—",
+                      binding.observed_head ? (
+                        <span className="mono">{binding.observed_head}</span>
+                      ) : (
+                        "—"
+                      ),
                     ],
-                    ["观测到未提交改动", binding.observed_dirty === true ? "有" : binding.observed_dirty === false ? "无" : "—"],
+                    [
+                      "未提交改动",
+                      binding.observed_dirty === true
+                        ? "有"
+                        : binding.observed_dirty === false
+                          ? "无"
+                          : "未观测",
+                    ],
                     ["观测时间", formatTime(binding.observed_at)],
                   ]}
                 />
-                {confirming?.id === binding.id && (
-                  <form
-                    className="form-row"
-                    onSubmit={(ev) => {
-                      ev.preventDefault();
-                      if (!confirming.headOid.trim()) return;
-                      void confirm.run(async () => {
-                        await client.confirmBinding(binding.id, confirming.headOid.trim(), confirming.dirty, binding.revision);
-                        setConfirming(null);
-                        await onChanged();
-                      });
-                    }}
-                  >
-                    <Field label="人工确认的 HEAD">
-                      <TextInput
-                        aria-label="确认的 HEAD"
-                        mono
-                        value={confirming.headOid}
-                        onChange={(ev) => setConfirming({ ...confirming, headOid: ev.target.value })}
-                      />
-                    </Field>
-                    <label className="field field--check">
-                      <input
-                        type="checkbox"
-                        checked={confirming.dirty}
-                        onChange={(ev) => setConfirming({ ...confirming, dirty: ev.target.checked })}
-                      />
-                      <span className="field__label">工作区有未提交改动</span>
-                    </label>
-                    <button type="submit" className="button button--primary" disabled={confirm.busy}>
-                      保存确认
-                    </button>
-                    <button type="button" className="button button--quiet" onClick={() => setConfirming(null)}>
-                      取消
-                    </button>
-                  </form>
-                )}
-                <Alert message={confirming?.id === binding.id ? confirm.error : null} />
               </div>
               <div className="row__actions">
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    confirm.clear();
-                    setConfirming({ id: binding.id, headOid: binding.observed_head ?? "", dirty: binding.observed_dirty ?? false });
-                  }}
-                >
+                <button type="button" className="button button--sm" onClick={() => openConfirm(binding)}>
                   确认绑定
                 </button>
               </div>
@@ -448,6 +727,136 @@ function BindingSection(props: {
           ))}
         </ul>
       )}
+
+      <Drawer
+        open={createOpen}
+        title="登记仓库绑定"
+        subtitle="路径必须在节点的允许根目录内；同一节点上的重复占用会被拒绝。"
+        onClose={closeCreate}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeCreate}
+              disabled={create.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitCreate()}
+              disabled={create.busy || !repoId || !nodeId || !path.trim()}
+            >
+              登记绑定
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitCreate();
+          }}
+        >
+          <Field label="逻辑仓库">
+            <Select
+              aria-label="绑定的逻辑仓库"
+              value={repoId}
+              onChange={(ev) => setRepoId(ev.target.value)}
+            >
+              <option value="">选择仓库</option>
+              {repositories.map((repo) => (
+                <option key={repo.id} value={repo.id}>
+                  {repo.logical_key}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="节点">
+            <Select
+              aria-label="绑定的节点"
+              value={nodeId}
+              onChange={(ev) => setNodeId(ev.target.value)}
+            >
+              <option value="">选择节点</option>
+              {nodes.map((node) => (
+                <option key={node.id} value={node.id}>
+                  {node.display_name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="节点上的目录">
+            <TextInput
+              aria-label="绑定目录"
+              mono
+              value={path}
+              onChange={(ev) => setPath(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={create.error} />
+      </Drawer>
+
+      <ModalDialog
+        open={confirming !== null}
+        title="人工确认仓库绑定"
+        subtitle="确认的 HEAD 来自人工核对，不是节点自报。确认后绑定进入已确认态。"
+        onClose={closeConfirm}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeConfirm}
+              disabled={confirm.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitConfirm()}
+              disabled={confirm.busy || !(confirming?.headOid.trim() ?? "")}
+            >
+              保存确认
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitConfirm();
+          }}
+        >
+          <Field label="人工确认的 HEAD">
+            <TextInput
+              aria-label="确认的 HEAD"
+              mono
+              value={confirming?.headOid ?? ""}
+              onChange={(ev) =>
+                setConfirming((cur) => (cur ? { ...cur, headOid: ev.target.value } : cur))
+              }
+            />
+          </Field>
+          <label className="field field--check">
+            <input
+              type="checkbox"
+              checked={confirming?.dirty ?? false}
+              onChange={(ev) =>
+                setConfirming((cur) => (cur ? { ...cur, dirty: ev.target.checked } : cur))
+              }
+            />
+            <span className="field__label">工作区有未提交改动</span>
+          </label>
+        </form>
+        <Alert message={confirm.error} />
+      </ModalDialog>
     </section>
   );
 }
@@ -459,54 +868,83 @@ function BotSection(props: {
   onChanged: () => Promise<void>;
 }): JSX.Element {
   const { client, projectId, bots, onChanged } = props;
+  const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
-  const [draft, setDraft] = useState<BotConfigDraft>(emptyDraft());
+  const [draft, setDraft] = useState<BotConfigDraft>(emptyDraft);
   const [versioning, setVersioning] = useState<{ bot: BotView; draft: BotConfigDraft } | null>(null);
   const create = useAction();
   const version = useAction();
 
+  const openCreate = () => {
+    create.clear();
+    setVersioning(null);
+    setName("");
+    setMaxConcurrency("1");
+    setDraft(emptyDraft());
+    setCreating(true);
+  };
+  const closeCreate = () => {
+    if (create.busy) return;
+    setCreating(false);
+    create.clear();
+  };
+  const submitCreate = async () => {
+    const botName = name.trim();
+    if (!botName) return;
+    const ok = await create.run(async () => {
+      await client.createBot(projectId, {
+        name: botName,
+        max_concurrency: Number(maxConcurrency) || 1,
+        enabled: true,
+        config: draftToConfig(draft),
+      });
+      await onChanged();
+    });
+    if (ok) {
+      setCreating(false);
+      create.clear();
+    }
+  };
+
+  const openVersion = (bot: BotView) => {
+    version.clear();
+    setCreating(false);
+    setVersioning({ bot, draft: draftFromBot(bot) });
+  };
+  const closeVersion = () => {
+    if (version.busy) return;
+    setVersioning(null);
+    version.clear();
+  };
+  const submitVersion = async () => {
+    if (!versioning) return;
+    const ok = await version.run(async () => {
+      await client.createBotVersion(
+        versioning.bot.id,
+        draftToConfig(versioning.draft),
+        versioning.bot.revision,
+      );
+      await onChanged();
+    });
+    if (ok) {
+      setVersioning(null);
+      version.clear();
+    }
+  };
+
   return (
-    <section className="section" aria-label="Bot">
-      <h4 className="section__title">Bot</h4>
+    <section aria-label="Bot 成员">
+      <div className="panel__head">
+        <h4 className="section__title">Bot 成员</h4>
+        <button type="button" className="button button--sm" onClick={openCreate}>
+          <IconPlus size={14} />
+          创建 Bot
+        </button>
+      </div>
       <p className="label section__note">
         Bot 的改动永远是新增一个不可变版本：已有预检仍指向它当初装配的版本，不会在用户脚下换掉。
       </p>
-      <form
-        className="form-row"
-        onSubmit={(ev) => {
-          ev.preventDefault();
-          if (!name.trim()) return;
-          void create.run(async () => {
-            await client.createBot(projectId, {
-              name: name.trim(),
-              max_concurrency: Number(maxConcurrency) || 1,
-              enabled: true,
-              config: draftToConfig(draft),
-            });
-            setName("");
-            setDraft(emptyDraft());
-            await onChanged();
-          });
-        }}
-      >
-        <Field label="Bot 名字">
-          <TextInput aria-label="Bot 名字" value={name} onChange={(ev) => setName(ev.target.value)} />
-        </Field>
-        <Field label="并发名额上限">
-          <TextInput
-            aria-label="并发名额上限"
-            mono
-            value={maxConcurrency}
-            onChange={(ev) => setMaxConcurrency(ev.target.value)}
-          />
-        </Field>
-        <BotConfigFields draft={draft} onChange={setDraft} prefix="新 Bot" />
-        <button type="submit" className="button button--primary" disabled={create.busy}>
-          创建 Bot
-        </button>
-      </form>
-      <Alert message={create.error} />
 
       {bots === null && <p className="label">正在读取 Bot……</p>}
       {bots !== null && bots.length === 0 && <p className="label">这个项目还没有 Bot。</p>}
@@ -517,8 +955,8 @@ function BotSection(props: {
               <div>
                 <div className="row__headline">
                   <span className="row__title">{bot.name}</span>
-                  <span className="label">{bot.enabled ? "已启用" : "已停用"}</span>
-                  <span className="label mono">修订 {bot.revision}</span>
+                  <span className="badge">{bot.enabled ? "已启用" : "已停用"}</span>
+                  <span className="badge">修订 {bot.revision}</span>
                 </div>
                 <Facts
                   rows={[
@@ -531,45 +969,19 @@ function BotSection(props: {
                           }`
                         : "还没有版本",
                     ],
-                    ["版本摘要", bot.current_version ? <span className="mono">{bot.current_version.content_digest.slice(0, 16)}</span> : "—"],
+                    [
+                      "版本摘要",
+                      bot.current_version ? (
+                        <span className="mono">{bot.current_version.content_digest.slice(0, 16)}</span>
+                      ) : (
+                        "—"
+                      ),
+                    ],
                   ]}
                 />
-                {versioning?.bot.id === bot.id && (
-                  <form
-                    className="form-row"
-                    onSubmit={(ev) => {
-                      ev.preventDefault();
-                      void version.run(async () => {
-                        await client.createBotVersion(bot.id, draftToConfig(versioning.draft), bot.revision);
-                        setVersioning(null);
-                        await onChanged();
-                      });
-                    }}
-                  >
-                    <BotConfigFields
-                      draft={versioning.draft}
-                      onChange={(next) => setVersioning({ bot, draft: next })}
-                      prefix={`${bot.name} 新版本`}
-                    />
-                    <button type="submit" className="button button--primary" disabled={version.busy}>
-                      保存新版本
-                    </button>
-                    <button type="button" className="button button--quiet" onClick={() => setVersioning(null)}>
-                      取消
-                    </button>
-                  </form>
-                )}
-                <Alert message={versioning?.bot.id === bot.id ? version.error : null} />
               </div>
               <div className="row__actions">
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => {
-                    version.clear();
-                    setVersioning({ bot, draft: draftFromBot(bot) });
-                  }}
-                >
+                <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
                   新增版本
                 </button>
               </div>
@@ -577,6 +989,94 @@ function BotSection(props: {
           ))}
         </ul>
       )}
+
+      <Drawer
+        open={creating}
+        width="lg"
+        title="创建 Bot"
+        subtitle="配置项按三组排布；缺必填项不做前端补全，交服务端校验并把错误码原样带回。"
+        onClose={closeCreate}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeCreate}
+              disabled={create.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitCreate()}
+              disabled={create.busy || !name.trim()}
+            >
+              创建 Bot
+            </button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitCreate();
+          }}
+        >
+          <BotConfigGroups
+            draft={draft}
+            onChange={setDraft}
+            identity={{
+              name,
+              onNameChange: setName,
+              maxConcurrency,
+              onMaxConcurrencyChange: setMaxConcurrency,
+            }}
+          />
+        </form>
+        <Alert message={create.error} />
+      </Drawer>
+
+      <Drawer
+        open={versioning !== null}
+        width="lg"
+        title={versioning ? `${versioning.bot.name} · 新增不可变版本` : "新增不可变版本"}
+        subtitle="改动会追加一个不可变版本，并带上页面读到的 Bot 修订。"
+        onClose={closeVersion}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeVersion}
+              disabled={version.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitVersion()}
+              disabled={version.busy}
+            >
+              保存新版本
+            </button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitVersion();
+          }}
+        >
+          <BotConfigGroups
+            draft={versioning?.draft ?? emptyDraft()}
+            onChange={(next) => setVersioning((cur) => (cur ? { ...cur, draft: next } : cur))}
+          />
+        </form>
+        <Alert message={version.error} />
+      </Drawer>
     </section>
   );
 }
@@ -652,85 +1152,136 @@ function splitList(raw: string): string[] {
     .filter((part) => part !== "");
 }
 
-function BotConfigFields(props: {
+/**
+ * BotConfigGroups 把配置项分三组排布（身份与调度 / 编程工具与作用域 / 上下文预算与成本）。
+ * 创建 Bot 时额外带上只属于 Bot 本体的两项：名字与并发名额上限。
+ */
+function BotConfigGroups(props: {
   draft: BotConfigDraft;
   onChange: (next: BotConfigDraft) => void;
-  prefix: string;
+  identity?: {
+    name: string;
+    onNameChange: (value: string) => void;
+    maxConcurrency: string;
+    onMaxConcurrencyChange: (value: string) => void;
+  };
 }): JSX.Element {
-  const { draft, onChange, prefix } = props;
+  const { draft, identity, onChange } = props;
   const set = (patch: Partial<BotConfigDraft>) => onChange({ ...draft, ...patch });
   return (
     <>
-      <Field label="角色">
-        <TextInput
-          aria-label={`${prefix} 角色`}
-          value={draft.role}
-          onChange={(ev) => set({ role: ev.target.value })}
-          placeholder="例如：实现工程师"
-        />
-      </Field>
-      <Field label="编程工具名">
-        <TextInput
-          aria-label={`${prefix} 编程工具名`}
-          mono
-          value={draft.toolName}
-          onChange={(ev) => set({ toolName: ev.target.value })}
-        />
-      </Field>
-      <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入">
-        <TextInput
-          aria-label={`${prefix} 允许的工具`}
-          mono
-          value={draft.allowedTools}
-          onChange={(ev) => set({ allowedTools: ev.target.value })}
-        />
-      </Field>
-      <Field label="作用域" hint="逗号分隔">
-        <TextInput aria-label={`${prefix} 作用域`} mono value={draft.scope} onChange={(ev) => set({ scope: ev.target.value })} />
-      </Field>
-      <Field label="输入上限（字节）">
-        <TextInput
-          aria-label={`${prefix} 输入上限`}
-          mono
-          value={draft.inputLimit}
-          onChange={(ev) => set({ inputLimit: ev.target.value })}
-        />
-      </Field>
-      <Field label="预留输出（字节）">
-        <TextInput
-          aria-label={`${prefix} 预留输出`}
-          mono
-          value={draft.reservedOutput}
-          onChange={(ev) => set({ reservedOutput: ev.target.value })}
-        />
-      </Field>
-      <Field label="预留系统（字节）">
-        <TextInput
-          aria-label={`${prefix} 预留系统`}
-          mono
-          value={draft.reservedSystem}
-          onChange={(ev) => set({ reservedSystem: ev.target.value })}
-        />
-      </Field>
-      <Field label="成本来源">
-        <Select
-          aria-label={`${prefix} 成本来源`}
-          value={draft.costCategory}
-          onChange={(ev) => set({ costCategory: ev.target.value })}
-        >
-          <option value="unknown">未知</option>
-          <option value="subscription">订阅</option>
-          <option value="api_key">API 密钥</option>
-          <option value="local">本地</option>
-        </Select>
-      </Field>
-      <Field label="约定（可选）">
-        <TextInput
-          aria-label={`${prefix} 约定`}
-          value={draft.conventions}
-          onChange={(ev) => set({ conventions: ev.target.value })}
-        />
-      </Field>
+      <fieldset className="itemset">
+        <legend style={GROUP_LEGEND}>身份与调度</legend>
+        <div style={GROUP_GRID}>
+          {identity && (
+            <Field label="Bot 名字">
+              <TextInput
+                aria-label="Bot 名字"
+                value={identity.name}
+                onChange={(ev) => identity.onNameChange(ev.target.value)}
+                placeholder="例如：实现 Bot"
+              />
+            </Field>
+          )}
+          {identity && (
+            <Field label="并发名额上限">
+              <TextInput
+                aria-label="并发名额上限"
+                mono
+                value={identity.maxConcurrency}
+                onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
+              />
+            </Field>
+          )}
+          <Field label="角色">
+            <TextInput
+              aria-label="角色"
+              value={draft.role}
+              onChange={(ev) => set({ role: ev.target.value })}
+              placeholder="例如：实现工程师"
+            />
+          </Field>
+          <Field label="约定（可选）">
+            <TextInput
+              aria-label="约定（可选）"
+              value={draft.conventions}
+              onChange={(ev) => set({ conventions: ev.target.value })}
+            />
+          </Field>
+        </div>
+      </fieldset>
+
+      <fieldset className="itemset">
+        <legend style={GROUP_LEGEND}>编程工具与作用域</legend>
+        <div style={GROUP_GRID}>
+          <Field label="编程工具名">
+            <TextInput
+              aria-label="编程工具名"
+              mono
+              value={draft.toolName}
+              onChange={(ev) => set({ toolName: ev.target.value })}
+            />
+          </Field>
+          <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入">
+            <TextInput
+              aria-label="允许的工具"
+              mono
+              value={draft.allowedTools}
+              onChange={(ev) => set({ allowedTools: ev.target.value })}
+            />
+          </Field>
+          <Field label="作用域" hint="逗号分隔">
+            <TextInput
+              aria-label="作用域"
+              mono
+              value={draft.scope}
+              onChange={(ev) => set({ scope: ev.target.value })}
+            />
+          </Field>
+        </div>
+      </fieldset>
+
+      <fieldset className="itemset">
+        <legend style={GROUP_LEGEND}>上下文预算与成本</legend>
+        <div style={GROUP_GRID}>
+          <Field label="输入上限（字节）">
+            <TextInput
+              aria-label="输入上限（字节）"
+              mono
+              value={draft.inputLimit}
+              onChange={(ev) => set({ inputLimit: ev.target.value })}
+            />
+          </Field>
+          <Field label="预留输出（字节）">
+            <TextInput
+              aria-label="预留输出（字节）"
+              mono
+              value={draft.reservedOutput}
+              onChange={(ev) => set({ reservedOutput: ev.target.value })}
+            />
+          </Field>
+          <Field label="预留系统（字节）">
+            <TextInput
+              aria-label="预留系统（字节）"
+              mono
+              value={draft.reservedSystem}
+              onChange={(ev) => set({ reservedSystem: ev.target.value })}
+            />
+          </Field>
+          <Field label="成本来源">
+            <Select
+              aria-label="成本来源"
+              value={draft.costCategory}
+              onChange={(ev) => set({ costCategory: ev.target.value })}
+            >
+              <option value="unknown">未知</option>
+              <option value="subscription">订阅</option>
+              <option value="api_key">API 密钥</option>
+              <option value="local">本地</option>
+            </Select>
+          </Field>
+        </div>
+      </fieldset>
     </>
   );
 }
@@ -738,4 +1289,9 @@ function BotConfigFields(props: {
 function labelOfRepo(repositories: RepositoryView[], repoId: string): string {
   const found = repositories.find((repo) => repo.id === repoId);
   return found ? found.logical_key : repoId;
+}
+
+function labelOfNode(nodes: NodeView[], nodeId: string): string {
+  const found = nodes.find((node) => node.id === nodeId);
+  return found ? found.display_name : nodeId;
 }
