@@ -29,7 +29,7 @@ const (
 	// 健康检查打的路径（internal/httpapi/routes.go）。
 	healthRoute = "/api/v1/health"
 	// compose 的默认镜像；离线安装用 LUWU_IMAGE 覆盖。
-	defaultImage = "ghcr.io/yarek-huang/luwu:0.1.1"
+	defaultImage = "ghcr.io/yarek-huang/luwu:0.1.2"
 	// #41 与 #42 约定的构建上下文，只有这四个文件，全部平铺。
 	contextFileLuwu       = "luwu"
 	contextFileLicense    = "LICENSE"
@@ -692,8 +692,8 @@ func TestDockerFilesAgreeWithEachOther(t *testing.T) {
 	}
 	// 默认镜像与文档里写的默认镜像一致。
 	mustContain(t, "docker.md", doc, defaultImage)
-	// 离线镜像标签与版本号一致：0.1.1 的归档装出来就是这两个标签。
-	version := "0.1.1"
+	// 离线镜像标签与版本号一致：0.1.2 的归档装出来就是这两个标签。
+	version := "0.1.2"
 	mustContain(t, "docker.md", doc, "luwu:"+version+"-amd64", "luwu:"+version+"-arm64")
 	mustContain(t, "Dockerfile", dockerfile, "ARG LUWU_VERSION="+version)
 	// 健康检查的路径在镜像、compose 与文档里是同一个。
@@ -713,16 +713,16 @@ func TestDockerGuideCoversTheOfflinePath(t *testing.T) {
 
 	mustContain(t, "docs/installation/docker.md", doc,
 		// 取包与核对：产物名、双架构归档、compose、校验和、本页。
-		"docker-luwu-0.1.1",
-		"luwu-0.1.1-docker-amd64.tar.gz",
-		"luwu-0.1.1-docker-arm64.tar.gz",
+		"docker-luwu-0.1.2",
+		"luwu-0.1.2-docker-amd64.tar.gz",
+		"luwu-0.1.2-docker-arm64.tar.gz",
 		"compose.yaml",
 		"DOCKER-SHA256SUMS",
 		"docker.md",
 		"sha256sum --check --strict",
 		// 离线导入与默认镜像的覆盖方式。
-		"docker load -i luwu-0.1.1-docker-amd64.tar.gz",
-		"LUWU_IMAGE=luwu:0.1.1-amd64 docker compose up -d",
+		"docker load -i luwu-0.1.2-docker-amd64.tar.gz",
+		"LUWU_IMAGE=luwu:0.1.2-amd64 docker compose up -d",
 		defaultImage,
 		"LUWU_IMAGE",
 		// 宿主目录预创建：属主与权限。
@@ -768,7 +768,7 @@ func TestDockerGuideCoversTheOfflinePath(t *testing.T) {
 		"release: published",
 		"已正式发布",
 		"可匿名拉取",
-		"ghcr.io/yarek-huang/luwu:0.1.1",
+		"ghcr.io/yarek-huang/luwu:0.1.2",
 		// 只支持 Linux：Docker Desktop 的 host 网络不是宿主回环。
 		"只在 Linux 上用",
 		// 本轮没有实机验证。
@@ -783,9 +783,9 @@ func TestDockerGuideIsReachableFromBothEntryPoints(t *testing.T) {
 	guide := readFile(t, "docs", "installation", "README.md")
 	mustContain(t, "docs/installation/README.md", guide,
 		"docker.md",
-		"docker-luwu-0.1.1",
-		"luwu-0.1.1-docker-amd64.tar.gz",
-		"luwu-0.1.1-docker-arm64.tar.gz",
+		"docker-luwu-0.1.2",
+		"luwu-0.1.2-docker-amd64.tar.gz",
+		"luwu-0.1.2-docker-arm64.tar.gz",
 	)
 }
 
@@ -1007,5 +1007,5 @@ func TestDockerGuidePersistsTheImageInDotEnvWithoutClobberingIt(t *testing.T) {
 		"docker compose run",
 		"同一个镜像",
 	)
-	mustNotContain(t, "docs/installation/docker.md", doc, "echo 'LUWU_IMAGE=luwu:0.1.1-amd64' > .env")
+	mustNotContain(t, "docs/installation/docker.md", doc, "echo 'LUWU_IMAGE=luwu:0.1.2-amd64' > .env")
 }

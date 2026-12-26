@@ -1,7 +1,7 @@
 {
   "name": "luwu-web",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "LuWu 控制服务的中文界面：任务详情、收件箱与终端",
   "scripts": {
