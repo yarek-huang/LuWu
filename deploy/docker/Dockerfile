@@ -17,7 +17,7 @@
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 # 版本号只进标签，不参与构建；#42 按发布版本传进来。
-ARG LUWU_VERSION=0.1.0
+ARG LUWU_VERSION=0.1.1
 # BuildKit 的自动平台参数；老构建器里为空，架构核对就跳过（见下面的 RUN）。
 ARG TARGETARCH
 

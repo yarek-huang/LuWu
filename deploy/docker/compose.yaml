@@ -10,15 +10,15 @@
 # Windows 请按 server-macos.md / server-windows.md 安装原生服务。
 #
 # 镜像默认指向 GHCR。推送已经接线（#42 的 publish-image.yml 只在人把 Release 正式
-# 发布之后才推），v0.1.0 已正式发布并推送多架构清单（见 docker.md 第 12 节）。
+# 发布之后才推），正式发布版本会推送多架构清单（见 docker.md 第 12 节）。
 # 离线环境或未正式发布的构建把 LUWU_IMAGE 覆盖成本地 docker load 出来的镜像，
 # 写进同目录的 .env 里，后面的 docker compose run 才会用同一个镜像：
-#   LUWU_IMAGE=luwu:0.1.0-amd64 docker compose up -d
+#   LUWU_IMAGE=luwu:0.1.1-amd64 docker compose up -d
 name: luwu
 
 services:
   luwu:
-    image: ${LUWU_IMAGE:-ghcr.io/yarek-huang/luwu:0.1.0}
+    image: ${LUWU_IMAGE:-ghcr.io/yarek-huang/luwu:0.1.1}
     container_name: luwu
     restart: unless-stopped
     # 只监听回环的服务 + 宿主网络（仅 Linux，见文件头）。

@@ -4,7 +4,7 @@
 
 ## 离线阅读
 
-若外层 ZIP 中有 `luwu-guide-0.1.0.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.1.0.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转。旧构建没有手册时可直接阅读仓库在线版。
+若外层 ZIP 中有 `luwu-guide-0.1.1.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.1.1.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转。旧构建没有手册时可直接阅读仓库在线版。
 
 ## 选包
 
@@ -12,16 +12,16 @@
 
 | 主机 | 平台包 | 其中的控制服务 | 桌面端任选一种 |
 | --- | --- | --- | --- |
-| Ubuntu 等 Linux，Intel / AMD 64 位 | `luwu-linux-x64` | `luwu-0.1.0-linux-amd64.tar.gz` | AppImage、DEB |
-| Linux，ARM64 | `luwu-linux-arm64` | `luwu-0.1.0-linux-arm64.tar.gz` | AppImage、DEB |
-| Ubuntu 等 Linux，用 Docker 运行 | `docker-luwu-0.1.0` | 镜像归档 `luwu-0.1.0-docker-amd64.tar.gz`、`luwu-0.1.0-docker-arm64.tar.gz` | 同上，客户端不变 |
-| Mac，Apple 芯片 | `luwu-mac-arm64` | `luwu-0.1.0-darwin-arm64.tar.gz` | DMG、ZIP |
-| Mac，Intel | `luwu-mac-x64` | `luwu-0.1.0-darwin-amd64.tar.gz` | DMG、ZIP |
-| Windows，x64 | `luwu-win-x64` | `luwu-0.1.0-windows-amd64.zip` | EXE、ZIP |
+| Ubuntu 等 Linux，Intel / AMD 64 位 | `luwu-linux-x64` | `luwu-0.1.1-linux-amd64.tar.gz` | AppImage、DEB |
+| Linux，ARM64 | `luwu-linux-arm64` | `luwu-0.1.1-linux-arm64.tar.gz` | AppImage、DEB |
+| Ubuntu 等 Linux，用 Docker 运行 | `docker-luwu-0.1.1` | 镜像归档 `luwu-0.1.1-docker-amd64.tar.gz`、`luwu-0.1.1-docker-arm64.tar.gz` | 同上，客户端不变 |
+| Mac，Apple 芯片 | `luwu-mac-arm64` | `luwu-0.1.1-darwin-arm64.tar.gz` | DMG、ZIP |
+| Mac，Intel | `luwu-mac-x64` | `luwu-0.1.1-darwin-amd64.tar.gz` | DMG、ZIP |
+| Windows，x64 | `luwu-win-x64` | `luwu-0.1.1-windows-amd64.zip` | EXE、ZIP |
 
-文件名以 0.1.0 举例，其他版本换成实际版本号。`amd64` 与 `x64` 指同一架构。**只装一套控制服务**。在服务器上不需要安装桌面端，客户端机器也不需要再开一套服务。需要一次下载全部平台及 `SHA256SUMS` 时选同次运行的 `luwu-0.1.0-bundle`。校验和能发现文件损坏，不能代替开发者签名。
+文件名以 0.1.1 举例，其他版本换成实际版本号。`amd64` 与 `x64` 指同一架构。**只装一套控制服务**。在服务器上不需要安装桌面端，客户端机器也不需要再开一套服务。需要一次下载全部平台及 `SHA256SUMS` 时选同次运行的 `luwu-0.1.1-bundle`。校验和能发现文件损坏，不能代替开发者签名。
 
-用 Docker 运行是另一条路，只在 Linux 上成立（服务只监听回环，compose 走宿主网络）：见 [Docker 部署](docker.md)。那条路是离线优先的，`docker-luwu-0.1.0` 里带镜像归档、`compose.yaml`、`DOCKER-SHA256SUMS` 与本手册的 `docker.md`。
+用 Docker 运行是另一条路，只在 Linux 上成立（服务只监听回环，compose 走宿主网络）：见 [Docker 部署](docker.md)。那条路是离线优先的，`docker-luwu-0.1.1` 里带镜像归档、`compose.yaml`、`DOCKER-SHA256SUMS` 与本手册的 `docker.md`。
 
 ## Ubuntu 服务器与 Mac 客户端示例
 

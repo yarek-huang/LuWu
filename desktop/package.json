@@ -1,7 +1,7 @@
 {
   "name": "luwu-desktop",
   "productName": "LuWu",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "LuWu 桌面端：只承载同源 Go 控制服务的根页面，不启动服务、不暴露 Node 与 IPC",
   "homepage": "https://github.com/yarek-huang/LuWu",
