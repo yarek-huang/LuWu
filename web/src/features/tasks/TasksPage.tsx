@@ -1,12 +1,23 @@
-// 任务页：按项目列任务、创建任务（含验收项），选中一个任务后进入工作台。
+// 任务页：按项目列任务、创建任务（含验收项），右侧主从工作台里推进选中任务。
 //
-// 任务的读写都不离开既有接口：列表按项目取，创建必须至少有一个必需验收项
-// （服务端会拒，这里把这条规则写在界面上，而不是等它报错）。
+// 首屏不再常驻大表单：新建任务收进右上角按钮打开的抽屉。列表与工作台并排
+// （.master-detail），每条任务都能直接进「详情与终端」。任务的读写都不离开
+// 既有接口：创建必须至少有一个必需验收项（服务端会拒，这里把这条规则写在界面上，
+// 而不是等它报错）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { LuWuClient, ProjectView, TaskView } from "../../api/client";
-import { Alert, Field, Select, TextArea, TextInput, describeError, useAction } from "../ui/controls";
+import {
+  Alert,
+  Drawer,
+  Field,
+  Select,
+  TextArea,
+  TextInput,
+  describeError,
+  useAction,
+} from "../ui/controls";
 import { taskStateLabel } from "./AcceptancePanel";
 import { TaskWorkbench } from "./TaskWorkbench";
 
@@ -20,17 +31,31 @@ export type TasksPageProps = {
 
 type ItemDraft = { stableKey: string; text: string; required: boolean; verificationMethod: string };
 
+const EMPTY_FORM = {
+  title: "",
+  goal: "",
+  items: [{ stableKey: "item-1", text: "", required: true, verificationMethod: "automated_test" }] as ItemDraft[],
+};
+
+const STATE_FILTERS: { value: string; label: string }[] = [
+  { value: "", label: "全部" },
+  { value: "draft", label: "草稿" },
+  { value: "accepted", label: "已验收" },
+  { value: "rejected", label: "已打回" },
+  { value: "cancelled", label: "已取消" },
+];
+
 export function TasksPage(props: TasksPageProps): JSX.Element {
   const { client } = props;
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [projectId, setProjectId] = useState(props.initialProjectId ?? "");
+  const [stateFilter, setStateFilter] = useState("");
   const [tasks, setTasks] = useState<TaskView[] | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [title, setTitle] = useState("");
-  const [goal, setGoal] = useState("");
-  const [items, setItems] = useState<ItemDraft[]>([
-    { stableKey: "item-1", text: "", required: true, verificationMethod: "automated_test" },
-  ]);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [title, setTitle] = useState(EMPTY_FORM.title);
+  const [goal, setGoal] = useState(EMPTY_FORM.goal);
+  const [items, setItems] = useState<ItemDraft[]>(EMPTY_FORM.items);
   const [loadError, setLoadError] = useState<string | null>(null);
   const create = useAction();
   const loadRef = useRef(0);
@@ -73,12 +98,63 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     };
   }, [refreshTasks]);
 
+  const resetCreateForm = useCallback(() => {
+    setTitle(EMPTY_FORM.title);
+    setGoal(EMPTY_FORM.goal);
+    setItems(EMPTY_FORM.items);
+  }, []);
+
+  const openCreate = useCallback(() => {
+    create.clear();
+    setCreateOpen(true);
+  }, [create]);
+
+  const closeCreate = useCallback(() => {
+    if (!create.busy) setCreateOpen(false);
+  }, [create.busy]);
+
+  const visibleTasks = (tasks ?? []).filter((task) => !stateFilter || task.state === stateFilter);
+  const hasProjects = projects !== null && projects.length > 0;
+
   return (
     <section aria-label="任务">
-      <h2 className="page__title">任务</h2>
-      <p className="label page__hint">
-        任务至少要有一个必需的验收项。派发、交付与验收都在任务里收口，每一步都要人确认。
-      </p>
+      <div className="page__head">
+        <div>
+          <h2 className="page__title">任务</h2>
+          <p className="label page__hint">
+            任务至少要有一个必需的验收项。派发、交付与验收都在任务里收口，每一步都要人确认。
+          </p>
+        </div>
+        {hasProjects && (
+          <div className="form-row" style={{ alignItems: "flex-end" }}>
+            <Field label="项目">
+              <Select aria-label="任务所属项目" value={projectId} onChange={(ev) => setProjectId(ev.target.value)}>
+                {projects!.map((project) => (
+                  <option key={project.id} value={project.id}>
+                    {project.name}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="状态筛选">
+              <Select
+                aria-label="任务状态筛选"
+                value={stateFilter}
+                onChange={(ev) => setStateFilter(ev.target.value)}
+              >
+                {STATE_FILTERS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <button type="button" className="button button--primary" onClick={openCreate}>
+              新建任务
+            </button>
+          </div>
+        )}
+      </div>
 
       <Alert message={loadError} />
 
@@ -89,23 +165,103 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         </div>
       )}
 
-      {projects !== null && projects.length > 0 && (
-        <div className="form-row">
-          <Field label="项目">
-            <Select aria-label="任务所属项目" value={projectId} onChange={(ev) => setProjectId(ev.target.value)}>
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
+      {hasProjects && (
+        <div className="master-detail" style={{ marginTop: 16 }}>
+          <div>
+            {tasks === null && projectId && <p className="label">正在读取任务……</p>}
+
+            {tasks !== null && tasks.length === 0 && projectId && (
+              <div className="empty">
+                <strong>这个项目还没有任务</strong>
+                用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
+                <div className="form-row" style={{ marginTop: 10 }}>
+                  <button type="button" className="button button--primary" onClick={openCreate}>
+                    新建任务
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {tasks !== null && tasks.length > 0 && visibleTasks.length === 0 && (
+              <p className="label">没有符合状态筛选的任务。</p>
+            )}
+
+            {tasks !== null && tasks.length > 0 && visibleTasks.length > 0 && (
+              <ul className="rows master-detail__list" style={{ marginTop: 0 }}>
+                {visibleTasks.map((task) => {
+                  const selected = selectedTaskId === task.id;
+                  return (
+                    <li
+                      className="row row--stack"
+                      key={task.id}
+                      style={
+                        selected
+                          ? {
+                              paddingLeft: 10,
+                              borderLeft: "3px solid var(--fact-action)",
+                              background: "var(--fact-action-soft)",
+                            }
+                          : { paddingLeft: 13 }
+                      }
+                    >
+                      <div>
+                        <div className="row__headline">
+                          <span className="row__title">{task.title}</span>
+                          <span className="badge">{taskStateLabel(task.state)}</span>
+                          <span className="label mono">修订 {task.revision}</span>
+                        </div>
+                        <p className="label row__goal">{task.goal}</p>
+                        <p className="label mono row__id">{task.id}</p>
+                      </div>
+                      <div className="row__actions">
+                        <button
+                          type="button"
+                          className="button button--sm"
+                          aria-current={selected ? "true" : undefined}
+                          onClick={() => setSelectedTaskId(task.id)}
+                        >
+                          管理工作台
+                        </button>
+                        {props.onOpenDetail && (
+                          <button
+                            type="button"
+                            className="button button--sm button--quiet"
+                            onClick={() => props.onOpenDetail?.(task.id)}
+                          >
+                            详情与终端
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <div className="master-detail__detail">
+            {selectedTaskId ? (
+              <TaskWorkbench client={client} taskId={selectedTaskId} onOpenDetail={props.onOpenDetail} />
+            ) : (
+              <div className="empty">
+                <strong>选一个任务开始</strong>
+                点左侧的「管理工作台」：分工预检、派发确认、交付复核与人工验收都在这里收口。
+              </div>
+            )}
+          </div>
         </div>
       )}
 
-      {projectId && (
+      <Drawer
+        open={createOpen}
+        width="lg"
+        title="新建任务"
+        subtitle="先写标题与目标，再列出至少一个必需的验收项。"
+        onClose={closeCreate}
+      >
         <form
-          className="form-row"
+          aria-label="新建任务表单"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
           onSubmit={(ev) => {
             ev.preventDefault();
             if (!title.trim() || !goal.trim()) return;
@@ -122,9 +278,8 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                     verification_method: item.verificationMethod,
                   })),
               });
-              setTitle("");
-              setGoal("");
-              setItems([{ stableKey: "item-1", text: "", required: true, verificationMethod: "automated_test" }]);
+              resetCreateForm();
+              setCreateOpen(false);
               await refreshTasks();
               setSelectedTaskId(created.id);
             });
@@ -206,58 +361,17 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               增加验收项
             </button>
           </fieldset>
-          <button type="submit" className="button button--primary" disabled={create.busy}>
-            创建任务
-          </button>
+          <Alert message={create.error} />
+          <div className="form-row">
+            <button type="submit" className="button button--primary" disabled={create.busy}>
+              创建任务
+            </button>
+            <button type="button" className="button button--quiet" onClick={closeCreate} disabled={create.busy}>
+              先不创建
+            </button>
+          </div>
         </form>
-      )}
-      <Alert message={create.error} />
-
-      {tasks === null && projectId && <p className="label">正在读取任务……</p>}
-
-      {tasks !== null && tasks.length === 0 && projectId && (
-        <div className="empty">
-          <strong>这个项目还没有任务</strong>
-          用上面的表单创建第一个任务：标题、目标，以及至少一个必需的验收项。
-        </div>
-      )}
-
-      {tasks !== null && tasks.length > 0 && (
-        <ul className="rows">
-          {tasks.map((task) => (
-            <li className="row" key={task.id}>
-              <div>
-                <div className="row__headline">
-                  <span className="row__title">{task.title}</span>
-                  <span className="label">{taskStateLabel(task.state)}</span>
-                  <span className="label mono">修订 {task.revision}</span>
-                </div>
-                <p className="label row__goal">{task.goal}</p>
-                <p className="label mono row__id">{task.id}</p>
-              </div>
-              <div className="row__actions">
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => setSelectedTaskId(task.id)}
-                  aria-current={selectedTaskId === task.id ? "true" : undefined}
-                >
-                  管理工作台
-                </button>
-                {props.onOpenDetail && (
-                  <button type="button" className="button button--quiet" onClick={() => props.onOpenDetail?.(task.id)}>
-                    详情与终端
-                  </button>
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {selectedTaskId && (
-        <TaskWorkbench client={client} taskId={selectedTaskId} onOpenDetail={props.onOpenDetail} />
-      )}
+      </Drawer>
     </section>
   );
 }
