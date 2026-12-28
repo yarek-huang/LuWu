@@ -5,7 +5,15 @@
 //   * 改名与新增 Bot 版本都要带页面读到的修订（If-Match），服务端不认盲写；
 //   * Bot 的改动永远是新增一个不可变版本，不原地改写已有版本。
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
 import type {
   BindingView,
@@ -16,9 +24,12 @@ import type {
   ProjectView,
   RepositoryView,
 } from "../../api/client";
+import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
+  CopyButton,
   Drawer,
+  EntityChip,
   Facts,
   Field,
   ModalDialog,
@@ -27,6 +38,8 @@ import {
   TextInput,
   describeError,
   formatTime,
+  handleSelectableRowClick,
+  handleSelectableRowKeyDown,
   useAction,
 } from "../ui/controls";
 import { IconCheck, IconEye, IconFolder, IconPlus } from "../ui/icons";
@@ -55,6 +68,17 @@ const GROUP_GRID: CSSProperties = {
   gap: "10px 12px",
 };
 const GROUP_LEGEND: CSSProperties = { padding: "0 4px", fontWeight: 600, color: "var(--text-primary)" };
+const COPY_ROW: CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" };
+
+/** CopyableValue 把一段等宽文本与它的一键复制按钮并排放在一起；文本原样保留。 */
+function CopyableValue(props: { value: string; label: string; children?: ReactNode }): JSX.Element {
+  return (
+    <span style={COPY_ROW}>
+      <span className="mono">{props.children ?? props.value}</span>
+      <CopyButton value={props.value} label={props.label} />
+    </span>
+  );
+}
 
 type ProjectTab = "repos" | "bindings" | "bots";
 
@@ -94,6 +118,12 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   }, [refresh]);
 
   const selected = (projects ?? []).find((p) => p.id === selectedId) ?? null;
+
+  // 整行点击、行内「查看项目」与键盘切换都走这里：右侧详情跟随，同时通知外壳记住当前项目。
+  const selectProject = (id: string) => {
+    setSelectedId(id);
+    props.onSelectProject?.(id);
+  };
 
   const visible = useMemo(() => {
     const list = projects ?? [];
@@ -220,7 +250,14 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             {visible.map((project) => {
               const active = project.id === selectedId;
               return (
-                <li className="row" key={project.id}>
+                <li
+                  className={`row row--selectable${active ? " row--selected" : ""}`}
+                  key={project.id}
+                  tabIndex={0}
+                  data-selectable-row="true"
+                  onClick={(ev) => handleSelectableRowClick(ev, () => selectProject(project.id))}
+                  onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectProject(project.id))}
+                >
                   <div>
                     <div className="row__headline">
                       <IconFolder size={14} />
@@ -235,10 +272,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
                       type="button"
                       className={`button button--sm${active ? " button--primary" : ""}`}
                       aria-pressed={active}
-                      onClick={() => {
-                        setSelectedId(project.id);
-                        props.onSelectProject?.(project.id);
-                      }}
+                      onClick={() => selectProject(project.id)}
                     >
                       <IconEye size={14} />
                       查看项目
@@ -270,7 +304,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             ) : (
               <div className="empty">
                 <strong>从左侧选择一个项目</strong>
-                点击「查看项目」，在右侧查看逻辑仓库、仓库绑定与 Bot 成员。
+                点一下项目这一行（或「查看项目」），在右侧查看逻辑仓库、仓库绑定与 Bot 成员。
               </div>
             )}
           </div>
@@ -389,6 +423,8 @@ function ProjectDetail(props: {
   const [bots, setBots] = useState<BotView[] | null>(null);
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [error, setError] = useState<string | null>(null);
+  // 跨对象速览：在绑定列表里点仓库 / 节点芯片，不离开本页就滑出对应速览抽屉。
+  const [peek, setPeek] = useState<PeekTarget | null>(null);
   // 换了项目之后，晚到的旧响应不许再写回来。
   const loadRef = useRef(0);
 
@@ -444,7 +480,7 @@ function ProjectDetail(props: {
 
       <Facts
         rows={[
-          ["项目 ID", <span className="mono">{project.id}</span>],
+          ["项目 ID", <CopyableValue value={project.id} label="复制项目 ID" />],
           ["修订", <span className="mono">{project.revision}</span>],
           ["创建时间", formatTime(project.created_at)],
         ]}
@@ -481,12 +517,20 @@ function ProjectDetail(props: {
             nodes={nodes}
             bindings={bindings}
             onChanged={refresh}
+            onPeek={setPeek}
           />
         )}
         {tab === "bots" && (
           <BotSection client={client} projectId={project.id} bots={bots} onChanged={refresh} />
         )}
       </div>
+
+      <EntityPeekDrawer
+        client={client}
+        target={peek}
+        onClose={() => setPeek(null)}
+        onChanged={refresh}
+      />
     </>
   );
 }
@@ -552,8 +596,17 @@ function RepositorySection(props: {
                   <span className="row__title">{repo.logical_key}</span>
                   <span className="badge">修订 {repo.revision}</span>
                 </div>
-                <p className="label mono row__id">
-                  {repo.id} · {repo.default_baseline ? `基线 ${repo.default_baseline}` : "未设置基线"}
+                <p className="label row__id">
+                  <CopyableValue value={repo.id} label="复制仓库 ID" />
+                  <span> · </span>
+                  {repo.default_baseline ? (
+                    <>
+                      基线{" "}
+                      <CopyableValue value={repo.default_baseline} label="复制默认基线" />
+                    </>
+                  ) : (
+                    "未设置基线"
+                  )}
                 </p>
               </div>
             </li>
@@ -624,8 +677,9 @@ function BindingSection(props: {
   nodes: NodeView[];
   bindings: BindingView[] | null;
   onChanged: () => Promise<void>;
+  onPeek: (target: PeekTarget) => void;
 }): JSX.Element {
-  const { client, projectId, repositories, nodes, bindings, onChanged } = props;
+  const { client, projectId, repositories, nodes, bindings, onChanged, onPeek } = props;
   const [createOpen, setCreateOpen] = useState(false);
   const [repoId, setRepoId] = useState("");
   const [nodeId, setNodeId] = useState("");
@@ -716,6 +770,7 @@ function BindingSection(props: {
               <div>
                 <div className="row__headline">
                   <span className="row__title mono">{binding.canonical_path}</span>
+                  <CopyButton value={binding.canonical_path} label="复制绑定路径" />
                   {binding.state === "confirmed" ? (
                     <span className="badge">
                       <IconCheck size={12} />
@@ -727,12 +782,30 @@ function BindingSection(props: {
                 </div>
                 <Facts
                   rows={[
-                    ["仓库", <span className="mono">{labelOfRepo(repositories, binding.repo_id)}</span>],
-                    ["节点", <span className="mono">{labelOfNode(nodes, binding.node_id)}</span>],
+                    [
+                      "仓库",
+                      <EntityChip
+                        kind="repo"
+                        id={binding.repo_id}
+                        name={labelOfRepo(repositories, binding.repo_id)}
+                        onPeek={() => onPeek({ kind: "repo", projectId, repoId: binding.repo_id })}
+                        copyable
+                      />,
+                    ],
+                    [
+                      "节点",
+                      <EntityChip
+                        kind="node"
+                        id={binding.node_id}
+                        name={labelOfNode(nodes, binding.node_id)}
+                        onPeek={() => onPeek({ kind: "node", nodeId: binding.node_id })}
+                        copyable
+                      />,
+                    ],
                     [
                       "观测到的 HEAD",
                       binding.observed_head ? (
-                        <span className="mono">{binding.observed_head}</span>
+                        <CopyableValue value={binding.observed_head} label="复制观测 HEAD" />
                       ) : (
                         "—"
                       ),
@@ -991,6 +1064,7 @@ function BotSection(props: {
                 </div>
                 <Facts
                   rows={[
+                    ["Bot ID", <CopyableValue value={bot.id} label="复制 Bot ID" />],
                     ["并发名额上限", <span className="mono">{bot.max_concurrency}</span>],
                     [
                       "当前版本",

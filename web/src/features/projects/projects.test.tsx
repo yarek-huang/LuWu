@@ -5,6 +5,7 @@ import type {
   BindingView,
   BotConfigView,
   BotView,
+  CapabilityView,
   LuWuClient,
   NodeView,
   ProjectView,
@@ -16,6 +17,37 @@ import { ProjectsPage } from "./ProjectsPage";
 function callsOf(fn: unknown): unknown[][] {
   return (fn as { mock: { calls: unknown[][] } }).mock.calls;
 }
+
+/** withClipboard 临时挂一个剪贴板替身，结束后原样还原。 */
+async function withClipboard<T>(value: unknown, run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    return await run();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  }
+}
+
+const capability: CapabilityView = {
+  id: "cap-1",
+  node_id: "node-1",
+  source: "node_observed",
+  trusted: true,
+  connection_ref: "unix:///run/luwu.sock",
+  connection_epoch: "epoch-1",
+  generation: 3,
+  version: "0.4.0",
+  decision: "available",
+  result: "ok",
+  schema_matches: true,
+  missing: [],
+  degradations: [],
+  tools: [{ name: "codex", version: "1.2", available: true }],
+  observed_at: 1,
+  recorded_at: 1,
+};
 
 const project = (over: Partial<ProjectView> = {}): ProjectView => ({
   id: "proj-1",
@@ -581,5 +613,145 @@ describe("项目页", () => {
     // 行上的「看任务」直接把那个项目的 id 交给上层（nav.test.tsx 依赖这条路径）。
     fireEvent.click(within(rows[1]!).getByRole("button", { name: "看任务" }));
     expect(onOpenTasks).toHaveBeenCalledWith("proj-2");
+  });
+
+  it("项目列表整行点击选中、ArrowDown / ArrowUp 键盘切换，并同步 onSelectProject", async () => {
+    const onSelectProject = vi.fn();
+    const client = makeClient({
+      listProjects: vi.fn(async () => ({
+        projects: [project(), project({ id: "proj-2", name: "结算网关", revision: 1 })],
+        workspaceId: "ws-1",
+      })),
+    });
+    render(<ProjectsPage client={client} onSelectProject={onSelectProject} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+
+    const rows = within(screen.getByLabelText("项目列表")).getAllByRole("listitem");
+    expect(rows[0]!.getAttribute("data-selectable-row")).toBe("true");
+    expect(rows[0]!.className).toContain("row--selectable");
+    expect(rows[0]!.getAttribute("tabIndex")).toBe("0");
+
+    // 点整行标题区域（不是行内按钮）就能选中。
+    fireEvent.click(within(rows[0]!).getByText("控制面"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+    expect(onSelectProject).toHaveBeenLastCalledWith("proj-1");
+    expect(rows[0]!.className).toContain("row--selected");
+    expect(rows[1]!.className).not.toContain("row--selected");
+
+    // 键盘：ArrowDown 到下一行并选中，ArrowUp 回到上一行。
+    rows[0]!.focus();
+    fireEvent.keyDown(rows[0]!, { key: "ArrowDown" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "结算网关" })).toBeTruthy());
+    expect(document.activeElement).toBe(rows[1]);
+    expect(onSelectProject).toHaveBeenLastCalledWith("proj-2");
+    expect(rows[1]!.className).toContain("row--selected");
+    expect(rows[0]!.className).not.toContain("row--selected");
+
+    fireEvent.keyDown(rows[1]!, { key: "ArrowUp" });
+    await waitFor(() => expect(onSelectProject).toHaveBeenLastCalledWith("proj-1"));
+    expect(document.activeElement).toBe(rows[0]);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+  });
+
+  it("带 activeProjectId 与 initialTab 进入时直达该项目对应子页签", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} activeProjectId="proj-1" initialTab="bots" />);
+
+    await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+    expect(client.listBots).toHaveBeenCalledWith("proj-1");
+    const subTabs = await screen.findByRole("group", { name: "项目子视图" });
+    expect(
+      within(subTabs).getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    await waitFor(() =>
+      expect(within(screen.getByLabelText("Bot 成员")).getByText("实现 Bot")).toBeTruthy(),
+    );
+    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
+    expect(screen.queryByLabelText("仓库绑定")).toBeNull();
+  });
+
+  it("仓库绑定里点节点芯片滑出节点速览抽屉，可就地发起观测检查并刷新", async () => {
+    const client = makeClient({
+      listNodeCapabilities: vi.fn(async () => [capability]),
+      nodeCheck: vi.fn(async () => ({
+        check: capability,
+        trusted: true,
+        identity_state: "confirmed",
+      })),
+    });
+    render(<ProjectsPage client={client} activeProjectId="proj-1" initialTab="bindings" />);
+
+    await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
+    const bindingSection = screen.getByLabelText("仓库绑定");
+    await waitFor(() => expect(within(bindingSection).getByText("本机")).toBeTruthy());
+
+    const nodeChip = within(bindingSection)
+      .getAllByRole("button", { name: /节点.*本机/ })
+      .find((button) => button.className.includes("entity-chip"))!;
+    fireEvent.click(nodeChip);
+
+    const drawer = await screen.findByRole("dialog", { name: "节点速览" });
+    await waitFor(() => expect(within(drawer).getByText("本机")).toBeTruthy());
+    expect(client.listNodeCapabilities).toHaveBeenCalledWith("node-1");
+    await waitFor(() => expect(within(drawer).getByText("cap-1")).toBeTruthy());
+    expect(within(drawer).getByText("1 / 1 可用")).toBeTruthy();
+
+    const bindingsBefore = callsOf(client.listBindings).length;
+    fireEvent.click(within(drawer).getByRole("button", { name: "发起观测检查" }));
+    await waitFor(() => expect(client.nodeCheck).toHaveBeenCalledWith("node-1", { mode: "probe" }));
+    // 观测后速览重新读取，同时通知外层刷新（项目详情重新读绑定）。
+    await waitFor(() => expect(callsOf(client.listBindings).length).toBeGreaterThan(bindingsBefore));
+    await waitFor(() => expect(within(drawer).getByText(/已发起观测检查/)).toBeTruthy());
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "关闭" }));
+    expect(screen.queryByRole("dialog", { name: "节点速览" })).toBeNull();
+
+    // 仓库芯片同样能滑出逻辑仓库速览。
+    const repoChip = within(bindingSection)
+      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
+      .find((button) => button.className.includes("entity-chip"))!;
+    fireEvent.click(repoChip);
+    const repoDrawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    await waitFor(() => expect(within(repoDrawer).getByText("luwu-core")).toBeTruthy());
+    expect(within(repoDrawer).getByText("repo-1")).toBeTruthy();
+  });
+
+  it("项目详情的关键标识都带一键复制，复制内容与显示一致", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient({
+      listBindings: vi.fn(async () => [binding({ observed_head: "abc123def456" })]),
+    });
+
+    await withClipboard({ writeText }, async () => {
+      render(<ProjectsPage client={client} />);
+      await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+      await openFirstProject();
+      await waitFor(() => expect(screen.getAllByText("luwu-core").length).toBeGreaterThan(0));
+
+      fireEvent.click(screen.getByRole("button", { name: "复制项目 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("proj-1");
+
+      fireEvent.click(screen.getByRole("button", { name: "复制仓库 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("repo-1");
+      fireEvent.click(screen.getByRole("button", { name: "复制默认基线" }));
+      expect(writeText).toHaveBeenLastCalledWith("0123456789abcdef0123456789abcdef01234567");
+
+      fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+      await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "复制绑定路径" }));
+      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu/core");
+      fireEvent.click(screen.getByRole("button", { name: "复制观测 HEAD" }));
+      expect(writeText).toHaveBeenLastCalledWith("abc123def456");
+      // 绑定里的仓库 / 节点芯片各带一枚复制按钮（EntityChip 自带）。
+      fireEvent.click(screen.getByRole("button", { name: "复制 luwu-core ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("repo-1");
+      fireEvent.click(screen.getByRole("button", { name: "复制 本机 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("node-1");
+
+      fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+      await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "复制 Bot ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("bot-1");
+    });
   });
 });
