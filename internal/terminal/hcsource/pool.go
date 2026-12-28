@@ -46,6 +46,25 @@ type PoolOptions struct {
 	// node can be dialled at all: this package implements no connection of its
 	// own, and a test injects an in-memory one.
 	Open Opener
+	// Dynamic, when set, is consulted for the nodes the static map cannot
+	// answer for: a node registered while the service runs is reachable through
+	// this pool without a restart, and one that was never registered is still
+	// unreachable.
+	Dynamic Resolver
+}
+
+// Resolver is how a pool learns about nodes that are not in a static map: the
+// managed connections an operator registered, which exist only at runtime.
+//
+// Both methods are asked on every call, never cached: a registration that lands
+// after the pool was built is reachable at once, and a forgotten one is not
+// reachable at all.
+type Resolver interface {
+	// Ref returns the connection reference a node is reachable through right
+	// now.
+	Ref(node runtime.NodeID) (string, bool)
+	// Nodes returns every node it binds right now.
+	Nodes() []runtime.NodeID
 }
 
 // Pool holds at most one live connection per node and reuses it.
@@ -80,27 +99,60 @@ func NewPool(opts PoolOptions) *Pool {
 // Bound reports whether a node has a pre-authorised entry point. A node without
 // one is unreachable, and saying so is not a failed connection: nothing was ever
 // authorised there.
+//
+// A node registered while the service runs has one the moment it is registered:
+// the resolver is asked on every call, so a binding made after this pool was
+// built counts exactly like one that was in the configuration.
 func (p *Pool) Bound(node runtime.NodeID) bool {
 	if p == nil {
 		return false
 	}
-	ref, ok := p.opt.Refs[node]
-	return ok && ref != ""
+	_, ok := p.refFor(node)
+	return ok
 }
 
-// Nodes returns the bound nodes, ordered by id.
+// Nodes returns the bound nodes, ordered by id: the static bindings plus
+// whatever the resolver binds right now.
 func (p *Pool) Nodes() []runtime.NodeID {
 	if p == nil {
 		return nil
 	}
+	seen := map[runtime.NodeID]struct{}{}
 	out := make([]runtime.NodeID, 0, len(p.opt.Refs))
 	for node, ref := range p.opt.Refs {
-		if ref != "" {
+		if ref == "" {
+			continue
+		}
+		seen[node] = struct{}{}
+		out = append(out, node)
+	}
+	if p.opt.Dynamic != nil {
+		for _, node := range p.opt.Dynamic.Nodes() {
+			if _, ok := seen[node]; ok || node == "" {
+				continue
+			}
+			seen[node] = struct{}{}
 			out = append(out, node)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
+}
+
+// refFor returns the connection reference one node is reachable through: the
+// static binding first, then whatever the resolver binds right now. The static
+// map wins where both could answer, so a configuration an operator wrote is
+// never quietly replaced by a registration.
+func (p *Pool) refFor(node runtime.NodeID) (string, bool) {
+	if ref, ok := p.opt.Refs[node]; ok && ref != "" {
+		return ref, true
+	}
+	if p.opt.Dynamic != nil {
+		if ref, ok := p.opt.Dynamic.Ref(node); ok && ref != "" {
+			return ref, true
+		}
+	}
+	return "", false
 }
 
 // Dial returns the connection of one node, opening it when there is none.
@@ -110,8 +162,8 @@ func (p *Pool) Nodes() []runtime.NodeID {
 // process. A connection that was dropped is opened again; the one that was
 // dropped is never reused.
 func (p *Pool) Dial(ctx context.Context, node runtime.NodeID) (*hc0123.Client, error) {
-	ref, ok := p.opt.Refs[node]
-	if !ok || ref == "" {
+	ref, ok := p.refFor(node)
+	if !ok {
 		return nil, unreachableNode(node, "没有已预授权的入口")
 	}
 	if p.opt.Open == nil {

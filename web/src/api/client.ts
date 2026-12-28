@@ -272,6 +272,123 @@ export type NodeCheckResult = {
   note?: string;
 };
 
+// --------------------------------------------------- 托管接入与分发（#60）
+
+/**
+ * 托管接入的软件包项：服务端可能给出裸名字符串，也可能带描述的对象；
+ * 前端只取名字，其余字段不参与判断（normalizePackages 归一）。
+ */
+export type ManagedPackageView =
+  | string
+  | { name?: string; package?: string; id?: string; label?: string; description?: string };
+
+/** 已托管节点的连接画像：字段原样来自服务端，界面不改写。 */
+export type ManagedNodeProfileView = {
+  node_id: string;
+  host: string;
+  port: number;
+  user: string;
+  credential_ref: string;
+  host_key: string;
+};
+
+/** 一次装配 / 分发任务里的单步事实。 */
+export type ProvisionStepView = {
+  name: string;
+  state: string;
+  detail?: string;
+};
+
+/**
+ * 装配与分发共用的任务。`kind` 是后端迁移定义里的任务种类
+ * （node_provision / repo_distribution）；`type` 是老字段名，两者都按原样显示。
+ *
+ * `state` 与 `steps[].state` 都是服务端给的字面值
+ * （queued / running / succeeded / failed / cancelled / unknown），界面只做展示映射，
+ * 不认识或 unknown 就显示「状态未知」并给出核对路径，绝不推断成完成。
+ */
+export type ProvisionJobView = {
+  id: string;
+  node_id: string;
+  state: string;
+  steps: ProvisionStepView[];
+  kind?: string;
+  type?: string;
+  error?: string | null;
+  head?: string | null;
+  dirty?: boolean | null;
+  binding_id?: string | null;
+  created_at?: number;
+};
+
+/**
+ * GET /managed-nodes 的读模型。`enabled` 只有服务端明确给出 true 时才算启用：
+ * 老服务没有这个接口或返回 false 时，页面保持纯手工登记的旧行为。
+ */
+export type ManagedNodesView = {
+  enabled: boolean;
+  profiles: ManagedNodeProfileView[];
+  jobs: ProvisionJobView[];
+  packages: string[];
+};
+
+/** 首次扫描的结果：主机公钥与它的指纹，必须带外核对后才能继续。 */
+export type ManagedNodeScanResult = {
+  host_key: string;
+  fingerprint: string;
+};
+
+/** 扫描入参：只带凭据引用，界面从不读取或发送密钥内容。 */
+export type ManagedScanInput = {
+  host: string;
+  port: number;
+  user: string;
+  credential_ref: string;
+};
+
+export type NodeProvisionInput = ManagedScanInput & {
+  host_key: string;
+  packages: string[];
+};
+
+export type DistributionInput = {
+  node_id: string;
+  repo_id: string;
+  path: string;
+  remote: string;
+  ref: string;
+  credential_ref: string;
+};
+
+/** normalizeProvisionJob 只补齐类型，不改写服务端给出的状态与步骤。 */
+export function normalizeProvisionJob(raw: ProvisionJobView): ProvisionJobView {
+  const rawSteps = Array.isArray(raw?.steps) ? raw.steps : [];
+  return {
+    ...raw,
+    id: raw?.id ?? "",
+    node_id: raw?.node_id ?? "",
+    state: raw?.state ?? "",
+    steps: rawSteps.map((step) => ({
+      name: step?.name ?? "",
+      state: step?.state ?? "",
+      ...(step?.detail === undefined ? {} : { detail: step.detail }),
+    })),
+  };
+}
+
+/** normalizePackages 把服务端给出的软件包项归一成去重后的名字列表。 */
+export function normalizePackages(raw: ManagedPackageView[] | undefined): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const name =
+      typeof item === "string" ? item : item?.name ?? item?.package ?? item?.id ?? item?.label ?? "";
+    const trimmed = typeof name === "string" ? name.trim() : "";
+    if (trimmed !== "" && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
 // ------------------------------------------------------------- 绑定与 Bot
 
 export type BindingView = {
@@ -963,6 +1080,94 @@ export class LuWuClient {
       `/api/v1/nodes/${encodeURIComponent(nodeId)}/capabilities`,
     );
     return data.capabilities ?? [];
+  }
+
+  // --------------------------------------------------------- 托管接入与分发
+
+  /**
+   * managedNodes 读托管接入的当前状态。只有服务端明确回 enabled: true 才算启用；
+   * 缺字段或读不到时都按未启用处理，页面保持纯手工登记的旧行为。
+   */
+  async getManagedNodes(): Promise<ManagedNodesView> {
+    const data = await this.request<{
+      enabled?: boolean;
+      profiles?: ManagedNodeProfileView[];
+      jobs?: ProvisionJobView[];
+      packages?: ManagedPackageView[];
+    }>("GET", "/api/v1/managed-nodes");
+    return {
+      enabled: data.enabled === true,
+      profiles: Array.isArray(data.profiles) ? data.profiles : [],
+      jobs: (Array.isArray(data.jobs) ? data.jobs : []).map(normalizeProvisionJob),
+      packages: normalizePackages(data.packages),
+    };
+  }
+
+  /**
+   * scanManagedNode 让中央服务连一次目标主机并取回主机公钥与指纹。
+   * 这里只发送凭据引用，界面从不读取、也不发送任何私钥内容。
+   */
+  async scanManagedNode(input: ManagedScanInput): Promise<ManagedNodeScanResult> {
+    const data = await this.request<{ host_key?: string; fingerprint?: string }>(
+      "POST",
+      "/api/v1/managed-nodes/scan",
+      input,
+    );
+    return { host_key: data.host_key ?? "", fingerprint: data.fingerprint ?? "" };
+  }
+
+  /** provisionNode 对已有节点发起受管软件装配；节点必须已经登记过根目录与端点。 */
+  async provisionNode(nodeId: string, input: NodeProvisionInput): Promise<ProvisionJobView> {
+    const data = await this.request<{ job: ProvisionJobView }>(
+      "POST",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/provision`,
+      input,
+    );
+    return normalizeProvisionJob(data.job);
+  }
+
+  /** distributeRepository 把一个逻辑仓库分发到节点上，形成待人工确认的绑定。 */
+  async distributeRepository(projectId: string, input: DistributionInput): Promise<ProvisionJobView> {
+    const data = await this.request<{ job: ProvisionJobView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/distributions`,
+      input,
+    );
+    return normalizeProvisionJob(data.job);
+  }
+
+  /** getProvisionJob 轮询装配 / 分发任务的当前状态与步骤日志。 */
+  async getProvisionJob(jobId: string): Promise<ProvisionJobView> {
+    const data = await this.request<{ job: ProvisionJobView }>(
+      "GET",
+      `/api/v1/provision-jobs/${encodeURIComponent(jobId)}`,
+    );
+    return normalizeProvisionJob(data.job);
+  }
+
+  /**
+   * cancelProvisionJob 请求取消一个任务。请求回执不等于远端已停手，界面仍按服务端
+   * 返回的状态显示；响应里没带任务时就再读一次，不自行推断结果。
+   */
+  async cancelProvisionJob(jobId: string): Promise<ProvisionJobView> {
+    const data = await this.request<{ job?: ProvisionJobView }>(
+      "POST",
+      `/api/v1/provision-jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+    );
+    if (data?.job) return normalizeProvisionJob(data.job);
+    return this.getProvisionJob(jobId);
+  }
+
+  /** retryProvisionJob 请求重试一个已结束的任务；重试由服务端决定，不覆盖原任务记录。 */
+  async retryProvisionJob(jobId: string): Promise<ProvisionJobView> {
+    const data = await this.request<{ job?: ProvisionJobView }>(
+      "POST",
+      `/api/v1/provision-jobs/${encodeURIComponent(jobId)}/retry`,
+      {},
+    );
+    if (data?.job) return normalizeProvisionJob(data.job);
+    return this.getProvisionJob(jobId);
   }
 
   // ------------------------------------------------------------- 绑定与 Bot

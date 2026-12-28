@@ -139,6 +139,18 @@ func (s *Server) routes(rt *router) {
 	// Recovery mode exit.
 	rt.handle("POST /api/v1/control/activation", s.handleActivate)
 
+	// Managed nodes: the connection a person registered, the assembly of a
+	// blank node and the distribution of a project repository. They sit after
+	// everything they can block: a distribution leaves a pending binding, and a
+	// finished job never confirms one.
+	rt.handle("GET /api/v1/managed-nodes", s.handleManagedNodes)
+	rt.handle("POST /api/v1/managed-nodes/scan", s.handleManagedNodeScan)
+	rt.handle("POST /api/v1/nodes/{id}/provision", s.handleNodeProvision)
+	rt.handle("POST /api/v1/projects/{id}/distributions", s.handleProjectDistribution)
+	rt.handle("GET /api/v1/provision-jobs/{id}", s.handleGetProvisionJob)
+	rt.handle("POST /api/v1/provision-jobs/{id}/cancel", s.handleCancelProvisionJob)
+	rt.handle("POST /api/v1/provision-jobs/{id}/retry", s.handleRetryProvisionJob)
+
 	// Anything else under the API prefix gets the unified error envelope.
 	rt.mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, newError(http.StatusNotFound, CodeNotFound, "接口不存在"))

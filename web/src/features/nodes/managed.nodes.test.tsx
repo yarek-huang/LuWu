@@ -1,0 +1,539 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import type {
+  CapabilityView,
+  LuWuClient,
+  ManagedNodesView,
+  NodeView,
+  ProvisionJobView,
+} from "../../api/client";
+import { NodesPage } from "./NodesPage";
+
+const node = (over: Partial<NodeView> = {}): NodeView => ({
+  id: "node-1",
+  workspace_id: "ws-1",
+  display_name: "本机",
+  identity_state: "unverified",
+  os: "linux",
+  allowed_root: "/srv/luwu",
+  trusted_capability_snapshot_id: null,
+  revision: 2,
+  created_at: Date.UTC(2026, 2, 1, 12, 0, 0),
+  updated_at: Date.UTC(2026, 2, 1, 12, 0, 0),
+  endpoints: [{ id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "pending", revision: 1 }],
+  ...over,
+});
+
+const capability = (over: Partial<CapabilityView> = {}): CapabilityView => ({
+  id: "cap-1",
+  node_id: "node-1",
+  source: "node_observed",
+  trusted: true,
+  connection_ref: "unix:///run/luwu.sock",
+  connection_epoch: "epoch-1",
+  generation: 7,
+  version: "0.4.0",
+  decision: "available",
+  result: "ok",
+  schema_matches: true,
+  missing: [],
+  degradations: [],
+  tools: [{ name: "codex", version: "1.2", available: true }],
+  observed_at: Date.UTC(2026, 2, 1, 12, 5, 0),
+  recorded_at: Date.UTC(2026, 2, 1, 12, 5, 0),
+  ...over,
+});
+
+const job = (over: Partial<ProvisionJobView> = {}): ProvisionJobView => ({
+  id: "job-1",
+  node_id: "node-2",
+  state: "running",
+  kind: "node_provision",
+  steps: [
+    { name: "connect", state: "running", detail: "正在用凭据引用连接目标主机" },
+    { name: "install", state: "pending" },
+  ],
+  created_at: Date.UTC(2026, 2, 1, 12, 0, 0),
+  ...over,
+});
+
+function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
+  const client = {
+    listNodes: vi.fn(async () => [node()]),
+    createNode: vi.fn(async () => node({ id: "node-2", display_name: "远端机", revision: 1 })),
+    addNodeEndpoint: vi.fn(async () => ({
+      id: "ep-2",
+      connection_ref: "tcp://10.0.0.2:7000",
+      state: "pending",
+      revision: 1,
+    })),
+    nodeCheck: vi.fn(async () => ({
+      check: capability(),
+      trusted: true,
+      identity_state: "confirmed",
+    })),
+    listNodeCapabilities: vi.fn(async () => [capability()]),
+    getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+      enabled: true,
+      profiles: [],
+      jobs: [],
+      packages: ["hc", "git", "codex"],
+    })),
+    scanManagedNode: vi.fn(async () => ({
+      host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+      fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+    })),
+    provisionNode: vi.fn(async () => job()),
+    getProvisionJob: vi.fn(async () => job({ state: "succeeded" })),
+    cancelProvisionJob: vi.fn(async () => job({ state: "cancelled" })),
+    retryProvisionJob: vi.fn(async () => job({ id: "job-2", state: "queued" })),
+    ...overrides,
+  } as unknown as LuWuClient;
+  return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
+}
+
+/** openManagedDrawer 打开托管接入抽屉。 */
+async function openManagedDrawer() {
+  fireEvent.click(screen.getByRole("button", { name: /托管接入节点/ }));
+  return screen.getByRole("dialog", { name: "托管接入节点" });
+}
+
+/** fillConnect 填好四个连接字段，但不扫描。 */
+function fillConnect(
+  drawer: HTMLElement,
+  values: { host?: string; port?: string; user?: string; credential?: string } = {},
+) {
+  fireEvent.change(within(drawer).getByLabelText("SSH 主机"), {
+    target: { value: values.host ?? "10.0.0.2" },
+  });
+  fireEvent.change(within(drawer).getByLabelText("SSH 端口"), {
+    target: { value: values.port ?? "22" },
+  });
+  fireEvent.change(within(drawer).getByLabelText("SSH 用户"), {
+    target: { value: values.user ?? "ubuntu" },
+  });
+  fireEvent.change(within(drawer).getByLabelText("凭据引用"), {
+    target: { value: values.credential ?? "agent:default" },
+  });
+}
+
+/** scanAndVerify 走完扫描与带外核对勾选。 */
+async function scanAndVerify(drawer: HTMLElement) {
+  fillConnect(drawer);
+  fireEvent.click(within(drawer).getByRole("button", { name: /扫描主机公钥/ }));
+  const section = await within(drawer).findByLabelText("主机公钥指纹");
+  fireEvent.click(within(section).getByLabelText("我已带外核对指纹"));
+  return section;
+}
+
+describe("节点页：未启用托管接入时保持原样", () => {
+  it("服务端明确 enabled=false 时不出现托管入口，手工登记一行都不变", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async () => ({
+        enabled: false,
+        profiles: [],
+        jobs: [],
+        packages: [],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await waitFor(() => expect(client.getManagedNodes).toHaveBeenCalled());
+
+    expect(screen.queryByRole("button", { name: /托管接入节点/ })).toBeNull();
+    expect(screen.queryByLabelText("托管接入")).toBeNull();
+    expect(screen.getByText(/节点按人工登记：服务不会扫描、探测或安装任何东西/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /登记节点/ })).toBeTruthy();
+  });
+
+  it("读不到托管状态（请求失败或旧服务没有这个接口）时也不出现托管入口", async () => {
+    const failing = makeClient({
+      getManagedNodes: vi.fn(async () => {
+        throw new Error("404 not found");
+      }),
+    });
+    const { unmount } = render(<NodesPage client={failing} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /托管接入节点/ })).toBeNull();
+    expect(screen.queryByLabelText("托管接入")).toBeNull();
+    unmount();
+
+    // 旧客户端根本没有 getManagedNodes：连请求都不会发。
+    const legacy = {
+      listNodes: vi.fn(async () => [node()]),
+      createNode: vi.fn(),
+      addNodeEndpoint: vi.fn(),
+      nodeCheck: vi.fn(),
+      listNodeCapabilities: vi.fn(async () => []),
+    } as unknown as LuWuClient;
+    render(<NodesPage client={legacy} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: /托管接入节点/ })).toBeNull();
+  });
+});
+
+describe("节点页：托管接入（显式启用）", () => {
+  it("扫描展示主机公钥指纹，未勾选带外核对就不能装配；装配新建节点并显示步骤状态", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    let drawer = await openManagedDrawer();
+    fillConnect(drawer, { host: "10.0.0.2", port: "2222", user: "ubuntu" });
+    fireEvent.click(within(drawer).getByRole("button", { name: /扫描主机公钥/ }));
+
+    await waitFor(() =>
+      expect(client.scanManagedNode).toHaveBeenCalledWith({
+        host: "10.0.0.2",
+        port: 2222,
+        user: "ubuntu",
+        credential_ref: "agent:default",
+      }),
+    );
+
+    const fingerprint = await within(drawer).findByLabelText("主机公钥指纹");
+    expect(fingerprint.textContent).toContain("SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG");
+    expect(fingerprint.textContent).toContain("带外核对");
+
+    // 扫描到了不等于核对过了：没勾选之前装配段与装配按钮都不出现。
+    expect(within(drawer).queryByRole("button", { name: "装配" })).toBeNull();
+    fireEvent.click(within(fingerprint).getByLabelText("我已带外核对指纹"));
+
+    const provisionSection = await within(drawer).findByLabelText("装配受管软件");
+    expect((within(provisionSection).getByLabelText("连接地址") as HTMLInputElement).value).toBe(
+      "ssh://ubuntu@10.0.0.2:2222",
+    );
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    await waitFor(() =>
+      expect(client.createNode).toHaveBeenCalledWith({
+        display_name: "远端机",
+        allowed_root: "/srv/luwu",
+        os: "linux",
+        connection_ref: "ssh://ubuntu@10.0.0.2:2222",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.provisionNode).toHaveBeenCalledWith("node-2", {
+        host: "10.0.0.2",
+        port: 2222,
+        user: "ubuntu",
+        credential_ref: "agent:default",
+        host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+        packages: ["hc", "git", "codex"],
+      }),
+    );
+
+    const panel = await screen.findByRole("region", { name: "装配步骤日志" });
+    // 任务本身与进行中的那一步都写着「进行中」。
+    expect(within(panel).getAllByText("进行中")).toHaveLength(2);
+    expect(within(panel).getByText("connect")).toBeTruthy();
+    expect(within(panel).getByText("正在用凭据引用连接目标主机")).toBeTruthy();
+    expect(within(panel).getByText("待开始")).toBeTruthy();
+  });
+
+  it("连接信息一改，上一次扫描就作废，必须重新扫描并核对", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    expect(within(drawer).getByLabelText("装配受管软件")).toBeTruthy();
+
+    fireEvent.change(within(drawer).getByLabelText("SSH 主机"), {
+      target: { value: "10.0.0.9" },
+    });
+    expect(within(drawer).queryByLabelText("主机公钥指纹")).toBeNull();
+    expect(within(drawer).queryByLabelText("装配受管软件")).toBeNull();
+    expect(within(drawer).queryByRole("button", { name: "装配" })).toBeNull();
+  });
+
+  it("装配现有节点复用已登记节点：不新建节点，只对选中的节点发起装配", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+
+    fireEvent.click(
+      within(within(drawer).getByLabelText("装配受管软件")).getByRole("button", {
+        name: "装配现有节点",
+      }),
+    );
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+    fireEvent.change(within(provisionSection).getByLabelText("装配到已有节点"), {
+      target: { value: "node-1" },
+    });
+    // 选中节点后展示它已登记的根目录与第一个连接地址，让人知道装配会落到哪里。
+    expect(provisionSection.textContent).toContain("/srv/luwu");
+    expect(provisionSection.textContent).toContain("unix:///run/luwu.sock");
+
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    await waitFor(() =>
+      expect(client.provisionNode).toHaveBeenCalledWith("node-1", {
+        host: "10.0.0.2",
+        port: 22,
+        user: "ubuntu",
+        credential_ref: "agent:default",
+        host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+        packages: ["hc", "git", "codex"],
+      }),
+    );
+    expect(client.createNode).not.toHaveBeenCalled();
+  });
+
+  it("一个受管软件都不选就不能装配，提交时只带勾选的项目", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+
+    // 默认全选三项；全部取消后装配按钮锁住。
+    fireEvent.click(within(provisionSection).getByLabelText("hc（主机控制器）"));
+    fireEvent.click(within(provisionSection).getByLabelText("git（版本控制）"));
+    fireEvent.click(within(provisionSection).getByLabelText("codex（编码程序）"));
+    const assemble = within(provisionSection).getByRole("button", { name: "装配" });
+    expect((assemble as HTMLButtonElement).disabled).toBe(true);
+    expect(provisionSection.textContent).toContain("还没有选择任何受管软件");
+
+    // 只勾回 git：提交时只带这一项。
+    fireEvent.click(within(provisionSection).getByLabelText("git（版本控制）"));
+    expect((assemble as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(assemble);
+    await waitFor(() =>
+      expect(client.provisionNode).toHaveBeenCalledWith("node-2", expect.objectContaining({ packages: ["git"] })),
+    );
+  });
+
+  it("连接表单只收凭据引用：四个字段里没有装私钥正文的地方，说明也写明不粘贴", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    // 连接信息只有主机、端口、用户与凭据引用四个输入框，没有私钥文本框。
+    expect(within(drawer).getAllByRole("textbox")).toHaveLength(4);
+    expect(drawer.textContent).toContain("不要粘贴私钥");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "凭据引用填写说明" }));
+    const tip = await screen.findByRole("region", { name: "凭据引用填写说明" });
+    expect(tip.textContent).toContain("绝不粘贴私钥正文");
+    expect(tip.textContent).toContain("agent:default");
+
+    // 扫描请求里只有连接信息与凭据引用，没有任何其它字段。
+    fillConnect(drawer, { credential: "agent:default" });
+    fireEvent.click(within(drawer).getByRole("button", { name: /扫描主机公钥/ }));
+    await waitFor(() =>
+      expect(client.scanManagedNode).toHaveBeenCalledWith({
+        host: "10.0.0.2",
+        port: 22,
+        user: "ubuntu",
+        credential_ref: "agent:default",
+      }),
+    );
+  });
+
+  it("任务在跑时可以取消；失败与取消之后可以重试，重试只发空对象", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    const panel = await screen.findByRole("region", { name: "装配步骤日志" });
+    fireEvent.click(within(panel).getByRole("button", { name: "取消装配" }));
+    await waitFor(() => expect(client.cancelProvisionJob).toHaveBeenCalledWith("job-1"));
+
+    // 服务端回的是「已取消」：这时才出现重试。
+    await waitFor(() =>
+      expect(within(screen.getByRole("region", { name: "装配步骤日志" })).getByText("已取消")).toBeTruthy(),
+    );
+    fireEvent.click(
+      within(screen.getByRole("region", { name: "装配步骤日志" })).getByRole("button", { name: /重试装配/ }),
+    );
+    await waitFor(() => expect(client.retryProvisionJob).toHaveBeenCalledWith("job-1"));
+  });
+
+  it("任务状态未知时给出核对路径，不显示成完成也不自动重试", async () => {
+    const client = makeClient({
+      provisionNode: vi.fn(async () => job({ state: "unknown", steps: [] })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    const panel = await screen.findByRole("region", { name: "装配步骤日志" });
+    expect(within(panel).getByText("状态未知，需要核对")).toBeTruthy();
+    expect(within(panel).queryByRole("button", { name: /重试装配/ })).toBeNull();
+    expect(within(panel).queryByText("已完成")).toBeNull();
+
+    fireEvent.click(within(panel).getByRole("button", { name: /重新核对状态/ }));
+    await waitFor(() => expect(client.getProvisionJob).toHaveBeenCalledWith("job-1"));
+  });
+
+  it("认证被阻塞时说清楚下一步，不自动重试", async () => {
+    const client = makeClient({
+      provisionNode: vi.fn(async () =>
+        job({
+          state: "failed",
+          error: "ssh: handshake failed: Permission denied (publickey)",
+          steps: [{ name: "connect", state: "failed", detail: "Permission denied (publickey)" }],
+        }),
+      ),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    const blocked = await screen.findByLabelText("认证被阻塞");
+    expect(blocked.textContent).toContain("authorized_keys");
+    expect(client.retryProvisionJob).not.toHaveBeenCalled();
+    expect(client.provisionNode).toHaveBeenCalledTimes(1);
+  });
+
+  it("已托管的连接画像与任务记录来自服务端，可直接取消或重试", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async () => ({
+        enabled: true,
+        profiles: [
+          {
+            node_id: "node-1",
+            host: "10.0.0.2",
+            port: 22,
+            user: "ubuntu",
+            credential_ref: "agent:default",
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+          },
+        ],
+        jobs: [job({ id: "job-9", state: "failed", error: "远端装配失败", steps: [] })],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getAllByText("本机").length).toBeGreaterThan(0));
+
+    const managed = await screen.findByLabelText("托管接入");
+    const row = within(managed).getByText("已托管").closest("li")!;
+    expect(row.textContent).toContain("10.0.0.2:22");
+    expect(row.textContent).toContain("ubuntu");
+    expect(row.textContent).toContain("agent:default");
+    expect(within(managed).getByText("远端装配失败")).toBeTruthy();
+
+    fireEvent.click(within(managed).getByRole("button", { name: /重试装配/ }));
+    await waitFor(() => expect(client.retryProvisionJob).toHaveBeenCalledWith("job-9"));
+
+    // 从画像点「重新装配」会把连接信息带进抽屉，不用从头再填。
+    fireEvent.click(within(managed).getByRole("button", { name: "重新装配" }));
+    const drawer = screen.getByRole("dialog", { name: "托管接入节点" });
+    expect((within(drawer).getByLabelText("SSH 主机") as HTMLInputElement).value).toBe("10.0.0.2");
+    expect((within(drawer).getByLabelText("SSH 用户") as HTMLInputElement).value).toBe("ubuntu");
+    // 带进来的连接信息仍需重新扫描并带外核对，界面不会沿用上一次的信任。
+    expect(within(drawer).queryByLabelText("主机公钥指纹")).toBeNull();
+    expect(within(drawer).queryByRole("button", { name: "装配" })).toBeNull();
+  });
+
+  it("状态未知的作业占着节点锁：先核对，再显式勾选第二道确认才允许结束，且不给重试", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async () => ({
+        enabled: true,
+        profiles: [],
+        jobs: [job({ id: "job-7", state: "unknown", steps: [] })],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const managed = await screen.findByLabelText("托管接入");
+    const panel = within(managed).getByRole("region", { name: "托管任务 job-7" });
+    expect(within(panel).getByText("状态未知，需要核对")).toBeTruthy();
+    expect(panel.textContent).toContain("作业锁");
+    // 未知作业没有「重试装配」这条捷径。
+    expect(within(panel).queryByRole("button", { name: /重试装配/ })).toBeNull();
+
+    const resolve = within(panel).getByRole("button", {
+      name: "已核对，结束此作业",
+    }) as HTMLButtonElement;
+    expect(resolve.disabled).toBe(true);
+    fireEvent.click(within(panel).getByLabelText("我已在目标节点上核对过实际结果"));
+    expect(resolve.disabled).toBe(false);
+    fireEvent.click(resolve);
+
+    await waitFor(() => expect(client.cancelProvisionJob).toHaveBeenCalledWith("job-7"));
+    expect(client.retryProvisionJob).not.toHaveBeenCalled();
+  });
+
+  it("装配进行中遇到未知状态：抽屉里也只给核对与结束，不给重试", async () => {
+    const client = makeClient({
+      provisionNode: vi.fn(async () => job({ state: "unknown", steps: [] })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const drawer = await openManagedDrawer();
+    await scanAndVerify(drawer);
+    const provisionSection = within(drawer).getByLabelText("装配受管软件");
+    fireEvent.change(within(provisionSection).getByLabelText("节点显示名"), {
+      target: { value: "远端机" },
+    });
+    fireEvent.change(within(provisionSection).getByLabelText("允许的根目录"), {
+      target: { value: "/srv/luwu" },
+    });
+    fireEvent.click(within(provisionSection).getByRole("button", { name: "装配" }));
+
+    const panel = await screen.findByRole("region", { name: "装配步骤日志" });
+    expect(within(panel).queryByRole("button", { name: /重试装配/ })).toBeNull();
+    fireEvent.click(within(panel).getByLabelText("我已在目标节点上核对过实际结果"));
+    fireEvent.click(within(panel).getByRole("button", { name: "已核对，结束此作业" }));
+    await waitFor(() => expect(client.cancelProvisionJob).toHaveBeenCalledWith("job-1"));
+  });
+});

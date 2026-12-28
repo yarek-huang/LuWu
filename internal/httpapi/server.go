@@ -21,6 +21,7 @@ import (
 
 	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
+	"github.com/yarek-huang/LuWu/internal/provision"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 	"github.com/yarek-huang/LuWu/internal/terminal"
 )
@@ -77,6 +78,11 @@ type Deps struct {
 	// Terminals is the browser terminal bridge. Left nil, every terminal
 	// endpoint is refused: this build has no terminal source wired in.
 	Terminals *terminal.Bridge
+	// Provision is the managed node provisioning service. Left nil, or built
+	// over no managed connection layer, GET /managed-nodes answers
+	// enabled:false and every scan, assembly or distribution endpoint answers
+	// 503: nothing is scanned, registered or installed.
+	Provision *provision.Service
 	// AllowedHosts are extra Host values accepted besides loopback names.
 	AllowedHosts []string
 	// AllowedOrigins are extra exact Origin values accepted besides the

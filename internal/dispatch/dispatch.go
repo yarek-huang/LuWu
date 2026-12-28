@@ -105,6 +105,14 @@ type Options struct {
 	// 它必须存在：回执丢失时对端的响应永远不来，没有时限的调用会把整个派发
 	// 卡在“已经发出、结果不明”这一格上，既拿不到 unknown，也无法核对。
 	SendTimeout time.Duration
+	// Workspaces 是节点侧工作树动作的入口。非空时，建立工作树与读残留改动都
+	// 由节点去做，控制服务这一侧不碰那台机器的文件系统；为空时沿用本地 gitops，
+	// 那是单机部署（控制服务与节点是同一台机器）的情形。
+	//
+	// 这两件事原本由 s.deps.Git 在本地做。一个由远程节点拥有的路径交给本地 git，
+	// 就等于让一次远程操作写到了控制服务这台机器上的同名路径上——所以只要节点
+	// 不是本机，就必须接上这个接口。
+	Workspaces Workspaces
 }
 
 // DefaultSendTimeout 是一次节点调用的默认时限。取值偏长：超时只会得到 unknown，
@@ -691,7 +699,10 @@ func (s *Service) prepare(ctx context.Context, run *sqlite.Run) error {
 		WorktreePath: worktree.CanonicalPath, Branch: worktree.Branch,
 		BaselineOID: worktree.BaselineOID, BaselineAlgorithm: worktree.BaselineAlgorithm,
 	}
-	prepared, evidence, perr := gitops.PrepareWorktree(ctx, s.deps.Git, req)
+	// 工作树落在节点上，不在控制服务这台机器上。接了 Workspaces 就由节点侧去做：
+	// 请求里的路径是一个节点路径，交给本机 git 就可能写到本机的同名目录里。
+	// 没有接口时仍是本机 gitops——单机部署里控制服务与节点是同一台机器。
+	prepared, evidence, perr := s.prepareWorktree(ctx, node.ID, req)
 	note := strings.Join(evidence, "; ")
 
 	if perr != nil {
@@ -738,6 +749,28 @@ func (s *Service) prepare(ctx context.Context, run *sqlite.Run) error {
 		}
 		return nil
 	})
+}
+
+// prepareWorktree 在节点上建立这次尝试的工作树。
+//
+// 接了 Workspaces 就交给它：建立工作树是节点上的写操作，路径也是节点上的路径，
+// 由节点自己用同一份 gitops 规则判定。没接就是单机部署，本机 gitops 直接做。
+func (s *Service) prepareWorktree(ctx context.Context, nodeID string, req gitops.PrepareRequest) (gitops.Prepared, []string, error) {
+	if s.deps.Workspaces != nil {
+		return s.deps.Workspaces.Prepare(ctx, nodeID, req)
+	}
+	return gitops.PrepareWorktree(ctx, s.deps.Git, req)
+}
+
+// residualWrites 读一次尝试工作树的残留改动。
+//
+// 与 prepareWorktree 同理：有 Workspaces 就在节点上读那棵树，控制服务这一侧的
+// 文件系统一个字节都不碰。
+func (s *Service) residualWrites(ctx context.Context, nodeID, path string, at time.Time) (gitops.WorktreeStatus, error) {
+	if s.deps.Workspaces != nil {
+		return s.deps.Workspaces.Residual(ctx, nodeID, path, at)
+	}
+	return gitops.CheckResidualWrites(ctx, s.deps.Git, path, at)
 }
 
 // claimAndSend 取得唯一发送 claim 并最多发送一次。
@@ -1173,8 +1206,12 @@ func (s *Service) observe(ctx context.Context, q sqlite.Querier, run *sqlite.Run
 
 	// Residual writes are checked in this attempt's own worktree. A failure to
 	// check leaves the answer unset, and unset is never clean.
+	//
+	// The worktree is the node's directory, not this machine's: with Workspaces
+	// wired in, the check is the node's own git status. Reading it here instead
+	// would answer a question about a path that only exists on the node.
 	if worktree, werr := s.deps.Store.WorktreeForRun(ctx, q, run.ID); werr == nil {
-		status, serr := gitops.CheckResidualWrites(ctx, s.deps.Git, worktree.CanonicalPath, obs.ObservedAt)
+		status, serr := s.residualWrites(ctx, string(obs.Node), worktree.CanonicalPath, obs.ObservedAt)
 		if serr == nil && status.Checked {
 			obs.ResidualWrites = &runtime.ResidualWrites{
 				Checked: true, Dirty: status.Dirty, Paths: status.Entries,

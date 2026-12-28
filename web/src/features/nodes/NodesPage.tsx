@@ -15,13 +15,24 @@ import {
   type ReactNode,
 } from "react";
 
-import type { CapabilityView, LuWuClient, NodeCheckResult, NodeView } from "../../api/client";
+import type {
+  CapabilityView,
+  LuWuClient,
+  ManagedNodeProfileView,
+  ManagedNodeScanResult,
+  ManagedNodesView,
+  NodeCheckResult,
+  NodeView,
+  ProvisionJobView,
+} from "../../api/client";
 import {
   Alert,
+  CheckField,
   CopyButton,
   Drawer,
   Facts,
   Field,
+  InfoTip,
   ModalDialog,
   SegmentedTabs,
   Select,
@@ -34,6 +45,13 @@ import {
   useAction,
   type InfoContent,
 } from "../ui/controls";
+import {
+  JOB_POLL_MS,
+  ProvisionJobPanel,
+  hasClientMethod,
+  isProvisionJobActive,
+  useProvisionJobPoll,
+} from "../ui/provision";
 import {
   IconAlertTriangle,
   IconCheck,
@@ -115,6 +133,69 @@ const SELF_REPORT_TOOLS_INFO: InfoContent = {
   examples: [{ value: "codex:1.2.0:y" }],
 };
 
+// 托管接入（Issue #60）：只在中央服务明确启用时出现，字段说明同样以「只发引用、
+// 不读密钥、不自动信任」为准。
+const MANAGED_HOST_INFO: InfoContent = {
+  summary: "目标主机的 SSH 地址，只写主机名或 IP，不带协议前缀，端口单独填。",
+  constraints: ["主机名或 IP，不含空白或控制字符"],
+  examples: [
+    { label: "局域网 IP", value: "10.0.0.2" },
+    { label: "主机名", value: "mac-mini.local" },
+  ],
+};
+
+const MANAGED_PORT_INFO: InfoContent = {
+  summary: "SSH 端口，默认 22。",
+  constraints: ["1 到 65535 之间的整数"],
+  examples: [{ value: "22" }],
+};
+
+const MANAGED_USER_INFO: InfoContent = {
+  summary: "用哪个 SSH 用户登录目标主机；装配受管软件就用这个用户的身份。",
+  examples: [
+    { label: "Ubuntu", value: "ubuntu" },
+    { label: "macOS", value: "you" },
+  ],
+};
+
+const MANAGED_CREDENTIAL_INFO: InfoContent = {
+  summary:
+    "凭据引用指向服务端已配置好的外部密钥或 SSH agent。界面只把这段引用原样发给中央服务，不读取、不保存、也不发送任何私钥内容。",
+  constraints: ["只填引用名，绝不粘贴私钥正文", "写法以中央服务实际配置的引用名为准"],
+  examples: [
+    { label: "SSH agent", value: "agent:default" },
+    { label: "外部密钥引用", value: "key:deploy" },
+  ],
+};
+
+const MANAGED_HOST_KEY_INFO: InfoContent = {
+  summary: "首次扫描得到的主机公钥。必须带外核对指纹后才能继续：界面不会替你信任这个公钥。",
+  constraints: ["用本机终端的 ssh-keyscan 或向主机所有者索取指纹后逐字比对"],
+  examples: [{ label: "指纹写法", value: "SHA256:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }],
+};
+
+const MANAGED_TARGET_INFO: InfoContent = {
+  summary:
+    "新建节点会先按手工登记的字段建出节点再装配；装配现有节点则复用该节点已登记的允许根目录与第一个连接地址。",
+};
+
+const MANAGED_VERIFY_INFO: InfoContent = {
+  summary:
+    "只有勾选才允许发起装配。勾选表示你已经用带外渠道独立核对过指纹，而不是因为界面把它显示出来了。",
+};
+
+const MANAGED_CONNECTION_REF_INFO: InfoContent = {
+  summary:
+    "新节点的第一个连接地址，装配会读取它；它与上面填的 SSH 主机、端口、用户和凭据引用一起决定连到哪里。可以改名，只要不与已有节点重复。",
+  constraints: ["不能为空，不超过 200 字符", "不能含空白或控制字符", "同一地址不能共享给两个节点"],
+  examples: [{ label: "SSH", value: "ssh://ubuntu@10.0.0.2:22" }],
+};
+
+const MANAGED_PACKAGE_INFO: InfoContent = {
+  summary: "勾选要在这台主机上装配的受管软件。提交时只带勾选的项目，一个都不选就不能提交。",
+  examples: [{ value: "hc" }, { value: "git" }, { value: "codex" }],
+};
+
 // 版式只用既有设计系统的类，个别排布（工具栏、检查卡栅格、琥珀提示框）就近内联，不改 styles.css。
 const TOOLBAR: CSSProperties = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
 const FORM_STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 12 };
@@ -163,6 +244,10 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   const [registering, setRegistering] = useState(false);
   const [form, setForm] = useState<NodeForm>(() => emptyNodeForm());
   const create = useAction();
+  // 托管接入是显式启用的第二路径：读不到状态、服务端没启用，就整块不出现，
+  // 手工登记的旧流程一行都不变。
+  const [managed, setManaged] = useState<ManagedNodesView | null>(null);
+  const [managedOpen, setManagedOpen] = useState<ManagedOpenTarget | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -174,9 +259,53 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
     }
   }, [client]);
 
+  const loadManaged = useCallback(async () => {
+    if (!hasClientMethod(client, "getManagedNodes")) return;
+    try {
+      setManaged(await client.getManagedNodes());
+    } catch {
+      // 读不到托管状态时保持手工登记界面，不显示托管入口，也不假装启用。
+      setManaged(null);
+    }
+  }, [client]);
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    void loadManaged();
+  }, [loadManaged]);
+
+  // 托管的写动作之后两边都刷新：节点清单与托管状态各自都可能变了。
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refresh(), loadManaged()]);
+  }, [refresh, loadManaged]);
+
+  const managedEnabled = managed?.enabled === true;
+  const managedProfiles = managedEnabled ? managed.profiles : [];
+  const managedJobs = managedEnabled ? managed.jobs : [];
+  const managedJobRunning = managedJobs.some((job) => isProvisionJobActive(job.state));
+
+  // 只有确实有任务在跑时才轮询托管状态，任务结束就停。
+  useEffect(() => {
+    if (!managedEnabled || !managedJobRunning) return;
+    if (!hasClientMethod(client, "getManagedNodes")) return;
+    let stop = false;
+    const timer = window.setInterval(() => {
+      if (stop) return;
+      void loadManaged();
+    }, JOB_POLL_MS);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [client, managedEnabled, managedJobRunning, loadManaged]);
+
+  const openManaged = (target: ManagedOpenTarget = {}) => {
+    setManagedOpen(target);
+  };
+  const closeManaged = () => setManagedOpen(null);
 
   const selected = (nodes ?? []).find((node) => node.id === selectedId) ?? null;
 
@@ -234,7 +363,9 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
         <div>
           <h2 className="page__title">节点</h2>
           <p className="label page__hint">
-            节点按人工登记：服务不会扫描、探测或安装任何东西。连接地址是节点的入口，同一个地址不能共享给两个节点。
+            {managedEnabled
+              ? "手工登记保持原样；托管接入在中央服务启用时可用：先填 SSH 连接信息，扫描主机公钥并带外核对指纹，再装配受管软件。"
+              : "节点按人工登记：服务不会扫描、探测或安装任何东西。连接地址是节点的入口，同一个地址不能共享给两个节点。"}
           </p>
         </div>
         <div style={TOOLBAR}>
@@ -247,6 +378,12 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
               style={{ width: 220 }}
             />
           )}
+          {managedEnabled && (
+            <button type="button" className="button" onClick={() => openManaged({})}>
+              <IconServer size={14} />
+              托管接入节点
+            </button>
+          )}
           <button type="button" className="button button--primary" onClick={openRegister}>
             <IconPlus size={14} />
             登记节点
@@ -255,6 +392,17 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
       </div>
 
       <Alert message={loadError} />
+
+      {managedEnabled && (
+        <ManagedAccessSection
+          client={client}
+          profiles={managedProfiles}
+          jobs={managedJobs}
+          nodes={nodes ?? []}
+          onOpenDrawer={openManaged}
+          onChanged={refreshAll}
+        />
+      )}
 
       {nodes === null && !loadError && <p className="label loading-line">正在读取节点……</p>}
 
@@ -420,6 +568,17 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
         </form>
         <Alert message={create.error} />
       </Drawer>
+
+      {managedOpen && (
+        <ManagedNodeDrawer
+          client={client}
+          nodes={nodes ?? []}
+          packages={managed?.packages ?? []}
+          initial={managedOpen}
+          onClose={closeManaged}
+          onChanged={refreshAll}
+        />
+      )}
     </section>
   );
 }
@@ -932,4 +1091,656 @@ function parseTools(raw: string): { name: string; version: string; available: bo
       return { name, version, available: available.toLowerCase() === "y" };
     })
     .filter((tool) => tool.name !== "");
+}
+
+// ---------------------------------------------------------------- 托管接入
+
+/** 打开托管接入抽屉时可以带上的初值：从已托管的连接画像或入口点进来。 */
+type ManagedOpenTarget = {
+  nodeId?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  credentialRef?: string;
+};
+
+type ManagedStage = "connect" | "verify" | "provision";
+
+/** 服务端没给出软件包清单时按这三项呈现；最终以服务端返回为准。 */
+const MANAGED_PACKAGES_FALLBACK = ["hc", "git", "codex"];
+
+const PACKAGE_LABELS: Record<string, string> = {
+  hc: "hc（主机控制器）",
+  git: "git（版本控制）",
+  codex: "codex（编码程序）",
+};
+
+function packageLabel(name: string): string {
+  return PACKAGE_LABELS[name] ?? name;
+}
+
+const STEP_LIST: CSSProperties = { marginBottom: 14 };
+const INLINE_ACTIONS: CSSProperties = { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 };
+
+/**
+ * ManagedAccessSection 是托管接入的记录区：已托管的连接画像与装配任务。
+ * 它是只读展示加取消 / 重试，真正的接入流程在托管接入抽屉里。
+ */
+function ManagedAccessSection(props: {
+  client: LuWuClient;
+  profiles: ManagedNodeProfileView[];
+  jobs: ProvisionJobView[];
+  nodes: NodeView[];
+  onOpenDrawer: (target: ManagedOpenTarget) => void;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, profiles, jobs, nodes, onOpenDrawer, onChanged } = props;
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // 取消与重试只在这个客户端真有这两个方法时才给出按钮：缺失时不装作能取消。
+  const canCancel = hasClientMethod(client, "cancelProvisionJob");
+  const canRetry = hasClientMethod(client, "retryProvisionJob");
+
+  const runJobAction = async (jobId: string, run: () => Promise<ProvisionJobView>) => {
+    setBusyJobId(jobId);
+    setError(null);
+    try {
+      await run();
+      await onChanged();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  // 状态未知时的核对路径：重新向服务端读一次这个任务，再刷新列表，不猜结果。
+  const recheckJob = async (jobId: string) => {
+    setBusyJobId(jobId);
+    setError(null);
+    try {
+      if (hasClientMethod(client, "getProvisionJob")) await client.getProvisionJob(jobId);
+      await onChanged();
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
+  return (
+    <section className="section" aria-label="托管接入">
+      <h3 className="section__title">托管接入</h3>
+      <p className="label section__note">
+        托管接入由中央服务用你填的 SSH 连接信息扫描主机公钥、核对后再装配受管软件。下面的连接画像与任务记录都来自服务端，界面不改写也不补默认值。
+      </p>
+
+      {profiles.length === 0 && jobs.length === 0 && (
+        <p className="label">
+          还没有托管接入的记录。点右上角「托管接入节点」：先扫描主机公钥，带外核对指纹后再装配。
+        </p>
+      )}
+
+      {profiles.length > 0 && (
+        <ul className="rows" aria-label="托管节点">
+          {profiles.map((profile) => (
+            <li className="row" key={profile.node_id}>
+              <div>
+                <div className="row__headline">
+                  <IconServer size={14} />
+                  <span className="row__title mono">
+                    {profile.host}:{profile.port}
+                  </span>
+                  <span className="badge">已托管</span>
+                </div>
+                <Facts
+                  rows={[
+                    ["节点", nodeLabelOf(nodes, profile.node_id)],
+                    ["节点 ID", <CopyableValue value={profile.node_id} label="复制托管节点 ID" />],
+                    ["SSH 用户", profile.user],
+                    ["凭据引用", <CopyableValue value={profile.credential_ref} label="复制凭据引用" />],
+                    ["主机公钥", <CopyableValue value={profile.host_key} label="复制主机公钥" />],
+                  ]}
+                />
+              </div>
+              <div className="row__actions">
+                <button
+                  type="button"
+                  className="button button--sm"
+                  onClick={() =>
+                    onOpenDrawer({
+                      nodeId: profile.node_id,
+                      host: profile.host,
+                      port: profile.port,
+                      user: profile.user,
+                      credentialRef: profile.credential_ref,
+                    })
+                  }
+                >
+                  重新装配
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {jobs.length > 0 && (
+        <div className="section" aria-label="托管任务">
+          <h4 className="section__title">任务记录</h4>
+          {jobs.map((job) => (
+            <ProvisionJobPanel
+              key={job.id}
+              job={job}
+              label={`托管任务 ${job.id}`}
+              busy={busyJobId === job.id}
+              cancelLabel="取消装配"
+              retryLabel="重试装配"
+              onCancel={
+                canCancel
+                  ? () => void runJobAction(job.id, () => client.cancelProvisionJob(job.id))
+                  : undefined
+              }
+              onRetry={
+                canRetry
+                  ? () => void runJobAction(job.id, () => client.retryProvisionJob(job.id))
+                  : undefined
+              }
+              onCheck={() => void recheckJob(job.id)}
+              // 状态未知的作业占着节点锁：人核对过远端结果后走取消接口把它结案。
+              onResolve={
+                canCancel
+                  ? () => void runJobAction(job.id, () => client.cancelProvisionJob(job.id))
+                  : undefined
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      <Alert message={error} />
+    </section>
+  );
+}
+
+/**
+ * ManagedNodeDrawer 是托管接入的三步流程：
+ *   1. 填 SSH 主机 / 端口 / 用户 / 外部密钥引用或 agent；
+ *   2. 首次扫描得到主机公钥与指纹，必须带外核对并显式勾选；
+ *   3. 选择新建节点并装配、或装配现有节点，再勾选受管软件。
+ * 连接信息一改，上一次扫描就作废，必须重新核对——界面绝不把「扫到了」当成「核对过」。
+ */
+function ManagedNodeDrawer(props: {
+  client: LuWuClient;
+  nodes: NodeView[];
+  packages: string[];
+  initial: ManagedOpenTarget;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, nodes, initial, onClose, onChanged } = props;
+  const packageOptions = props.packages.length > 0 ? props.packages : MANAGED_PACKAGES_FALLBACK;
+
+  const [form, setForm] = useState(() => ({
+    host: initial.host ?? "",
+    port: String(initial.port ?? 22),
+    user: initial.user ?? "",
+    credentialRef: initial.credentialRef ?? "",
+  }));
+  const [scan, setScan] = useState<ManagedNodeScanResult | null>(null);
+  const [verified, setVerified] = useState(false);
+  const [mode, setMode] = useState<"new" | "existing">(initial.nodeId ? "existing" : "new");
+  const [existingNodeId, setExistingNodeId] = useState(initial.nodeId ?? "");
+  const [nodeForm, setNodeForm] = useState<NodeForm>(() => emptyNodeForm());
+  const [picked, setPicked] = useState<string[]>(() => [...packageOptions]);
+  const [job, setJob] = useState<ProvisionJobView | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const scanAction = useAction();
+  const provisionAction = useAction();
+  const jobAction = useAction();
+
+  const portNumber = Number(form.port);
+  const portValid = Number.isInteger(portNumber) && portNumber > 0 && portNumber <= 65535;
+  const connectReady =
+    form.host.trim() !== "" &&
+    form.user.trim() !== "" &&
+    form.credentialRef.trim() !== "" &&
+    portValid;
+
+  const stage: ManagedStage = job !== null ? "provision" : !scan ? "connect" : !verified ? "verify" : "provision";
+  const busy = scanAction.busy || provisionAction.busy;
+  const selectedPackages = packageOptions.filter((name) => picked.includes(name));
+
+  const existingNode = nodes.find((node) => node.id === existingNodeId) ?? null;
+  const existingEndpoint = existingNode?.endpoints?.[0]?.connection_ref ?? "";
+  const nodeReady =
+    mode === "existing"
+      ? existingNodeId !== ""
+      : nodeForm.displayName.trim() !== "" &&
+        nodeForm.allowedRoot.trim() !== "" &&
+        nodeForm.connectionRef.trim() !== "";
+  const canProvision = scan !== null && verified && nodeReady && selectedPackages.length > 0;
+
+  const updateForm = (patch: Partial<typeof form>) => {
+    setForm((cur) => ({ ...cur, ...patch }));
+    // 连接信息一变，上一次扫到的主机公钥就不再对应这台主机：作废，必须重新扫描核对。
+    setScan(null);
+    setVerified(false);
+  };
+
+  const submitScan = async () => {
+    if (!connectReady) return;
+    await scanAction.run(async () => {
+      const result = await client.scanManagedNode({
+        host: form.host.trim(),
+        port: portNumber,
+        user: form.user.trim(),
+        credential_ref: form.credentialRef.trim(),
+      });
+      setScan(result);
+      setVerified(false);
+      // 新建节点时给一个可编辑的入口地址建议，避免留空；用户随时可以改。
+      setNodeForm((cur) =>
+        cur.connectionRef.trim() === ""
+          ? { ...cur, connectionRef: `ssh://${form.user.trim()}@${form.host.trim()}:${portNumber}` }
+          : cur,
+      );
+    });
+  };
+
+  const submitProvision = async () => {
+    if (!scan || !verified || !canProvision) return;
+    setJobError(null);
+    await provisionAction.run(async () => {
+      let targetNodeId = existingNodeId;
+      if (mode === "new") {
+        const created = await client.createNode({
+          display_name: nodeForm.displayName.trim(),
+          allowed_root: nodeForm.allowedRoot.trim(),
+          os: nodeForm.os,
+          connection_ref: nodeForm.connectionRef.trim(),
+        });
+        targetNodeId = created?.id ?? "";
+        // 节点已经建出来了：即使后面装配失败也要刷新列表，别让人以为没建。
+        await onChanged();
+        if (targetNodeId === "") throw new Error("新建节点没有返回节点 ID，未发起装配。");
+      }
+      const next = await client.provisionNode(targetNodeId, {
+        host: form.host.trim(),
+        port: portNumber,
+        user: form.user.trim(),
+        credential_ref: form.credentialRef.trim(),
+        host_key: scan.host_key,
+        packages: [...selectedPackages],
+      });
+      setJob(next);
+      await onChanged();
+    });
+  };
+
+  const runJobAction = async (run: () => Promise<ProvisionJobView>) => {
+    await jobAction.run(async () => {
+      const next = await run();
+      setJob(next);
+      setJobError(null);
+      await onChanged();
+    });
+  };
+
+  // 状态未知时的核对路径：重新读一次这个任务；读不到就如实报错，不猜结果。
+  const recheckJob = async () => {
+    if (!job) return;
+    if (!hasClientMethod(client, "getProvisionJob")) {
+      setJobError("当前客户端没有读取任务状态的方法，无法核对状态。");
+      return;
+    }
+    await runJobAction(() => client.getProvisionJob(job.id));
+  };
+
+  useProvisionJobPoll(
+    client,
+    job,
+    (next) => {
+      setJob(next);
+      setJobError(null);
+      if (!isProvisionJobActive(next.state)) void onChanged();
+    },
+    (message) => setJobError(message),
+  );
+
+  const steps: { key: ManagedStage; index: string; label: string }[] = [
+    { key: "connect", index: "1", label: "连接信息" },
+    { key: "verify", index: "2", label: "核对主机公钥" },
+    { key: "provision", index: "3", label: "装配受管软件" },
+  ];
+
+  return (
+    <Drawer
+      open
+      width="lg"
+      title="托管接入节点"
+      subtitle="先用 SSH 连接信息扫描主机公钥，带外核对指纹后再装配受管软件；界面不读取任何私钥内容。"
+      onClose={busy ? () => undefined : onClose}
+      footer={
+        <button type="button" className="button button--quiet" onClick={onClose} disabled={busy}>
+          关闭
+        </button>
+      }
+    >
+      <ol className="stepper" aria-label="托管接入步骤" style={STEP_LIST}>
+        {steps.map((step) => (
+          <li
+            className="stepper__item"
+            key={step.key}
+            aria-current={stage === step.key ? "step" : undefined}
+          >
+            <span className="stepper__index">{step.index}</span>
+            <span className="stepper__label">{step.label}</span>
+          </li>
+        ))}
+      </ol>
+
+      <form
+        style={FORM_STACK}
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          void submitScan();
+        }}
+      >
+        <Field label="SSH 主机" info={MANAGED_HOST_INFO}>
+          <TextInput
+            aria-label="SSH 主机"
+            mono
+            placeholder="例如：10.0.0.2"
+            value={form.host}
+            onChange={(ev) => updateForm({ host: ev.target.value })}
+          />
+        </Field>
+        <Field label="SSH 端口" info={MANAGED_PORT_INFO}>
+          <TextInput
+            aria-label="SSH 端口"
+            mono
+            inputMode="numeric"
+            placeholder="22"
+            value={form.port}
+            onChange={(ev) => updateForm({ port: ev.target.value })}
+          />
+        </Field>
+        <Field label="SSH 用户" info={MANAGED_USER_INFO}>
+          <TextInput
+            aria-label="SSH 用户"
+            mono
+            placeholder="例如：ubuntu"
+            value={form.user}
+            onChange={(ev) => updateForm({ user: ev.target.value })}
+          />
+        </Field>
+        <Field
+          label="凭据引用"
+          hint="外部密钥引用或 SSH agent 的名字；不要粘贴私钥"
+          info={MANAGED_CREDENTIAL_INFO}
+        >
+          <TextInput
+            aria-label="凭据引用"
+            mono
+            placeholder="例如：agent:default"
+            value={form.credentialRef}
+            onChange={(ev) => updateForm({ credentialRef: ev.target.value })}
+          />
+        </Field>
+        <p className="label" style={{ margin: 0 }}>
+          改了主机、端口、用户或凭据引用，上一次扫描就作废，需要重新扫描并核对主机公钥。
+        </p>
+        <div style={INLINE_ACTIONS}>
+          <button type="submit" className="button button--primary" disabled={!connectReady || busy}>
+            <IconShieldWarning size={14} />
+            扫描主机公钥
+          </button>
+        </div>
+      </form>
+      <Alert message={scanAction.error} />
+
+      {scan && (
+        <section className="section" aria-label="主机公钥指纹">
+          <h4 className="section__title">核对主机公钥</h4>
+          <div className="field__head" style={{ marginBottom: 2 }}>
+            <span className="field__label">主机公钥与指纹</span>
+            <InfoTip label="主机公钥" info={MANAGED_HOST_KEY_INFO} />
+          </div>
+          <p className="label section__note">
+            这是首次扫描得到的主机公钥与指纹。请用带外渠道独立核对后再继续：界面不会自动信任这个公钥。
+          </p>
+          <Facts
+            rows={[
+              [
+                "扫描目标",
+                <span className="mono">
+                  {form.user.trim()}@{form.host.trim()}:{portNumber}
+                </span>,
+              ],
+              ["主机公钥", <CopyableValue value={scan.host_key} label="复制主机公钥" />],
+              ["指纹", <CopyableValue value={scan.fingerprint} label="复制主机指纹" />],
+            ]}
+          />
+          <div style={PENDING_BOX} role="note">
+            <IconShieldWarning
+              size={16}
+              style={{ color: "var(--fact-pending)", flex: "none", marginTop: 1 }}
+            />
+            <span>
+              带外核对：在本机终端用 ssh-keyscan、或向主机所有者索取指纹后逐字比对。指纹对不上就不要继续。
+            </span>
+          </div>
+          <div style={{ marginTop: 8 }}>
+            <CheckField
+              label="我已带外核对指纹"
+              checked={verified}
+              onChange={setVerified}
+              info={MANAGED_VERIFY_INFO}
+            />
+            <p className="label" style={{ margin: "6px 0 0" }}>
+              未勾选之前不能发起装配：界面不把「扫描到了」当成「已经核对过」。
+            </p>
+          </div>
+        </section>
+      )}
+
+      {scan && verified && (
+        <section className="section" aria-label="装配受管软件">
+          <h4 className="section__title">装配受管软件</h4>
+          <p className="label section__note">
+            装配会用上面核对过的连接信息与主机公钥。装配现有节点时，服务端读取该节点已登记的允许根目录与第一个连接地址。
+          </p>
+
+          <Field label="装配目标" info={MANAGED_TARGET_INFO}>
+            <SegmentedTabs<"new" | "existing">
+              label="装配目标"
+              value={mode}
+              onChange={setMode}
+              options={[
+                { value: "new", label: "新建节点并装配" },
+                { value: "existing", label: "装配现有节点" },
+              ]}
+            />
+            <p className="label" style={{ margin: "6px 0 0" }}>
+              {mode === "new"
+                ? "先按手工登记同样的字段建出节点，再对新建的节点发起装配。"
+                : "复用该节点已登记的允许根目录与第一个连接地址，不新建节点。"}
+            </p>
+          </Field>
+
+          {mode === "new" ? (
+            <div style={CHECK_GRID}>
+              <Field label="节点显示名" info={DISPLAY_NAME_INFO}>
+                <TextInput
+                  aria-label="节点显示名"
+                  placeholder="例如：mac-mini"
+                  value={nodeForm.displayName}
+                  onChange={(ev) => setNodeForm({ ...nodeForm, displayName: ev.target.value })}
+                />
+              </Field>
+              <Field label="允许的根目录" hint="绝对路径，不含 . 或 .. 段" info={ALLOWED_ROOT_INFO}>
+                <TextInput
+                  aria-label="允许的根目录"
+                  mono
+                  placeholder="例如：/srv/luwu"
+                  value={nodeForm.allowedRoot}
+                  onChange={(ev) => setNodeForm({ ...nodeForm, allowedRoot: ev.target.value })}
+                />
+              </Field>
+              <Field label="操作系统" info={NODE_OS_INFO}>
+                <Select
+                  aria-label="操作系统"
+                  value={nodeForm.os}
+                  onChange={(ev) => setNodeForm({ ...nodeForm, os: ev.target.value })}
+                >
+                  {OS_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="连接地址" hint="新节点的第一个入口" info={MANAGED_CONNECTION_REF_INFO}>
+                <TextInput
+                  aria-label="连接地址"
+                  mono
+                  placeholder="例如：ssh://ubuntu@10.0.0.2:22"
+                  value={nodeForm.connectionRef}
+                  onChange={(ev) => setNodeForm({ ...nodeForm, connectionRef: ev.target.value })}
+                />
+              </Field>
+            </div>
+          ) : (
+            <>
+              <Field label="装配到已有节点" info={MANAGED_TARGET_INFO}>
+                <Select
+                  aria-label="装配到已有节点"
+                  value={existingNodeId}
+                  onChange={(ev) => setExistingNodeId(ev.target.value)}
+                >
+                  <option value="">选择节点</option>
+                  {nodes.map((node) => (
+                    <option key={node.id} value={node.id}>
+                      {node.display_name}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              {existingNode ? (
+                <Facts
+                  rows={[
+                    ["节点 ID", <CopyableValue value={existingNode.id} label="复制装配节点 ID" />],
+                    [
+                      "允许的根目录",
+                      <CopyableValue
+                        value={existingNode.allowed_root}
+                        label="复制节点的允许根目录"
+                      />,
+                    ],
+                    [
+                      "第一个连接地址",
+                      existingEndpoint ? (
+                        <CopyableValue value={existingEndpoint} label="复制节点的第一个连接地址" />
+                      ) : (
+                        "这个节点还没有连接地址，装配会被服务端拒绝"
+                      ),
+                    ],
+                  ]}
+                />
+              ) : (
+                <p className="label" style={{ margin: "8px 0 0" }}>
+                  还没有选择节点。
+                </p>
+              )}
+            </>
+          )}
+
+          <FormFieldGroup label="受管软件" info={MANAGED_PACKAGE_INFO} note="提交时只带勾选的项目；一个都不选就不能提交。">
+            {packageOptions.map((name) => (
+              <CheckField
+                key={name}
+                label={packageLabel(name)}
+                checked={picked.includes(name)}
+                onChange={(checked) =>
+                  setPicked((cur) =>
+                    checked ? (cur.includes(name) ? cur : [...cur, name]) : cur.filter((item) => item !== name),
+                  )
+                }
+              />
+            ))}
+          </FormFieldGroup>
+          <p className="label" style={{ margin: 0 }}>
+            将装配：{selectedPackages.length > 0 ? selectedPackages.join("、") : "还没有选择任何受管软件"}
+          </p>
+
+          <div style={INLINE_ACTIONS}>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitProvision()}
+              disabled={!canProvision || busy}
+            >
+              装配
+            </button>
+          </div>
+        </section>
+      )}
+      <Alert message={provisionAction.error} />
+
+      {job && (
+        <div className="section">
+          <h4 className="section__title">装配任务</h4>
+          <ProvisionJobPanel
+            job={job}
+            label="装配步骤日志"
+            busy={jobAction.busy}
+            cancelLabel="取消装配"
+            retryLabel="重试装配"
+            onCancel={() => void runJobAction(() => client.cancelProvisionJob(job.id))}
+            onRetry={() => void runJobAction(() => client.retryProvisionJob(job.id))}
+            onCheck={() => void recheckJob()}
+            // 状态未知的作业占着节点锁：人核对过远端结果后走取消接口把它结案。
+            onResolve={
+              hasClientMethod(client, "cancelProvisionJob")
+                ? () => void runJobAction(() => client.cancelProvisionJob(job.id))
+                : undefined
+            }
+          />
+          <Alert message={jobError} />
+          <p className="label" style={{ margin: "8px 0 0" }}>
+            任务状态与步骤日志来自中央服务；取消只是请求，远端是否停手以服务端后续状态为准。
+          </p>
+        </div>
+      )}
+    </Drawer>
+  );
+}
+
+/** FormFieldGroup 是带 InfoTip 的字段组：组标题旁给说明，下面放若干复选项。 */
+function FormFieldGroup(props: {
+  label: string;
+  info: InfoContent;
+  note?: string;
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <div className="field">
+      <div className="field__head">
+        <span className="field__label">{props.label}</span>
+        <InfoTip label={props.label} info={props.info} />
+      </div>
+      {props.note && (
+        <p className="label" style={{ margin: "2px 0 4px" }}>
+          {props.note}
+        </p>
+      )}
+      <div style={CHECK_GRID}>{props.children}</div>
+    </div>
+  );
+}
+
+function nodeLabelOf(nodes: NodeView[], nodeId: string): string {
+  const found = nodes.find((node) => node.id === nodeId);
+  return found ? found.display_name : nodeId;
 }

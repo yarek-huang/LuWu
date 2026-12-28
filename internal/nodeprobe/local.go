@@ -256,24 +256,37 @@ func (l *LocalConnect) identityTimeout() time.Duration {
 }
 
 // BoundProbe is the probe an operator's runtime configuration wires in: every
-// connection reference is bound to exactly one transport — an SSH host alias or
-// a local hc endpoint — and an observation is routed to the transport that
-// reference was bound to.
+// connection reference is bound to exactly one transport — an SSH host alias, a
+// local hc endpoint, or a managed connection registered while the service runs
+// — and an observation is routed to the transport that reference was bound to.
 //
-// A reference bound to neither transport is unavailable. There is no fallback
-// from one transport to the other: a reference that names an SSH entry point is
-// never dialled locally, and the other way round.
+// A reference bound to none of them is unavailable. There is no fallback from
+// one transport to another: a reference that names an SSH entry point is never
+// dialled locally, and the other way round.
 type BoundProbe struct {
-	ssh   *SSHConnect
-	local *LocalConnect
+	ssh     *SSHConnect
+	local   *LocalConnect
+	managed *ManagedConnect
 }
 
 var _ Probe = (*BoundProbe)(nil)
 
-// NewBoundProbe builds a probe over the two transports. Either may be nil: a
-// configuration with only SSH entry points has no local transport at all.
+// NewBoundProbe builds a probe over the two static transports. Either may be
+// nil: a configuration with only SSH entry points has no local transport at all.
+// Managed connections are added with WithManaged, and a build without them has
+// none.
 func NewBoundProbe(ssh *SSHConnect, local *LocalConnect) *BoundProbe {
 	return &BoundProbe{ssh: ssh, local: local}
+}
+
+// WithManaged adds the managed transport to the routing. It returns the probe
+// so a caller can chain it, and it is safe to call with nil: a build that has
+// no managed nodes keeps exactly the routing it had.
+func (p *BoundProbe) WithManaged(m *ManagedConnect) *BoundProbe {
+	if p != nil {
+		p.managed = m
+	}
+	return p
 }
 
 // Observe routes one observation to the transport its reference was bound to.
@@ -283,6 +296,10 @@ func (p *BoundProbe) Observe(ctx context.Context, req Request) (Observation, err
 		return p.ssh.Observe(ctx, req)
 	case p.local != nil && p.local.bound(req.ConnectionRef):
 		return p.local.Observe(ctx, req)
+	case p.managed != nil && p.managed.bound(req.ConnectionRef):
+		// Asked when the observation is made, not when the service started: a
+		// node registered a moment ago is reachable now.
+		return p.managed.Observe(ctx, req)
 	default:
 		return Observation{}, fmt.Errorf("%w: %s 没有绑定任何传输", ErrUnavailable, req.ConnectionRef)
 	}
@@ -299,6 +316,8 @@ func (p *BoundProbe) Dial(ctx context.Context, connectionRef string, node runtim
 	case p.local != nil && p.local.bound(connectionRef):
 		client, snap, _, err := p.local.Dial(ctx, connectionRef, node)
 		return client, snap, err
+	case p.managed != nil && p.managed.bound(connectionRef):
+		return p.managed.Dial(ctx, connectionRef, node)
 	default:
 		return nil, runtime.CapabilitySnapshot{Node: node},
 			fmt.Errorf("%w: %s 没有绑定任何传输", ErrUnavailable, connectionRef)

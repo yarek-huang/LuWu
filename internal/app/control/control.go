@@ -24,7 +24,9 @@ import (
 	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/dispatch"
 	"github.com/yarek-huang/LuWu/internal/httpapi"
+	"github.com/yarek-huang/LuWu/internal/managedssh"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
+	"github.com/yarek-huang/LuWu/internal/provision"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 	"github.com/yarek-huang/LuWu/internal/terminal"
 	"github.com/yarek-huang/LuWu/web"
@@ -114,6 +116,15 @@ type Config struct {
 	// service is registered and every dispatch endpoint answers 503: this build
 	// is not wired to any node runtime, so it cannot dispatch.
 	Dispatch DispatchFactory
+
+	// ManagedNodes is the managed connection layer: the SSH registry of the
+	// directory an operator opened with --managed-nodes-dir. Left nil (the
+	// default) no managed node is reachable at all — GET /managed-nodes answers
+	// enabled:false, nothing is scanned or registered, and every assembly or
+	// distribution endpoint answers 503. It is opt-in per process because
+	// turning it on hands this service the right to install software on the
+	// nodes a person registered.
+	ManagedNodes *managedssh.Manager
 }
 
 func (c Config) normalize() Config {
@@ -145,6 +156,7 @@ type Control struct {
 	store           *sqlite.Store
 	terminals       *terminal.Bridge
 	dispatch        *dispatch.Service
+	provision       *provision.Service
 	lock            *sqlite.DirLock
 	api             *httpapi.Server
 	installation    sqlite.Installation
@@ -250,11 +262,26 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		}
 	}
 
+	// Managed nodes come after the store exists and before the browser entry:
+	// the service reconciles the jobs a previous process left unfinished and
+	// hands the registrations a person already recorded to the connector, so
+	// the first request reads a service that is really wired.
+	if err := c.openProvision(ctx); err != nil {
+		if c.dispatch != nil {
+			httpapi.UnregisterDispatch(store)
+			c.dispatch = nil
+		}
+		_ = store.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
 	c.api, err = httpapi.New(httpapi.Deps{
 		Store:        store,
 		NodeProbe:    cfg.NodeProbe,
 		Terminals:    c.terminals,
 		Blobs:        blobs,
+		Provision:    c.provision,
 		Logger:       cfg.Logger,
 		Now:          cfg.Now,
 		SessionTTL:   cfg.SessionTTL,
@@ -293,6 +320,9 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 			httpapi.UnregisterDispatch(store)
 			c.dispatch = nil
 		}
+		// The provisioning workers write to the store this start is unwinding,
+		// so they stop before it is closed.
+		c.closeProvision()
 		_ = store.Close()
 		_ = lock.Release()
 		return nil, err
@@ -307,6 +337,7 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 			httpapi.UnregisterDispatch(store)
 			c.dispatch = nil
 		}
+		c.closeProvision()
 		_ = store.Close()
 		_ = lock.Release()
 		return nil, err
@@ -447,6 +478,10 @@ func (c *Control) Close() error {
 		// outlive the store it would be recorded in.
 		c.terminals.Close()
 	}
+	// The provisioning workers go next, for the same reason: a job still
+	// running would write to the store this close is about to release, and it
+	// is released only once every worker has stopped.
+	c.closeProvision()
 	if c.dispatch != nil && c.store != nil {
 		// The dispatch service is registered against this store instance, so it
 		// goes away with it: a later instance of the same data directory must
@@ -465,6 +500,62 @@ func (c *Control) Close() error {
 		}
 	}
 	return first
+}
+
+// openProvision builds the managed node provisioning service when this build
+// has a managed connection layer and the installation is writable.
+//
+// Both start up steps belong to opening, not to serving: a job that was still
+// queued or running when the previous process stopped becomes `unknown` here,
+// because its outcome cannot be known from this side and nothing is ever
+// replayed against the node; and every registration a person already recorded
+// is handed to the connector, so a restarted service can reach the nodes it was
+// allowed to reach without asking again.
+//
+// A recovery copy gets no service at all: it is read-only, so it writes
+// nothing, registers nothing and runs no assembly or distribution.
+func (c *Control) openProvision(ctx context.Context) error {
+	if c.cfg.ManagedNodes == nil || c.installation.Mode != sqlite.ModeActive {
+		return nil
+	}
+	svc := provision.New(provision.Options{
+		Store:     c.store,
+		Connector: c.cfg.ManagedNodes,
+		Probe:     c.cfg.NodeProbe,
+		Now:       c.cfg.Now,
+		Logger:    c.cfg.Logger,
+	})
+	if svc == nil || !svc.Enabled() {
+		return nil
+	}
+	recovered, err := svc.Recover(ctx)
+	if err != nil {
+		svc.Close()
+		return fmt.Errorf("control: 受管节点作业恢复失败: %w", err)
+	}
+	if len(recovered) > 0 {
+		c.cfg.Logger.Warn("provision_jobs_set_unknown", "count", len(recovered))
+	}
+	registered, err := svc.RegisterStored(ctx)
+	if err != nil {
+		svc.Close()
+		return fmt.Errorf("control: 恢复已登记的受管节点连接失败: %w", err)
+	}
+	if registered > 0 {
+		c.cfg.Logger.Info("managed_nodes_registered", "count", registered)
+	}
+	c.provision = svc
+	return nil
+}
+
+// closeProvision stops every provisioning worker and forgets the service. It
+// waits for the workers, so a close never leaves a goroutine writing to a store
+// that is released right after it.
+func (c *Control) closeProvision() {
+	if c.provision != nil {
+		c.provision.Close()
+		c.provision = nil
+	}
 }
 
 // newCredential returns a random credential and its digest.
