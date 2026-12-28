@@ -5,11 +5,20 @@
 //   * probe 让节点自己观测，是唯一能确认身份与工具可用性的来源；
 //   * self_report 只是把人填的内容记下来，永远标为不可信，界面上不写成「已确认」。
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 
 import type { CapabilityView, LuWuClient, NodeCheckResult, NodeView } from "../../api/client";
 import {
   Alert,
+  CopyButton,
   Drawer,
   Facts,
   Field,
@@ -20,6 +29,8 @@ import {
   TextInput,
   describeError,
   formatTime,
+  handleSelectableRowClick,
+  handleSelectableRowKeyDown,
   useAction,
 } from "../ui/controls";
 import {
@@ -65,6 +76,17 @@ const TRUSTED_BADGE: CSSProperties = {
   background: "var(--fact-ok-soft)",
   color: "var(--fact-ok)",
 };
+const COPY_ROW: CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" };
+
+/** CopyableValue 把一段等宽文本与它的一键复制按钮并排放在一起；文本原样保留。 */
+function CopyableValue(props: { value: string; label: string; children?: ReactNode }): JSX.Element {
+  return (
+    <span style={COPY_ROW}>
+      <span className="mono">{props.children ?? props.value}</span>
+      <CopyButton value={props.value} label={props.label} />
+    </span>
+  );
+}
 
 type NodeForm = { displayName: string; allowedRoot: string; os: string; connectionRef: string };
 type NodeTab = "endpoints" | "capabilities";
@@ -98,6 +120,11 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   }, [refresh]);
 
   const selected = (nodes ?? []).find((node) => node.id === selectedId) ?? null;
+
+  // 整行点击、行内「查看节点」与键盘切换都走这里：右侧详情跟随。
+  const selectNode = (id: string) => {
+    setSelectedId(id);
+  };
 
   const visible = useMemo(() => {
     const list = nodes ?? [];
@@ -202,7 +229,14 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
             {visible.map((node) => {
               const active = node.id === selectedId;
               return (
-                <li className="row" key={node.id}>
+                <li
+                  className={`row row--selectable${active ? " row--selected" : ""}`}
+                  key={node.id}
+                  tabIndex={0}
+                  data-selectable-row="true"
+                  onClick={(ev) => handleSelectableRowClick(ev, () => selectNode(node.id))}
+                  onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectNode(node.id))}
+                >
                   <div>
                     <div className="row__headline">
                       <IconServer size={14} />
@@ -223,7 +257,7 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
                       type="button"
                       className={`button button--sm${active ? " button--primary" : ""}`}
                       aria-pressed={active}
-                      onClick={() => setSelectedId(node.id)}
+                      onClick={() => selectNode(node.id)}
                     >
                       <IconEye size={14} />
                       查看节点
@@ -380,14 +414,17 @@ function NodeDetail(props: {
       </div>
       <Facts
         rows={[
-          ["节点 ID", <span className="mono">{node.id}</span>],
+          ["节点 ID", <CopyableValue value={node.id} label="复制节点 ID" />],
           ["身份", identityLabel(node.identity_state)],
           ["操作系统", node.os],
-          ["允许的根目录", <span className="mono">{node.allowed_root}</span>],
+          ["允许的根目录", <CopyableValue value={node.allowed_root} label="复制允许的根目录" />],
           [
             "可信能力快照",
             node.trusted_capability_snapshot_id ? (
-              <span className="mono">{node.trusted_capability_snapshot_id}</span>
+              <CopyableValue
+                value={node.trusted_capability_snapshot_id}
+                label="复制可信能力快照 ID"
+              />
             ) : (
               "还没有"
             ),
@@ -476,6 +513,7 @@ function EndpointSection(props: {
               <div>
                 <div className="row__headline">
                   <span className="row__title mono">{ep.connection_ref}</span>
+                  <CopyButton value={ep.connection_ref} label="复制连接地址" />
                   {ep.state === "verified" ? (
                     <span className="badge">
                       <IconCheck size={12} />
@@ -487,7 +525,7 @@ function EndpointSection(props: {
                 </div>
                 <Facts
                   rows={[
-                    ["端点 ID", <span className="mono">{ep.id}</span>],
+                    ["端点 ID", <CopyableValue value={ep.id} label="复制端点 ID" />],
                     [
                       "身份依据",
                       ep.identity_evidence_ref ? (

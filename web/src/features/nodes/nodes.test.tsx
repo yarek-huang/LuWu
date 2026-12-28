@@ -66,6 +66,18 @@ async function openFirstNode() {
   await waitFor(() => expect(screen.getByLabelText("检查方式")).toBeTruthy());
 }
 
+/** withClipboard 临时挂一个剪贴板替身，结束后原样还原。 */
+async function withClipboard<T>(value: unknown, run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    return await run();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  }
+}
+
 describe("节点页", () => {
   it("列出节点与入口核实摘要，登记节点走抽屉提交四个字段，成功后收起并自动选中新节点", async () => {
     let created: NodeView | null = null;
@@ -323,6 +335,73 @@ describe("节点页", () => {
     await waitFor(() => expect(screen.getByRole("heading", { name: "远端机" })).toBeTruthy());
     expect(within(rows[1]!).getByRole("button", { name: "查看节点" }).getAttribute("aria-pressed")).toBe("true");
     expect(within(rows[0]!).getByRole("button", { name: "查看节点" }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("节点列表整行点击选中，ArrowDown / ArrowUp 在节点间切换", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [
+        node(),
+        node({
+          id: "node-2",
+          display_name: "远端机",
+          identity_state: "confirmed",
+          os: "darwin",
+          allowed_root: "/Users/ci",
+          endpoints: [
+            { id: "ep-2", connection_ref: "tcp://10.0.0.2:7000", state: "verified", revision: 1 },
+          ],
+        }),
+      ]),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    const rows = within(screen.getByLabelText("节点列表")).getAllByRole("listitem");
+    expect(rows[0]!.getAttribute("data-selectable-row")).toBe("true");
+    expect(rows[0]!.className).toContain("row--selectable");
+    expect(rows[0]!.getAttribute("tabIndex")).toBe("0");
+
+    // 点整行标题区域就能选中。
+    fireEvent.click(within(rows[0]!).getByText("本机"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "本机" })).toBeTruthy());
+    expect(rows[0]!.className).toContain("row--selected");
+
+    rows[0]!.focus();
+    fireEvent.keyDown(rows[0]!, { key: "ArrowDown" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "远端机" })).toBeTruthy());
+    expect(document.activeElement).toBe(rows[1]);
+    expect(rows[1]!.className).toContain("row--selected");
+    expect(rows[0]!.className).not.toContain("row--selected");
+
+    fireEvent.keyDown(rows[1]!, { key: "ArrowUp" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "本机" })).toBeTruthy());
+    expect(document.activeElement).toBe(rows[0]);
+  });
+
+  it("节点详情与端点的关键标识都带一键复制，复制内容与显示一致", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient({
+      listNodes: vi.fn(async () => [node({ trusted_capability_snapshot_id: "cap-snap-1" })]),
+    });
+
+    await withClipboard({ writeText }, async () => {
+      render(<NodesPage client={client} />);
+      await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+      await openFirstNode();
+
+      fireEvent.click(screen.getByRole("button", { name: "复制节点 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("node-1");
+      fireEvent.click(screen.getByRole("button", { name: "复制允许的根目录" }));
+      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu");
+      fireEvent.click(screen.getByRole("button", { name: "复制可信能力快照 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("cap-snap-1");
+
+      const endpointSection = screen.getByLabelText("端点");
+      fireEvent.click(within(endpointSection).getByRole("button", { name: "复制连接地址" }));
+      expect(writeText).toHaveBeenLastCalledWith("unix:///run/luwu.sock");
+      fireEvent.click(within(endpointSection).getByRole("button", { name: "复制端点 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("ep-1");
+    });
   });
 
   it("没有节点时给出下一步，而不是空白", async () => {
