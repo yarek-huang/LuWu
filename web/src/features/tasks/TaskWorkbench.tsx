@@ -17,6 +17,7 @@ import type { BindingView, BotView, LuWuClient, RepositoryView, TaskView, TaskCa
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
+  CheckField,
   ConfirmDialog,
   CopyButton,
   Drawer,
@@ -247,7 +248,13 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 </p>
               )}
               <div className="form-row" style={{ alignItems: "flex-end" }}>
-                <Field label="Bot">
+                <Field
+                  label="Bot"
+                  info={{
+                    summary: "执行这条分工的 Bot，只能从本项目的 Bot 成员里选。",
+                    constraints: ["列表为空时点旁边「就地新建 Bot」，建好会自动回填到这里。"],
+                  }}
+                >
                   <Select
                     aria-label="分工的 Bot"
                     value={form.botId}
@@ -273,7 +280,14 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 )}
               </div>
               <div className="form-row" style={{ alignItems: "flex-end" }}>
-                <Field label="绑定（可选）">
+                <Field
+                  label="绑定（可选）"
+                  info={{
+                    summary: "这条分工在哪个已登记的仓库副本（绑定）上执行。",
+                    constraints: ["留空表示先不指定仓库副本，预检前再补。"],
+                    examples: [{ label: "已登记绑定", value: "/srv/luwu/core" }],
+                  }}
+                >
                   <Select
                     aria-label="分工的绑定"
                     value={form.bindingId}
@@ -298,29 +312,46 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                   </button>
                 )}
               </div>
-              <Field label="这条分工要做什么">
+              <Field
+                label="这条分工要做什么"
+                info={{
+                  summary: "交给该 Bot 的一段可交付目标，写清要完成什么。",
+                  examples: [{ label: "实现", value: "补上任务工作台的验收面板" }],
+                }}
+              >
                 <TextInput
                   aria-label="分工目标"
                   value={form.goal}
+                  placeholder="例如：补上任务工作台的验收面板"
                   onChange={(ev) => setForm({ ...form, goal: ev.target.value })}
                 />
               </Field>
-              <Field label="期望交付（可选）">
+              <Field
+                label="期望交付（可选）"
+                info={{
+                  summary: "对交付物的预期描述：期望的提交、报告或产物。",
+                  examples: [
+                    { label: "提交", value: "一个通过全部测试的提交" },
+                    { label: "报告", value: "一份说明改动范围的交付摘要" },
+                  ],
+                }}
+              >
                 <TextInput
                   aria-label="期望交付"
                   value={form.expectedDelivery}
+                  placeholder="例如：一个通过全部测试的提交"
                   onChange={(ev) => setForm({ ...form, expectedDelivery: ev.target.value })}
                 />
               </Field>
-              <label className="field field--check">
-                <input
-                  type="checkbox"
-                  aria-label="必需分工"
-                  checked={form.required}
-                  onChange={(ev) => setForm({ ...form, required: ev.target.checked })}
-                />
-                <span className="field__label">必需分工</span>
-              </label>
+              <CheckField
+                label="必需分工"
+                ariaLabel="必需分工"
+                checked={form.required}
+                info={{
+                  summary: "必需分工全部复核通过之后，任务才允许验收通过。",
+                }}
+                onChange={(checked) => setForm({ ...form, required: checked })}
+              />
               <Alert message={createAssignment.error} />
               <div className="form-row">
                 <button type="submit" className="button button--primary" disabled={createAssignment.busy}>
@@ -367,10 +398,21 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 setConfirmCancel(true);
               }}
             >
-              <Field label="取消原因">
+              <Field
+                label="取消原因"
+                info={{
+                  summary: "记录为什么取消这个任务。",
+                  constraints: [
+                    "取消只结束继续派发的意图，并登记停止意图；不会自动停掉远端进程。",
+                    "不释放名额，也不清理现场；旧进程可能仍在运行并继续计费。",
+                  ],
+                  examples: [{ label: "不再需要", value: "需求已由另一个任务覆盖" }],
+                }}
+              >
                 <TextInput
                   aria-label="取消原因"
                   value={cancelReason}
+                  placeholder="例如：需求已由另一个任务覆盖"
                   onChange={(ev) => setCancelReason(ev.target.value)}
                 />
               </Field>

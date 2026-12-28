@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import type { AcceptanceReviewView, LuWuClient } from "../../api/client";
-import { Alert, Facts, TextInput, describeError, formatTime, useAction } from "../ui/controls";
+import { Alert, Facts, InfoTip, TextInput, describeError, formatTime, useAction } from "../ui/controls";
 import { BlockerList } from "./AssignmentPanel";
 
 export type AcceptancePanelProps = {
@@ -77,7 +77,16 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           </p>
           <Facts
             rows={[
-              ["验收令牌", <span className="mono">{view.review_token}</span>],
+              [
+                "验收令牌",
+                <span className="entity-chip-group">
+                  <span className="mono">{view.review_token}</span>
+                  <InfoTip
+                    label="验收令牌"
+                    info="当前验收视图的 review_token；验收通过必须带上它，视图一变服务端会要求重新读取验收视图。"
+                  />
+                </span>,
+              ],
               ["任务修订", <span className="mono">{view.task_revision}</span>],
               ["范围修订", <span className="mono">{review.scope_revision}</span>],
               ["候选集修订", <span className="mono">{review.candidate_set_revision}</span>],
@@ -134,10 +143,28 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           });
         }}
       >
-        <label className="field">
-          <span className="field__label">验收说明（打回时必填）</span>
-          <TextInput aria-label="验收说明" value={reason} onChange={(ev) => setReason(ev.target.value)} />
-        </label>
+        <div className="field">
+          <div className="field__head">
+            <span className="field__label">验收说明（打回时必填）</span>
+            <InfoTip
+              label="验收说明"
+              info={{
+                summary: "通过时可选，打回时必填。",
+                constraints: [
+                  "验收通过会绑定当前验收视图令牌 review_token；视图变化后要重新读取验收视图。",
+                  "打回必须写明原因，任务变为已打回。",
+                ],
+                examples: [{ label: "打回原因", value: "验收项未覆盖地址切换" }],
+              }}
+            />
+          </div>
+          <TextInput
+            aria-label="验收说明"
+            value={reason}
+            placeholder="例如：验收项未覆盖地址切换"
+            onChange={(ev) => setReason(ev.target.value)}
+          />
+        </div>
         <button type="submit" className="button button--primary" disabled={accept.busy || !view}>
           验收通过
         </button>
@@ -206,10 +233,25 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
             });
           }}
         >
-          <label className="field">
-            <span className="field__label">重开原因（历史快照仍保留，不会删除）</span>
-            <TextInput aria-label="重开原因" value={reopenReason} onChange={(ev) => setReopenReason(ev.target.value)} />
-          </label>
+          <div className="field">
+            <div className="field__head">
+              <span className="field__label">重开原因（历史快照仍保留，不会删除）</span>
+              <InfoTip
+                label="重开原因"
+                info={{
+                  summary: "说明为什么要重新打开这个任务。",
+                  constraints: ["重开只把任务退回草稿；历史验收快照会保留，不会删除。"],
+                  examples: [{ label: "漏项", value: "漏了一个验收项" }],
+                }}
+              />
+            </div>
+            <TextInput
+              aria-label="重开原因"
+              value={reopenReason}
+              placeholder="例如：漏了一个验收项"
+              onChange={(ev) => setReopenReason(ev.target.value)}
+            />
+          </div>
           <button type="submit" className="button" disabled={reopen.busy}>
             显式重开
           </button>

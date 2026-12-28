@@ -28,6 +28,7 @@ import type {
 import type { PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
+  CheckField,
   CopyButton,
   EntityChip,
   Field,
@@ -350,10 +351,14 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </div>
           )}
           <div className="form-row">
-            <label className="field field--check">
-              <input type="checkbox" checked={confirmed} onChange={(ev) => setConfirmed(ev.target.checked)} />
-              <span className="field__label">我已核对这份计划，确认派发</span>
-            </label>
+            <CheckField
+              label="我已核对这份计划，确认派发"
+              checked={confirmed}
+              info={{
+                summary: "确认前先核对计划里的节点、绑定、Bot 版本、基线与阻塞项；勾选才允许派发。",
+              }}
+              onChange={setConfirmed}
+            />
             <button
               type="button"
               className="button button--primary"
@@ -390,8 +395,20 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             运行状态与核对结论分开读：核对只在服务端确认后才会说已释放。运行 ID 可由派发自动带入，也可以手动填写查看历史运行。
           </p>
           <div className="form-row">
-            <Field label="运行 ID">
-              <TextInput aria-label="运行 ID" mono value={runId} onChange={(ev) => setRunId(ev.target.value)} />
+            <Field
+              label="运行 ID"
+              info={{
+                summary: "已派发成功的运行 ID 会自动带入；也可以粘贴历史 run_id 查看那一次运行。",
+                examples: [{ label: "运行 ID", value: "run-1" }],
+              }}
+            >
+              <TextInput
+                aria-label="运行 ID"
+                mono
+                value={runId}
+                placeholder="例如：run-1"
+                onChange={(ev) => setRunId(ev.target.value)}
+              />
             </Field>
             <button
               type="button"
@@ -460,17 +477,32 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                 });
               }}
             >
-              <Field label="隔离原因">
-                <TextInput aria-label="隔离原因" value={isolateReason} onChange={(ev) => setIsolateReason(ev.target.value)} />
-              </Field>
-              <label className="field field--check">
-                <input
-                  type="checkbox"
-                  checked={riskAcknowledged}
-                  onChange={(ev) => setRiskAcknowledged(ev.target.checked)}
+              <Field
+                label="隔离原因"
+                info={{
+                  summary: "写清为什么需要隔离这次执行（收回它的输入权）。",
+                  constraints: [
+                    "隔离只收回输入权并记录处置结论；不释放名额，也不清理现场。",
+                    "旧进程可能仍在远端运行并继续计费。",
+                  ],
+                  examples: [{ label: "状态不明", value: "进程状态不明，先隔离再核对" }],
+                }}
+              >
+                <TextInput
+                  aria-label="隔离原因"
+                  value={isolateReason}
+                  placeholder="例如：进程状态不明，先隔离再核对"
+                  onChange={(ev) => setIsolateReason(ev.target.value)}
                 />
-                <span className="field__label">我知道旧进程可能仍在运行并继续计费</span>
-              </label>
+              </Field>
+              <CheckField
+                label="我知道旧进程可能仍在运行并继续计费"
+                checked={riskAcknowledged}
+                info={{
+                  summary: "隔离不会停掉旧进程；勾选表示已知晓它可能仍在远端运行并继续计费。",
+                }}
+                onChange={setRiskAcknowledged}
+              />
               <button
                 type="submit"
                 className="button button--danger"
@@ -568,7 +600,12 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               });
             }}
           >
-            <Field label="逻辑仓库">
+            <Field
+              label="逻辑仓库"
+              info={{
+                summary: "这次交付提交到哪个逻辑仓库。",
+              }}
+            >
               <Select
                 aria-label="交付的逻辑仓库"
                 value={deliveryForm.repoId}
@@ -582,7 +619,16 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                 ))}
               </Select>
             </Field>
-            <Field label="提交算法">
+            <Field
+              label="提交算法"
+              info={{
+                summary: "提交对象 ID 使用的哈希算法，需与仓库的对象格式一致。",
+                constraints: [
+                  "sha1：40 位十六进制，对应 SHA-1 仓库。",
+                  "sha256：64 位十六进制，对应 SHA-256 仓库。",
+                ],
+              }}
+            >
               <Select
                 aria-label="提交算法"
                 value={deliveryForm.algorithm}
@@ -592,26 +638,51 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                 <option value="sha256">sha256</option>
               </Select>
             </Field>
-            <Field label="提交对象 ID">
+            <Field
+              label="提交对象 ID"
+              info={{
+                summary: "完整的提交哈希；由你自己推送或发布之后取得，服务不代提交。",
+                constraints: ["填写完整哈希，不要只写前几位。", "长度随提交算法而定：sha1 为 40 位，sha256 为 64 位。"],
+                examples: [{ label: "sha1 提交", value: "3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d" }],
+              }}
+            >
               <TextInput
                 aria-label="提交对象 ID"
                 mono
                 value={deliveryForm.oid}
+                placeholder="例如：3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d"
                 onChange={(ev) => setDeliveryForm({ ...deliveryForm, oid: ev.target.value })}
               />
             </Field>
-            <Field label="摘要">
+            <Field
+              label="摘要"
+              info={{
+                summary: "一句话说明这次交付改了什么。",
+                examples: [{ label: "改动", value: "实现任务工作台与验收面板" }],
+              }}
+            >
               <TextInput
                 aria-label="交付摘要"
                 value={deliveryForm.summary}
+                placeholder="例如：实现任务工作台与验收面板"
                 onChange={(ev) => setDeliveryForm({ ...deliveryForm, summary: ev.target.value })}
               />
             </Field>
-            <Field label="位置引用（可选）">
+            <Field
+              label="位置引用（可选）"
+              info={{
+                summary: "定位这次提交的位置信息，例如分支、PR 或目录；留空表示不提供。",
+                examples: [
+                  { label: "分支", value: "refs/heads/feat/x" },
+                  { label: "PR", value: "PR #12" },
+                ],
+              }}
+            >
               <TextInput
                 aria-label="位置引用"
                 mono
                 value={deliveryForm.locationRef}
+                placeholder="例如：refs/heads/feat/x"
                 onChange={(ev) => setDeliveryForm({ ...deliveryForm, locationRef: ev.target.value })}
               />
             </Field>
@@ -659,7 +730,12 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                           });
                         }}
                       >
-                        <Field label="复核结论">
+                        <Field
+                          label="复核结论"
+                          info={{
+                            summary: "通过：进入下一步；打回：保留记录并退回上游重新预检或重试。",
+                          }}
+                        >
                           <Select
                             aria-label="复核结论"
                             value={reviewForm.decision}
@@ -671,11 +747,18 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                             <option value="reject">打回</option>
                           </Select>
                         </Field>
-                        <Field label="复核理由">
+                        <Field
+                          label="复核理由"
+                          info={{
+                            summary: "说明通过或打回的原因，会随复核记录保留。",
+                            examples: [{ label: "通过", value: "核对过改动与测试结果" }],
+                          }}
+                        >
                           <TextArea
                             aria-label="复核理由"
                             rows={2}
                             value={reviewForm.reason}
+                            placeholder="例如：核对过改动与测试结果"
                             onChange={(ev) => setReviewForm({ ...reviewForm, reason: ev.target.value })}
                           />
                         </Field>
