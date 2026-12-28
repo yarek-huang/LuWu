@@ -12,10 +12,13 @@ import {
   Alert,
   Drawer,
   Field,
+  ModalDialog,
   Select,
   TextArea,
   TextInput,
   describeError,
+  handleSelectableRowClick,
+  handleSelectableRowKeyDown,
   useAction,
 } from "../ui/controls";
 import { taskStateLabel } from "./AcceptancePanel";
@@ -65,7 +68,10 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   const [goal, setGoal] = useState(EMPTY_FORM.goal);
   const [items, setItems] = useState<ItemDraft[]>(EMPTY_FORM.items);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [projectCreateOpen, setProjectCreateOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
   const create = useAction();
+  const createProject = useAction();
   const loadRef = useRef(0);
 
   useEffect(() => {
@@ -79,6 +85,31 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       }
     })();
   }, [client, props.initialProjectId]);
+
+  /** 选中一条任务：记在本地并通知外壳记住（切页回来能恢复）。 */
+  const selectTask = useCallback(
+    (taskId: string) => {
+      setSelectedTaskId(taskId);
+      props.onSelectTask?.(taskId);
+    },
+    [props.onSelectTask],
+  );
+
+  // 空项目就地新建：建好之后项目列表刷新、自动设为当前 projectId，直接可以分派任务。
+  const submitProject = useCallback(() => {
+    const name = newProjectName.trim();
+    if (name === "" || typeof client.createProject !== "function") return;
+    void createProject.run(async () => {
+      const created = await client.createProject(name);
+      const page = await client.listProjects();
+      const list = page.projects ?? [];
+      setProjects(list.some((item) => item.id === created.id) ? list : [...list, created]);
+      setProjectId(created.id);
+      setNewProjectName("");
+      setProjectCreateOpen(false);
+      props.onProjectChange?.(created.id);
+    });
+  }, [client, createProject, newProjectName, props.onProjectChange]);
 
   // 外壳切了「当前项目」：任务页立即联动到那个项目的任务。
   useEffect(() => {
@@ -191,7 +222,22 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       {projects !== null && projects.length === 0 && (
         <div className="empty">
           <strong>还没有项目</strong>
-          任务属于项目：先到项目页创建一个项目。
+          任务属于项目：{typeof client.createProject === "function" ? "先在这里新建第一个项目，建好就能直接分派任务。" : "先到项目页创建一个项目。"}
+          {typeof client.createProject === "function" && (
+            <div className="form-row" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="button button--primary"
+                onClick={() => {
+                  createProject.clear();
+                  setNewProjectName("");
+                  setProjectCreateOpen(true);
+                }}
+              >
+                新建第一个项目
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -222,17 +268,13 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                   const selected = selectedTaskId === task.id;
                   return (
                     <li
-                      className="row row--stack"
+                      className={`row row--stack row--selectable${selected ? " row--selected" : ""}`}
                       key={task.id}
-                      style={
-                        selected
-                          ? {
-                              paddingLeft: 10,
-                              borderLeft: "3px solid var(--fact-action)",
-                              background: "var(--fact-action-soft)",
-                            }
-                          : { paddingLeft: 13 }
-                      }
+                      tabIndex={0}
+                      data-selectable-row="true"
+                      aria-current={selected ? "true" : undefined}
+                      onClick={(ev) => handleSelectableRowClick(ev, () => selectTask(task.id))}
+                      onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectTask(task.id))}
                     >
                       <div>
                         <div className="row__headline">
@@ -248,10 +290,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                           type="button"
                           className="button button--sm"
                           aria-current={selected ? "true" : undefined}
-                          onClick={() => {
-                            setSelectedTaskId(task.id);
-                            props.onSelectTask?.(task.id);
-                          }}
+                          onClick={() => selectTask(task.id)}
                         >
                           管理工作台
                         </button>
@@ -274,16 +313,68 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
 
           <div className="master-detail__detail">
             {selectedTaskId ? (
-              <TaskWorkbench client={client} taskId={selectedTaskId} onOpenDetail={props.onOpenDetail} />
+              <TaskWorkbench
+                client={client}
+                taskId={selectedTaskId}
+                onOpenDetail={props.onOpenDetail}
+                onPendingBlocksChanged={props.onPendingBlocksChanged}
+              />
             ) : (
               <div className="empty">
                 <strong>选一个任务开始</strong>
-                点左侧的「管理工作台」：分工预检、派发确认、交付复核与人工验收都在这里收口。
+                点左侧的任务行（或「管理工作台」）：分工预检、派发确认、交付复核与人工验收都在这里收口，右侧常驻终端停靠栏可以直接边看终端边推进。
               </div>
             )}
           </div>
         </div>
       )}
+
+      <ModalDialog
+        open={projectCreateOpen}
+        title="新建项目"
+        subtitle="项目是任务、Bot 与绑定的归属；建好后自动切换为当前项目。"
+        onClose={() => {
+          if (!createProject.busy) setProjectCreateOpen(false);
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => setProjectCreateOpen(false)}
+              disabled={createProject.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={submitProject}
+              disabled={createProject.busy || newProjectName.trim() === ""}
+            >
+              创建项目
+            </button>
+          </>
+        }
+      >
+        <form
+          aria-label="新建项目表单"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            submitProject();
+          }}
+        >
+          <Field label="项目名">
+            <TextInput
+              aria-label="项目名"
+              value={newProjectName}
+              placeholder="例如：LuWu 控制面"
+              onChange={(ev) => setNewProjectName(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={createProject.error} />
+      </ModalDialog>
 
       <Drawer
         open={createOpen}

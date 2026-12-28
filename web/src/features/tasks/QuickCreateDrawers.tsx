@@ -1,0 +1,376 @@
+// 缺前置资源时就地补齐的小弹窗：新建 Bot 与登记绑定。
+//
+// 分工抽屉里一旦发现「这个项目还没有 Bot / 还没有绑定」，不再把人打发去项目页
+// 折返：就在这里建一个，建好之后由外层刷新列表并把新建的 Bot / 绑定自动回填进
+// 分工表单。所有写动作只走既有接口；Bot 的首个版本配置按 BotConfigView 的必填
+// 字段给合理默认值（工具模式 interactive-pty、预算、成本来源等），人随时可以在
+// 项目页追加版本。绑定登记为待确认（confirmed: false），确认动作仍在项目页完成；
+// 还没有逻辑仓库时可以先在弹窗里建一个逻辑仓库再绑定。
+
+import { useCallback, useEffect, useState } from "react";
+
+import type { BindingView, BotView, LuWuClient, NodeView, RepositoryView } from "../../api/client";
+import {
+  Alert,
+  Field,
+  ModalDialog,
+  Select,
+  TextInput,
+  describeError,
+  useAction,
+} from "../ui/controls";
+import { IconPlus } from "../ui/icons";
+
+// ------------------------------------------------------------- 新建 Bot
+
+const DEFAULT_TOOL_NAME = "codex";
+const DEFAULT_MAX_CONCURRENCY = "1";
+
+// BotConfigView 除角色与工具名之外都是固定默认值：首个版本可跑就够，后续改动
+// 走追加版本。
+function buildBotConfig(role: string, toolName: string) {
+  return {
+    role,
+    scope: ["."],
+    tool: { name: toolName, mode: "interactive-pty" },
+    allowed_tools: [toolName],
+    cost_source: { category: "subscription", known: true },
+    budget: {
+      input_limit_bytes: 200000,
+      reserved_output_bytes: 40000,
+      reserved_system_bytes: 20000,
+    },
+    materials: [] as { material_id: string; required: boolean; ordinal: number }[],
+  };
+}
+
+export type BotQuickCreateDialogProps = {
+  client: LuWuClient;
+  projectId: string;
+  open: boolean;
+  onClose: () => void;
+  /** 创建成功：外层刷新 Bot 列表并把新 Bot 回填进分工表单。 */
+  onCreated: (bot: BotView) => void | Promise<void>;
+};
+
+export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Element | null {
+  const { client, projectId, open, onClose } = props;
+  const [name, setName] = useState("");
+  const [role, setRole] = useState("");
+  const [toolName, setToolName] = useState(DEFAULT_TOOL_NAME);
+  const [concurrency, setConcurrency] = useState(DEFAULT_MAX_CONCURRENCY);
+  const action = useAction();
+
+  const reset = useCallback(() => {
+    setName("");
+    setRole("");
+    setToolName(DEFAULT_TOOL_NAME);
+    setConcurrency(DEFAULT_MAX_CONCURRENCY);
+    action.clear();
+  }, [action]);
+
+  useEffect(() => {
+    if (open) reset();
+    // 只在打开的那一帧清空表单；action 的回调是稳定的。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const close = useCallback(() => {
+    if (action.busy) return;
+    onClose();
+  }, [action.busy, onClose]);
+
+  const trimmedName = name.trim();
+  const trimmedRole = role.trim();
+  const parsedConcurrency = Number.parseInt(concurrency, 10);
+  const validConcurrency = Number.isFinite(parsedConcurrency) && parsedConcurrency > 0;
+  const canSubmit = trimmedName !== "" && trimmedRole !== "" && validConcurrency;
+
+  const submit = () => {
+    if (!canSubmit) return;
+    void action.run(async () => {
+      const tool = toolName.trim() || DEFAULT_TOOL_NAME;
+      const created = await client.createBot(projectId, {
+        name: trimmedName,
+        max_concurrency: parsedConcurrency,
+        enabled: true,
+        config: buildBotConfig(trimmedRole, tool),
+      });
+      await props.onCreated(created);
+    });
+  };
+
+  return (
+    <ModalDialog
+      open={open}
+      title="就地新建 Bot"
+      subtitle="建好的 Bot 会自动回填进「创建分工」的 Bot 下拉框。"
+      onClose={close}
+      footer={
+        <>
+          <button type="button" className="button button--quiet" onClick={close} disabled={action.busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="button button--primary"
+            onClick={submit}
+            disabled={action.busy || !canSubmit}
+          >
+            创建 Bot
+          </button>
+        </>
+      }
+    >
+      {open && (
+        <form
+          aria-label="就地新建 Bot 表单"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            submit();
+          }}
+        >
+          <Field label="Bot 名字">
+            <TextInput
+              aria-label="Bot 名字"
+              value={name}
+              placeholder="例如：实现 Bot"
+              onChange={(ev) => setName(ev.target.value)}
+            />
+          </Field>
+          <Field label="角色">
+            <TextInput
+              aria-label="Bot 角色"
+              value={role}
+              placeholder="例如：实现工程师"
+              onChange={(ev) => setRole(ev.target.value)}
+            />
+          </Field>
+          <div className="form-row">
+            <Field label="编程工具名" hint="默认 codex">
+              <TextInput
+                aria-label="编程工具名"
+                mono
+                value={toolName}
+                onChange={(ev) => setToolName(ev.target.value)}
+              />
+            </Field>
+            <Field label="并发名额上限">
+              <TextInput
+                aria-label="并发名额上限"
+                type="number"
+                min={1}
+                value={concurrency}
+                onChange={(ev) => setConcurrency(ev.target.value)}
+              />
+            </Field>
+          </div>
+          <Alert message={action.error} />
+        </form>
+      )}
+    </ModalDialog>
+  );
+}
+
+// ----------------------------------------------------------- 登记绑定
+
+export type BindingQuickCreateDialogProps = {
+  client: LuWuClient;
+  projectId: string;
+  open: boolean;
+  repositories: RepositoryView[];
+  onClose: () => void;
+  /** 登记成功：外层刷新绑定列表并把新绑定回填进分工表单。 */
+  onCreated: (binding: BindingView) => void | Promise<void>;
+  /** 在弹窗里顺手新建的逻辑仓库：外层把它并进自己的仓库列表。 */
+  onRepositoryCreated?: (repo: RepositoryView) => void;
+};
+
+export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): JSX.Element | null {
+  const { client, projectId, open, repositories, onClose } = props;
+  const [repoList, setRepoList] = useState<RepositoryView[]>(repositories);
+  const [repoId, setRepoId] = useState("");
+  const [nodes, setNodes] = useState<NodeView[]>([]);
+  const [nodeId, setNodeId] = useState("");
+  const [path, setPath] = useState("");
+  const [repoKey, setRepoKey] = useState("");
+  const [nodesNote, setNodesNote] = useState<string | null>(null);
+  const action = useAction();
+  const repoAction = useAction();
+
+  // 打开的那一帧初始化：仓库清单只在打开时取 props 的快照，之后在弹窗里新建的
+  // 仓库由 createRepository 自己并进 repoList，不再被 props 的变化重置表单。
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!open) return;
+    setRepoList(repositories);
+    setRepoId("");
+    setNodeId("");
+    setPath("");
+    setRepoKey("");
+    setNodesNote(null);
+    action.clear();
+    repoAction.clear();
+    // 节点清单在打开时读一次：登记绑定要选一个节点。
+    let cancelled = false;
+    void (async () => {
+      if (typeof client.listNodes !== "function") {
+        setNodes([]);
+        return;
+      }
+      try {
+        const list = await client.listNodes();
+        if (cancelled) return;
+        setNodes(Array.isArray(list) ? list : []);
+      } catch (err) {
+        if (cancelled) return;
+        setNodes([]);
+        setNodesNote(describeError(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // 只在打开的那一帧初始化。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const close = useCallback(() => {
+    if (action.busy || repoAction.busy) return;
+    onClose();
+  }, [action.busy, repoAction.busy, onClose]);
+
+  const canSubmit = repoId !== "" && nodeId !== "" && path.trim() !== "";
+
+  const createRepository = () => {
+    const key = repoKey.trim();
+    if (key === "" || typeof client.createRepository !== "function") return;
+    void repoAction.run(async () => {
+      const created = await client.createRepository(projectId, key, "");
+      setRepoList((prev) => (prev.some((repo) => repo.id === created.id) ? prev : [...prev, created]));
+      setRepoId(created.id);
+      setRepoKey("");
+      props.onRepositoryCreated?.(created);
+    });
+  };
+
+  const submit = () => {
+    if (!canSubmit) return;
+    void action.run(async () => {
+      const created = await client.createBinding(projectId, {
+        repo_id: repoId,
+        node_id: nodeId,
+        path: path.trim(),
+        confirmed: false,
+      });
+      await props.onCreated(created);
+    });
+  };
+
+  return (
+    <ModalDialog
+      open={open}
+      title="就地登记绑定"
+      subtitle="登记后的绑定是待确认状态；登记好会自动回填进「创建分工」的绑定下拉框。"
+      onClose={close}
+      footer={
+        <>
+          <button
+            type="button"
+            className="button button--quiet"
+            onClick={close}
+            disabled={action.busy || repoAction.busy}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="button button--primary"
+            onClick={submit}
+            disabled={action.busy || !canSubmit}
+          >
+            登记绑定
+          </button>
+        </>
+      }
+    >
+      {open && (
+        <form
+          aria-label="就地登记绑定表单"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            submit();
+          }}
+        >
+          <Field label="逻辑仓库">
+            <Select
+              aria-label="绑定的逻辑仓库"
+              value={repoId}
+              onChange={(ev) => setRepoId(ev.target.value)}
+            >
+              <option value="">选择逻辑仓库</option>
+              {repoList.map((repo) => (
+                <option key={repo.id} value={repo.id}>
+                  {repo.logical_key}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          {typeof client.createRepository === "function" && (
+            <div className="form-row" style={{ alignItems: "flex-end" }}>
+              <Field label="逻辑仓库标识" hint="还没有逻辑仓库时就在这里先建一个">
+                <TextInput
+                  aria-label="逻辑仓库标识"
+                  mono
+                  value={repoKey}
+                  placeholder="例如：luwu-core"
+                  onChange={(ev) => setRepoKey(ev.target.value)}
+                />
+              </Field>
+              <button
+                type="button"
+                className="button button--sm"
+                disabled={repoAction.busy || repoKey.trim() === ""}
+                onClick={createRepository}
+              >
+                <IconPlus size={14} />
+                登记逻辑仓库
+              </button>
+            </div>
+          )}
+          <Alert message={repoAction.error} />
+
+          <Field label="节点">
+            <Select aria-label="绑定的节点" value={nodeId} onChange={(ev) => setNodeId(ev.target.value)}>
+              <option value="">选择节点</option>
+              {nodes.map((node) => (
+                <option key={node.id} value={node.id}>
+                  {node.display_name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {nodesNote && <Alert message={nodesNote} />}
+          {nodes.length === 0 && !nodesNote && (
+            <p className="label">还没有登记节点：先到节点页登记一个执行节点，再回来绑定。</p>
+          )}
+
+          <Field label="节点上的目录">
+            <TextInput
+              aria-label="节点上的目录"
+              mono
+              value={path}
+              placeholder="例如：/srv/luwu/core"
+              onChange={(ev) => setPath(ev.target.value)}
+            />
+          </Field>
+
+          <Alert message={action.error} />
+        </form>
+      )}
+    </ModalDialog>
+  );
+}
