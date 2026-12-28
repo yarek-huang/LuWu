@@ -65,17 +65,8 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
     };
   }, [loadTask]);
 
-  if (error) {
-    return (
-      <p role="alert" className="ledger__detail" style={{ color: "var(--brick)" }}>
-        {error}
-      </p>
-    );
-  }
-  if (!task) {
-    return <p className="ledger__session">正在读取任务……</p>;
-  }
-
+  // 终端的读取与任务本身同时开始：停靠栏首帧就挂载，任务与会话并行读取、同批落地，
+  // 不会因为「等任务出来才挂停靠栏」而多隔一帧。
   return (
     <TerminalDock
       client={client}
@@ -83,44 +74,54 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
       sessionId={sessionId}
       onPendingBlocksChanged={props.onPendingBlocksChanged}
     >
-      <div className="row__headline">
-        <h2 className="task__title">{task.title}</h2>
-        <span className="badge">{taskStateLabel(task.state)}</span>
-        <span className="label mono">修订 {task.revision}</span>
-      </div>
-      <p className="task__goal">{task.goal}</p>
+      {error ? (
+        <p role="alert" className="ledger__detail" style={{ color: "var(--brick)" }}>
+          {error}
+        </p>
+      ) : !task ? (
+        <p className="ledger__session">正在读取任务……</p>
+      ) : (
+        <>
+          <div className="row__headline">
+            <h2 className="task__title">{task.title}</h2>
+            <span className="badge">{taskStateLabel(task.state)}</span>
+            <span className="label mono">修订 {task.revision}</span>
+          </div>
+          <p className="task__goal">{task.goal}</p>
 
-      <div className="form-row" style={{ marginTop: 12, marginBottom: 4 }}>
-        <SegmentedTabs<DetailView>
-          label="任务详情视图"
-          value={view}
-          onChange={setView}
-          options={[
-            { value: "overview", label: "概览与终端" },
-            { value: "workbench", label: "分工与验收" },
-          ]}
-        />
-      </div>
+          <div className="form-row" style={{ marginTop: 12, marginBottom: 4 }}>
+            <SegmentedTabs<DetailView>
+              label="任务详情视图"
+              value={view}
+              onChange={setView}
+              options={[
+                { value: "overview", label: "概览与终端" },
+                { value: "workbench", label: "分工与验收" },
+              ]}
+            />
+          </div>
 
-      {view === "overview" && (
-        <section className="section" aria-label="验收项">
-          <h3 className="section__title">验收项</h3>
-          <ul className="items">
-            {task.acceptance_items.map((item) => (
-              <li className="items__row" key={item.item_id}>
-                <span className={`tick tick--${item.required ? "ok" : "off"}`} aria-hidden="true" />
-                <span className="items__text">{item.text}</span>
-                <span className="items__method">
-                  {item.required ? "必需" : "可选"} · {methodLabel(item.verification_method)}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </section>
+          {view === "overview" && (
+            <section className="section" aria-label="验收项">
+              <h3 className="section__title">验收项</h3>
+              <ul className="items">
+                {task.acceptance_items.map((item) => (
+                  <li className="items__row" key={item.item_id}>
+                    <span className={`tick tick--${item.required ? "ok" : "off"}`} aria-hidden="true" />
+                    <span className="items__text">{item.text}</span>
+                    <span className="items__method">
+                      {item.required ? "必需" : "可选"} · {methodLabel(item.verification_method)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {/* 工作台自己不再挂停靠栏：终端停靠栏在页面上方这一层保持常驻，切页签不断连。 */}
+          {view === "workbench" && <TaskWorkbench client={client} taskId={taskId} hideTerminalDock />}
+        </>
       )}
-
-      {/* 工作台自己不再挂停靠栏：终端停靠栏在页面上方这一层保持常驻，切页签不断连。 */}
-      {view === "workbench" && <TaskWorkbench client={client} taskId={taskId} hideTerminalDock />}
     </TerminalDock>
   );
 }
