@@ -754,4 +754,130 @@ describe("项目页", () => {
       expect(writeText).toHaveBeenLastCalledWith("bot-1");
     });
   });
+
+  it("登记仓库与登记绑定的字段 ⓘ 展示约束与示例，示例旁复制按钮写入剪贴板", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient();
+    await withClipboard({ writeText }, async () => {
+      render(<ProjectsPage client={client} />);
+      await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+      await openFirstProject();
+      await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+
+      // 登记逻辑仓库：标识与默认基线的说明、约束与示例。
+      fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
+      const repoDialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
+      fireEvent.click(within(repoDialog).getByRole("button", { name: "逻辑仓库标识填写说明" }));
+      let popover = screen.getByRole("region", { name: "逻辑仓库标识填写说明" });
+      expect(within(popover).getByText("同一项目内唯一")).toBeTruthy();
+      expect(within(popover).getByText("luwu-core")).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*luwu-core/ }));
+      expect(writeText).toHaveBeenLastCalledWith("luwu-core");
+
+      fireEvent.click(within(repoDialog).getByRole("button", { name: "默认基线（可选）填写说明" }));
+      popover = screen.getByRole("region", { name: "默认基线（可选）填写说明" });
+      expect(within(popover).getByText(/40 位十六进制/)).toBeTruthy();
+      // 第一条说明浮层在点开第二个时自动收起。
+      expect(screen.queryByRole("region", { name: "逻辑仓库标识填写说明" })).toBeNull();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "默认基线（可选）填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "登记逻辑仓库" })).toBeTruthy();
+      fireEvent.click(within(repoDialog).getByRole("button", { name: "取消" }));
+
+      // 登记仓库绑定抽屉：三个字段的说明与目录示例。
+      fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+      await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
+      const drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
+      fireEvent.click(within(drawer).getByRole("button", { name: "节点上的目录填写说明" }));
+      popover = screen.getByRole("region", { name: "节点上的目录填写说明" });
+      expect(within(popover).getByText(/必须在节点的允许根目录内/)).toBeTruthy();
+      expect(within(popover).getByText("/srv/luwu/core")).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*\/srv\/luwu\/core/ }));
+      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu/core");
+      // 第一次 Escape 只关浮层，抽屉仍在。
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "节点上的目录填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "登记仓库绑定" })).toBeTruthy();
+    });
+  });
+
+  it("人工确认绑定：「工作区有未提交改动」的 ⓘ 只开说明，不误切复选框", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+    await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
+    const dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
+    const checkbox = within(dialog).getByLabelText("工作区有未提交改动") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "工作区有未提交改动填写说明" }));
+    const popover = screen.getByRole("region", { name: "工作区有未提交改动填写说明" });
+    expect(within(popover).getByText(/如实登记工作区是否有未提交改动/)).toBeTruthy();
+    // 点 ⓘ 不会顺带切换勾选态；Escape 只关浮层不关弹窗，仍不勾选。
+    expect(checkbox.checked).toBe(false);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "工作区有未提交改动填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "人工确认仓库绑定" })).toBeTruthy();
+    expect(checkbox.checked).toBe(false);
+
+    // 复选框本身仍能正常勾选。
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+  });
+
+  it("创建 Bot 抽屉的字段 ⓘ 展示说明与示例，抽屉内仍能按标签命中输入控件", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
+    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "编程工具名填写说明" }));
+    const popover = screen.getByRole("region", { name: "编程工具名填写说明" });
+    expect(within(popover).getByText("codex")).toBeTruthy();
+    expect(within(popover).getByText("claude")).toBeTruthy();
+    expect(within(popover).getByText("pi")).toBeTruthy();
+    // 第一次 Escape 只关浮层，不关创建 Bot 抽屉。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "编程工具名填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "创建 Bot" })).toBeTruthy();
+
+    // 其余字段的 ⓘ 也可用；并发名额说明给出正整数约束，成本来源说明「未知」不会记成零成本。
+    fireEvent.click(within(drawer).getByRole("button", { name: "并发名额上限填写说明" }));
+    expect(within(screen.getByRole("region", { name: "并发名额上限填写说明" })).getByText("正整数")).toBeTruthy();
+    fireEvent.click(within(drawer).getByRole("button", { name: "成本来源填写说明" }));
+    const costPopover = screen.getByRole("region", { name: "成本来源填写说明" });
+    expect(within(costPopover).getByText(/不会记成零成本/)).toBeTruthy();
+
+    // 带 ⓘ 的字段不破坏 getByLabelText 命中输入控件。
+    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).placeholder).toContain("codex");
+    expect((within(drawer).getByLabelText("Bot 名字") as HTMLInputElement).placeholder).toContain("实现 Bot");
+  });
+
+  it("修改项目名称弹窗的「新的项目名」ⓘ 说明 If-Match 防覆盖，输入框仍可用", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    fireEvent.click(screen.getByRole("button", { name: "改名" }));
+    const dialog = screen.getByRole("dialog", { name: "修改项目名称" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "新的项目名填写说明" }));
+    const popover = screen.getByRole("region", { name: "新的项目名填写说明" });
+    expect(within(popover).getByText(/If-Match/)).toBeTruthy();
+    expect(within(popover).getByText(/修订冲突/)).toBeTruthy();
+
+    const input = within(dialog).getByLabelText("新的项目名") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "控制面 v2" } });
+    expect(input.value).toBe("控制面 v2");
+  });
 });

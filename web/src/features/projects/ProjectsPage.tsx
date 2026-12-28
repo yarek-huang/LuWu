@@ -27,6 +27,7 @@ import type {
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
+  CheckField,
   CopyButton,
   Drawer,
   EntityChip,
@@ -41,6 +42,7 @@ import {
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
   useAction,
+  type InfoContent,
 } from "../ui/controls";
 import { IconCheck, IconEye, IconFolder, IconPlus } from "../ui/icons";
 
@@ -79,6 +81,108 @@ function CopyableValue(props: { value: string; label: string; children?: ReactNo
     </span>
   );
 }
+
+// 表单字段的填写说明（Issue #57）：口径以 docs/usage/project.md 与 docs/usage/bot.md 为准。
+const PROJECT_NAME_INFO: InfoContent = {
+  summary: "项目是任务与仓库的归属，名字用来在项目列表里辨认它。",
+  examples: [{ value: "LuWu 控制面" }],
+};
+
+const PROJECT_RENAME_INFO: InfoContent = {
+  summary: "改名会带上页面读到的修订（If-Match）防覆盖：别人先改了会提示修订冲突，而不是盖掉对方。",
+};
+
+const REPO_KEY_INFO: InfoContent = {
+  summary: "逻辑仓库的标识，同一项目内唯一，建议用小写短横线。",
+  constraints: ["同一项目内唯一", "建议小写短横线"],
+  examples: [{ value: "luwu-core" }],
+};
+
+const REPO_BASELINE_INFO: InfoContent = {
+  summary: "仓库的默认基线，可留空；留空表示暂不指定基线，保存时不做任何补全。",
+  constraints: ["完整 Git 提交 ID（40 位十六进制）"],
+  examples: [{ label: "40 位提交 ID", value: "0123456789abcdef0123456789abcdef01234567" }],
+};
+
+const BINDING_REPO_INFO: InfoContent = {
+  summary: "要绑定到这个节点上的逻辑仓库；同一逻辑仓库可在多个节点各有一份副本。",
+};
+
+const BINDING_NODE_INFO: InfoContent = {
+  summary: "绑定落在哪个节点上；同一节点上的重复占用会被拒绝。",
+};
+
+const BINDING_PATH_INFO: InfoContent = {
+  summary: "该逻辑仓库在节点上的目录，必须在节点的允许根目录内，同一节点不重复占用。",
+  examples: [{ label: "Linux", value: "/srv/luwu/core" }],
+};
+
+const CONFIRM_HEAD_INFO: InfoContent = {
+  summary: "人工核对得到的完整提交 ID，不是节点自报；确认后绑定进入已确认态。",
+  constraints: ["40 位或 64 位十六进制提交 ID"],
+  examples: [{ label: "40 位提交 ID", value: "0123456789abcdef0123456789abcdef01234567" }],
+};
+
+const CONFIRM_DIRTY_INFO: InfoContent = {
+  summary: "如实登记工作区是否有未提交改动，供预检与交付判断。",
+};
+
+const BOT_NAME_INFO: InfoContent = {
+  summary: "Bot 在项目里的显示名。",
+  examples: [{ value: "实现 Bot" }],
+};
+
+const BOT_CONCURRENCY_INFO: InfoContent = {
+  summary: "同一个 Bot 同时派发的执行数上限，默认 1。",
+  constraints: ["正整数"],
+  examples: [{ value: "1" }],
+};
+
+const BOT_ROLE_INFO: InfoContent = {
+  summary: "Bot 承担的角色，会写进装配上下文。",
+  examples: [{ value: "实现工程师" }],
+};
+
+const BOT_CONVENTIONS_INFO: InfoContent = {
+  summary: "写进上下文的角色交付约定，可选。",
+  examples: [{ value: "交付前先补测试" }],
+};
+
+const BOT_TOOL_INFO: InfoContent = {
+  summary: "节点上已安装的编程工具名。",
+  constraints: ["与节点上实际安装的工具名一致"],
+  examples: [{ value: "codex" }, { value: "claude" }, { value: "pi" }],
+};
+
+const BOT_ALLOWED_TOOLS_INFO: InfoContent = {
+  summary: "允许这个 Bot 选用的工具清单，逗号分隔；留空时按工具名填入。",
+  constraints: ["只能在其内选用"],
+  examples: [{ value: "codex, claude" }],
+};
+
+const BOT_SCOPE_INFO: InfoContent = {
+  summary: "Bot 可改动的仓库相对路径，逗号分隔。",
+  examples: [{ value: "." }, { value: "src, web" }],
+};
+
+const BOT_INPUT_LIMIT_INFO: InfoContent = {
+  summary: "一次装配允许的输入字节预算，默认 200000。",
+  examples: [{ value: "200000" }],
+};
+
+const BOT_RESERVED_OUTPUT_INFO: InfoContent = {
+  summary: "一次装配为输出预留的字节预算，默认 40000。",
+  examples: [{ value: "40000" }],
+};
+
+const BOT_RESERVED_SYSTEM_INFO: InfoContent = {
+  summary: "一次装配为系统提示预留的字节预算，默认 20000。",
+  examples: [{ value: "20000" }],
+};
+
+const BOT_COST_INFO: InfoContent = {
+  summary: "执行成本的来源；无法确认时选「未知」，不会记成零成本。",
+};
 
 type ProjectTab = "repos" | "bindings" | "bots";
 
@@ -344,7 +448,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             void submitCreate();
           }}
         >
-          <Field label="项目名">
+          <Field label="项目名" info={PROJECT_NAME_INFO}>
             <TextInput
               aria-label="项目名"
               value={newName}
@@ -389,9 +493,10 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             void submitRename();
           }}
         >
-          <Field label="新的项目名">
+          <Field label="新的项目名" info={PROJECT_RENAME_INFO}>
             <TextInput
               aria-label="新的项目名"
+              placeholder="例如：LuWu 控制面"
               value={renaming?.name ?? ""}
               onChange={(ev) =>
                 setRenaming((cur) => (cur ? { id: cur.id, name: ev.target.value } : cur))
@@ -647,7 +752,7 @@ function RepositorySection(props: {
             void submit();
           }}
         >
-          <Field label="逻辑仓库标识">
+          <Field label="逻辑仓库标识" info={REPO_KEY_INFO}>
             <TextInput
               aria-label="逻辑仓库标识"
               value={logicalKey}
@@ -655,10 +760,11 @@ function RepositorySection(props: {
               placeholder="例如：luwu-core"
             />
           </Field>
-          <Field label="默认基线（可选）">
+          <Field label="默认基线（可选）" info={REPO_BASELINE_INFO}>
             <TextInput
               aria-label="默认基线"
               mono
+              placeholder="例如：40 位提交 ID"
               value={baseline}
               onChange={(ev) => setBaseline(ev.target.value)}
             />
@@ -865,7 +971,7 @@ function BindingSection(props: {
             void submitCreate();
           }}
         >
-          <Field label="逻辑仓库">
+          <Field label="逻辑仓库" info={BINDING_REPO_INFO}>
             <Select
               aria-label="绑定的逻辑仓库"
               value={repoId}
@@ -879,7 +985,7 @@ function BindingSection(props: {
               ))}
             </Select>
           </Field>
-          <Field label="节点">
+          <Field label="节点" info={BINDING_NODE_INFO}>
             <Select
               aria-label="绑定的节点"
               value={nodeId}
@@ -893,10 +999,11 @@ function BindingSection(props: {
               ))}
             </Select>
           </Field>
-          <Field label="节点上的目录">
+          <Field label="节点上的目录" info={BINDING_PATH_INFO}>
             <TextInput
               aria-label="绑定目录"
               mono
+              placeholder="例如：/srv/luwu/core"
               value={path}
               onChange={(ev) => setPath(ev.target.value)}
             />
@@ -938,26 +1045,25 @@ function BindingSection(props: {
             void submitConfirm();
           }}
         >
-          <Field label="人工确认的 HEAD">
+          <Field label="人工确认的 HEAD" info={CONFIRM_HEAD_INFO}>
             <TextInput
               aria-label="确认的 HEAD"
               mono
+              placeholder="例如：40 位或 64 位提交 ID"
               value={confirming?.headOid ?? ""}
               onChange={(ev) =>
                 setConfirming((cur) => (cur ? { ...cur, headOid: ev.target.value } : cur))
               }
             />
           </Field>
-          <label className="field field--check">
-            <input
-              type="checkbox"
-              checked={confirming?.dirty ?? false}
-              onChange={(ev) =>
-                setConfirming((cur) => (cur ? { ...cur, dirty: ev.target.checked } : cur))
-              }
-            />
-            <span className="field__label">工作区有未提交改动</span>
-          </label>
+          <CheckField
+            label="工作区有未提交改动"
+            checked={confirming?.dirty ?? false}
+            onChange={(checked) =>
+              setConfirming((cur) => (cur ? { ...cur, dirty: checked } : cur))
+            }
+            info={CONFIRM_DIRTY_INFO}
+          />
         </form>
         <Alert message={confirm.error} />
       </ModalDialog>
@@ -1279,7 +1385,7 @@ function BotConfigGroups(props: {
         <legend style={GROUP_LEGEND}>身份与调度</legend>
         <div style={GROUP_GRID}>
           {identity && (
-            <Field label="Bot 名字">
+            <Field label="Bot 名字" info={BOT_NAME_INFO}>
               <TextInput
                 aria-label="Bot 名字"
                 value={identity.name}
@@ -1289,16 +1395,17 @@ function BotConfigGroups(props: {
             </Field>
           )}
           {identity && (
-            <Field label="并发名额上限">
+            <Field label="并发名额上限" info={BOT_CONCURRENCY_INFO}>
               <TextInput
                 aria-label="并发名额上限"
                 mono
+                placeholder="例如：1"
                 value={identity.maxConcurrency}
                 onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
               />
             </Field>
           )}
-          <Field label="角色">
+          <Field label="角色" info={BOT_ROLE_INFO}>
             <TextInput
               aria-label="角色"
               value={draft.role}
@@ -1306,11 +1413,12 @@ function BotConfigGroups(props: {
               placeholder="例如：实现工程师"
             />
           </Field>
-          <Field label="约定（可选）">
+          <Field label="约定（可选）" info={BOT_CONVENTIONS_INFO}>
             <TextInput
               aria-label="约定（可选）"
               value={draft.conventions}
               onChange={(ev) => set({ conventions: ev.target.value })}
+              placeholder="例如：交付前先补测试"
             />
           </Field>
         </div>
@@ -1319,26 +1427,29 @@ function BotConfigGroups(props: {
       <fieldset className="itemset">
         <legend style={GROUP_LEGEND}>编程工具与作用域</legend>
         <div style={GROUP_GRID}>
-          <Field label="编程工具名">
+          <Field label="编程工具名" info={BOT_TOOL_INFO}>
             <TextInput
               aria-label="编程工具名"
               mono
+              placeholder="例如：codex"
               value={draft.toolName}
               onChange={(ev) => set({ toolName: ev.target.value })}
             />
           </Field>
-          <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入">
+          <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入" info={BOT_ALLOWED_TOOLS_INFO}>
             <TextInput
               aria-label="允许的工具"
               mono
+              placeholder="例如：codex, claude"
               value={draft.allowedTools}
               onChange={(ev) => set({ allowedTools: ev.target.value })}
             />
           </Field>
-          <Field label="作用域" hint="逗号分隔">
+          <Field label="作用域" hint="逗号分隔" info={BOT_SCOPE_INFO}>
             <TextInput
               aria-label="作用域"
               mono
+              placeholder="例如：. 或 src, web"
               value={draft.scope}
               onChange={(ev) => set({ scope: ev.target.value })}
             />
@@ -1349,31 +1460,34 @@ function BotConfigGroups(props: {
       <fieldset className="itemset">
         <legend style={GROUP_LEGEND}>上下文预算与成本</legend>
         <div style={GROUP_GRID}>
-          <Field label="输入上限（字节）">
+          <Field label="输入上限（字节）" info={BOT_INPUT_LIMIT_INFO}>
             <TextInput
               aria-label="输入上限（字节）"
               mono
+              placeholder="200000"
               value={draft.inputLimit}
               onChange={(ev) => set({ inputLimit: ev.target.value })}
             />
           </Field>
-          <Field label="预留输出（字节）">
+          <Field label="预留输出（字节）" info={BOT_RESERVED_OUTPUT_INFO}>
             <TextInput
               aria-label="预留输出（字节）"
               mono
+              placeholder="40000"
               value={draft.reservedOutput}
               onChange={(ev) => set({ reservedOutput: ev.target.value })}
             />
           </Field>
-          <Field label="预留系统（字节）">
+          <Field label="预留系统（字节）" info={BOT_RESERVED_SYSTEM_INFO}>
             <TextInput
               aria-label="预留系统（字节）"
               mono
+              placeholder="20000"
               value={draft.reservedSystem}
               onChange={(ev) => set({ reservedSystem: ev.target.value })}
             />
           </Field>
-          <Field label="成本来源">
+          <Field label="成本来源" info={BOT_COST_INFO}>
             <Select
               aria-label="成本来源"
               value={draft.costCategory}
