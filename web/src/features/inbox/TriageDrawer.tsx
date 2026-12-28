@@ -1,0 +1,161 @@
+// 现场终端快处面板：在收件箱右侧直接看这个阻塞所在的终端，就地解除。
+//
+// 零跳转是这里的全部意义：不管这个终端有没有绑定任务，都能在这里看到只读画面，
+// 需要时点「接管输入」回复 Agent，再按一个快捷原因解除阻塞——解除成功后自动推进
+// 到下一条待处理阻塞，连续处置不用来回点列表。
+//
+// 面板不自己做授权判断，也不重复实现解除：终端面板沿用 TerminalPane（只读默认、
+// 接管才可写），解除动作交给上层 InboxPage 去调用 resolveBlock 与刷新列表。
+
+import { useEffect, useState } from "react";
+
+import type { InboxItem, LuWuClient } from "../../api/client";
+import { TerminalPane } from "../../terminal/TerminalPane";
+import { FactsBlock } from "../facts/FactsSummary";
+import {
+  Alert,
+  EntityChip,
+  RESOLVE_REASON_CHIPS,
+  TextInput,
+} from "../ui/controls";
+import { IconArrowRight, IconCheck, IconX } from "../ui/icons";
+
+const DEFAULT_TRIAGE_REASON: string = RESOLVE_REASON_CHIPS[0];
+
+export type TriageDrawerProps = {
+  client: LuWuClient;
+  /** 当前正在快处的那一条阻塞。 */
+  item: InboxItem;
+  /** 绑定的任务标题：读到了就显示，读不到退回只显示任务 ID。 */
+  taskTitle?: string | null;
+  busy?: boolean;
+  error?: string | null;
+  onClose: () => void;
+  onMarkRead: () => void;
+  /** 确认解除：由上层调用 resolveBlock、刷新列表并推进到下一条。 */
+  onResolve: (reason: string) => void | Promise<void>;
+  /** 只有绑定了真实 task_id 时才会被调用：绝不拿 session_id 当 task_id。 */
+  onLocate?: (taskId: string, sessionId: string) => void;
+};
+
+export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
+  const { client, item, busy, error } = props;
+  const block = item.block;
+  const session = item.session;
+  const read = block.state === "read";
+  const [reason, setReason] = useState<string>(DEFAULT_TRIAGE_REASON);
+
+  // 换到另一条阻塞时回到默认原因：上一条填过的原因不会带给下一条。
+  useEffect(() => {
+    setReason(DEFAULT_TRIAGE_REASON);
+  }, [block.block_id]);
+
+  const trimmed = reason.trim();
+  const isBusy = Boolean(busy);
+
+  return (
+    <aside className="triage-panel" aria-label="现场终端快处">
+      <header className="triage-panel__head">
+        <span className={`tick tick--${read ? "pending" : "blocked"}`} aria-hidden="true" />
+        <span className="ledger__kind">{block.kind}</span>
+        <span className="ledger__session">{session.display_name}</span>
+        {block.occurrence_no > 1 && (
+          <span className="label mono">第 {block.occurrence_no} 次发生</span>
+        )}
+        <span
+          className={
+            read
+              ? "ledger__state ledger__state--read"
+              : "ledger__state ledger__state--unread"
+          }
+        >
+          {read ? "已读，仍在待处理" : "未读"}
+        </span>
+        <EntityChip kind="session" id={block.session_id} name={session.display_name} copyable />
+        {session.task_id ? (
+          <>
+            <EntityChip kind="task" id={session.task_id} name={props.taskTitle ?? undefined} copyable />
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => props.onLocate?.(session.task_id as string, block.session_id)}
+            >
+              <IconArrowRight size={14} />
+              打开任务详情
+            </button>
+          </>
+        ) : (
+          <span className="badge">未绑定任务（仍可就地查看终端）</span>
+        )}
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="关闭快处面板"
+          title="关闭快处面板"
+          onClick={props.onClose}
+        >
+          <IconX size={16} />
+        </button>
+      </header>
+
+      <div className="triage-panel__body">
+        {block.detail && <p className="ledger__detail">{block.detail}</p>}
+        <FactsBlock facts={session.facts} />
+        <TerminalPane
+          key={block.session_id}
+          client={client}
+          sessionId={block.session_id}
+          displayName={session.display_name}
+          control={session.control}
+        />
+      </div>
+
+      <footer className="triage-panel__resolve">
+        <div className="chip-row" role="group" aria-label="快捷原因">
+          {RESOLVE_REASON_CHIPS.map((chip) => {
+            const active = reason === chip;
+            return (
+              <button
+                key={chip}
+                type="button"
+                className={`chip${active ? " chip--active" : ""}`}
+                aria-pressed={active}
+                onClick={() => setReason(chip)}
+              >
+                {chip}
+              </button>
+            );
+          })}
+        </div>
+        <TextInput
+          aria-label="快处解除原因"
+          className="input--block"
+          value={reason}
+          placeholder="例如：已在终端里确认"
+          onChange={(event) => setReason(event.target.value)}
+        />
+        <Alert message={error} />
+        <div className="chip-row">
+          {!read && (
+            <button type="button" className="button" onClick={props.onMarkRead} disabled={isBusy}>
+              标记已读
+            </button>
+          )}
+          <button
+            type="button"
+            className="button button--primary"
+            aria-label="快处确认解除"
+            onClick={() => {
+              if (trimmed === "" || isBusy) return;
+              void props.onResolve(trimmed);
+            }}
+            disabled={isBusy || trimmed === ""}
+          >
+            <IconCheck size={14} />
+            确认解除并下一条
+          </button>
+        </div>
+      </footer>
+    </aside>
+  );
+}
