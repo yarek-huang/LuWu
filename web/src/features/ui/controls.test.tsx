@@ -7,11 +7,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 
 import {
+  BlockResolveDialog,
   ConfirmDialog,
+  CopyButton,
   Drawer,
+  EntityChip,
   ModalDialog,
+  RESOLVE_REASON_CHIPS,
   SegmentedTabs,
   ThemeSwitcher,
+  handleSelectableRowClick,
+  handleSelectableRowKeyDown,
   useTheme,
   type ThemeMode,
 } from "./controls";
@@ -366,5 +372,241 @@ describe("内联图标", () => {
     const styled = container.querySelector("svg.extra");
     expect(styled).toBeTruthy();
     expect(container.querySelectorAll("a[href], img[src]").length).toBe(0);
+  });
+});
+
+
+describe("CopyButton", () => {
+  function withClipboard<T>(value: unknown, run: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+    try {
+      return run();
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
+  }
+
+  it("点击把文本写入剪贴板，进入 1.5s 已复制态，aria-label 保持稳定、盒模型不变", () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.useFakeTimers();
+    try {
+      withClipboard({ writeText }, () => {
+        render(<CopyButton value="proj-1" label="复制 控制面 ID" />);
+        const button = screen.getByRole("button", { name: "复制 控制面 ID" });
+        expect(button.className).toBe("copy-btn");
+        expect(button.getAttribute("title")).toBe("复制 控制面 ID");
+
+        fireEvent.click(button);
+        expect(writeText).toHaveBeenCalledWith("proj-1");
+        expect(button.className).toContain("copy-btn--copied");
+        expect(button.getAttribute("title")).toBe("已复制");
+        // 可访问名称不变，图标换成对勾。
+        expect(screen.getByRole("button", { name: "复制 控制面 ID" })).toBe(button);
+        expect(button.querySelector("svg")).toBeTruthy();
+
+        act(() => {
+          vi.advanceTimersByTime(1600);
+        });
+        expect(button.className).toBe("copy-btn");
+        expect(button.getAttribute("title")).toBe("复制 控制面 ID");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("剪贴板缺失时点击照常给出视觉确认、不抛错", () => {
+    withClipboard(undefined, () => {
+      render(<CopyButton value="abc" />);
+      const button = screen.getByRole("button", { name: "复制" });
+      expect(() => fireEvent.click(button)).not.toThrow();
+      expect(button.className).toContain("copy-btn--copied");
+    });
+  });
+});
+
+describe("EntityChip", () => {
+  it("展示种类、可读名称与缩短的等宽 ID，完整 ID 放在 title", () => {
+    render(<EntityChip kind="task" id="task-1234567890abc" name="跨模块任务" />);
+    expect(screen.getByText("跨模块任务")).toBeTruthy();
+    expect(screen.getByText("任务")).toBeTruthy();
+    const short = screen.getByText("task-123");
+    expect(short.getAttribute("title")).toBe("task-1234567890abc");
+    expect(document.querySelector("button")).toBeNull();
+  });
+
+  it("名称与 ID 相同或缺失时不重复显示名称", () => {
+    render(<EntityChip kind="node" id="node-1" name="node-1" />);
+    expect(screen.getAllByText("node-1").length).toBe(1);
+  });
+
+  it("传 onPeek 时主体是按钮；copyable 时复制按钮并列渲染，不出现嵌套 button", () => {
+    const onPeek = vi.fn();
+    const { container } = render(
+      <EntityChip kind="node" id="node-1" name="本机节点" onPeek={onPeek} copyable />,
+    );
+    const chip = screen
+      .getAllByRole("button", { name: /本机节点/ })
+      .find((button) => button.className.includes("entity-chip")) as HTMLButtonElement;
+    expect(chip.className).toContain("entity-chip--interactive");
+    fireEvent.click(chip);
+    expect(onPeek).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "复制 本机节点 ID" })).toBeTruthy();
+    expect(container.querySelectorAll("button button").length).toBe(0);
+    expect(container.querySelectorAll(".entity-chip-group > button").length).toBe(2);
+  });
+});
+
+describe("BlockResolveDialog", () => {
+  it("默认预填第一条快捷原因，快捷芯片填入输入框，确认把原因交给 onConfirm", () => {
+    const onConfirm = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <BlockResolveDialog
+        open
+        subtitle="agent_permission · 值班终端"
+        detail="等待权限确认"
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+    expect(within(dialog).getByText("等待权限确认")).toBeTruthy();
+    expect(within(dialog).getByText("agent_permission · 值班终端")).toBeTruthy();
+    const reason = within(dialog).getByLabelText("解除阻塞原因") as HTMLInputElement;
+    expect(reason.value).toBe(RESOLVE_REASON_CHIPS[0]);
+    expect(
+      within(dialog).getByRole("button", { name: "已在终端里确认" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "已补充权限" }));
+    expect(reason.value).toBe("已补充权限");
+    expect(within(dialog).getByRole("button", { name: "已补充权限" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认解除" }));
+    expect(onConfirm).toHaveBeenCalledWith("已补充权限");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("原因清空时确认不可点；取消关闭；busy 时禁用并显示错误", () => {
+    const onConfirm = vi.fn();
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <BlockResolveDialog open onClose={onClose} onConfirm={onConfirm} />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+    fireEvent.change(within(dialog).getByLabelText("解除阻塞原因"), { target: { value: "   " } });
+    expect((within(dialog).getByRole("button", { name: "确认解除" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <BlockResolveDialog
+        open
+        busy
+        error="服务端暂时不可用（INTERNAL）"
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("服务端暂时不可用（INTERNAL）");
+    expect((screen.getByRole("button", { name: "确认解除" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(<BlockResolveDialog open={false} onClose={onClose} onConfirm={onConfirm} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("整行可点列表原语", () => {
+  it("点行触发选中；点行内按钮只触发按钮自己的动作", () => {
+    const onSelect = vi.fn();
+    const onAction = vi.fn();
+    render(
+      <ul className="rows">
+        <li
+          data-testid="row"
+          data-selectable-row="true"
+          tabIndex={0}
+          onClick={(ev) => handleSelectableRowClick(ev, onSelect)}
+        >
+          <span>行内容</span>
+          <button type="button" onClick={onAction}>
+            行内小按钮
+          </button>
+        </li>
+      </ul>,
+    );
+    fireEvent.click(screen.getByText("行内容"));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "行内小按钮" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("Enter 与 Space 选中当前行；ArrowDown / ArrowUp 移动焦点并触发下一行选中", () => {
+    const selected: string[] = [];
+    function List(): JSX.Element {
+      const [current, setCurrent] = useState<string | null>(null);
+      return (
+        <ul className="rows" aria-label="可选行列表">
+          {["row-a", "row-b", "row-c"].map((id) => (
+            <li
+              key={id}
+              role="option"
+              aria-selected={current === id}
+              tabIndex={0}
+              data-selectable-row="true"
+              className={`row row--selectable${current === id ? " row--selected" : ""}`}
+              onClick={(ev) =>
+                handleSelectableRowClick(ev, () => {
+                  selected.push(id);
+                  setCurrent(id);
+                })
+              }
+              onKeyDown={(ev) =>
+                handleSelectableRowKeyDown(ev, () => {
+                  selected.push(id);
+                  setCurrent(id);
+                })
+              }
+            >
+              行 {id}
+            </li>
+          ))}
+        </ul>
+      );
+    }
+    render(<List />);
+    const rows = screen.getAllByRole("option");
+    const rowA = rows[0] as HTMLElement;
+    const rowB = rows[1] as HTMLElement;
+    const rowC = rows[2] as HTMLElement;
+
+    rowA.focus();
+    expect(fireEvent.keyDown(rowA, { key: "Enter" })).toBe(false);
+    expect(rowA.getAttribute("aria-selected")).toBe("true");
+
+    expect(fireEvent.keyDown(rowA, { key: " " })).toBe(false);
+    expect(selected.filter((id) => id === "row-a").length).toBe(2);
+
+    fireEvent.keyDown(rowA, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(rowB);
+    expect(rowB.getAttribute("aria-selected")).toBe("true");
+    expect(rowB.className).toContain("row--selected");
+
+    fireEvent.keyDown(rowB, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(rowC);
+    expect(rowC.getAttribute("aria-selected")).toBe("true");
+
+    // 已经是最后一行：ArrowDown 不越界，也不改变选中。
+    fireEvent.keyDown(rowC, { key: "ArrowDown" });
+    expect(rowC.getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.keyDown(rowC, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(rowB);
   });
 });

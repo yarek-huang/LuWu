@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { IconDesktop, IconMoon, IconSun, IconX } from "./icons";
+import { IconCheck, IconCopy, IconDesktop, IconMoon, IconSun, IconX } from "./icons";
 
 /** describeError 把服务端错误信封变成一行中文，保留错误码。 */
 export function describeError(err: unknown): string {
@@ -437,6 +437,254 @@ export function useTheme(): {
   }, []);
 
   return { mode, resolved, setMode };
+}
+
+// ---------------------------------------------------- 复制按钮与实体芯片
+
+/** CopyButton 复制一段文本：点击后 1.5s 内切到「已复制」视觉态，尺寸不变。 */
+export function CopyButton(props: { value: string; label?: string; className?: string }): JSX.Element {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const label = props.label ?? "复制";
+
+  const onClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // 复制按钮常嵌在可点整行里：别让点击冒泡成「选中这一行」。
+    event.stopPropagation();
+    try {
+      const result = navigator.clipboard?.writeText?.(props.value);
+      if (result && typeof result.catch === "function") {
+        void result.catch(() => undefined);
+      }
+    } catch {
+      // 没有剪贴板权限（或 jsdom 里没有实现）时仍然给出视觉确认，不抛错。
+    }
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <button
+      type="button"
+      className={`copy-btn${copied ? " copy-btn--copied" : ""}${props.className ? ` ${props.className}` : ""}`}
+      aria-label={label}
+      title={copied ? "已复制" : label}
+      onClick={onClick}
+    >
+      {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+    </button>
+  );
+}
+
+export type EntityKind = "project" | "repo" | "binding" | "node" | "bot" | "task" | "session" | "run";
+
+const ENTITY_KIND_LABELS: Record<EntityKind, string> = {
+  project: "项目",
+  repo: "逻辑仓库",
+  binding: "绑定",
+  node: "节点",
+  bot: "Bot",
+  task: "任务",
+  session: "会话",
+  run: "执行",
+};
+
+/** shortEntityId 把长 ID 截成前 8 位，完整 ID 仍放在 title 里。 */
+export function shortEntityId(id: string): string {
+  return id.length > 12 ? id.slice(0, 8) : id;
+}
+
+/**
+ * EntityChip 展示一个可读的实体芯片：种类、名称（若不同于 ID）与短等宽 ID。
+ * 传了 onPeek 时主体是按钮（打开速览），复制按钮作为兄弟节点并列渲染——
+ * 绝不把 <button> 嵌进 <button>。
+ */
+export function EntityChip(props: {
+  kind: EntityKind;
+  id: string;
+  name?: string | null;
+  subtitle?: string | null;
+  onPeek?: () => void;
+  copyable?: boolean;
+}): JSX.Element {
+  const kindLabel = ENTITY_KIND_LABELS[props.kind];
+  const showName = Boolean(props.name) && props.name !== props.id;
+  const content = (
+    <>
+      <span className="entity-chip__kind">{kindLabel}</span>
+      {showName && <span className="entity-chip__name">{props.name}</span>}
+      <span className="entity-chip__id" title={props.id}>
+        {shortEntityId(props.id)}
+      </span>
+    </>
+  );
+
+  return (
+    <span className="entity-chip-group">
+      {props.onPeek ? (
+        <button
+          type="button"
+          className="entity-chip entity-chip--interactive"
+          title={props.subtitle ?? `${kindLabel} · ${props.id}`}
+          onClick={props.onPeek}
+        >
+          {content}
+        </button>
+      ) : (
+        <span className="entity-chip" title={props.subtitle ?? `${kindLabel} · ${props.id}`}>
+          {content}
+        </span>
+      )}
+      {props.copyable && <CopyButton value={props.id} label={`复制 ${props.name ?? props.id} ID`} />}
+    </span>
+  );
+}
+
+// ------------------------------------------------------- 解除阻塞复用弹窗
+
+/** RESOLVE_REASON_CHIPS 解除阻塞的快捷原因：第一条同时是默认预填值。 */
+export const RESOLVE_REASON_CHIPS = ["已在终端里确认", "已补充权限", "人工处理完毕"] as const;
+
+const DEFAULT_RESOLVE_REASON: string = RESOLVE_REASON_CHIPS[0];
+
+/**
+ * BlockResolveDialog 收件箱与速览面板共用的「解除阻塞」模态框。
+ * 打开即预填默认原因；确认按钮在原因（去空白后）为空时不可点。
+ */
+export function BlockResolveDialog(props: {
+  open: boolean;
+  subtitle?: string;
+  detail?: string;
+  busy?: boolean;
+  error?: string | null;
+  onClose: () => void;
+  onConfirm: (reason: string) => void | Promise<void>;
+}): JSX.Element | null {
+  const [reason, setReason] = useState<string>(DEFAULT_RESOLVE_REASON);
+
+  useEffect(() => {
+    if (props.open) setReason(DEFAULT_RESOLVE_REASON);
+  }, [props.open]);
+
+  const busy = Boolean(props.busy);
+  const trimmed = reason.trim();
+
+  return (
+    <ModalDialog
+      open={props.open}
+      title="解除阻塞"
+      subtitle={props.subtitle}
+      onClose={busy ? () => undefined : props.onClose}
+      footer={
+        <>
+          <button type="button" className="button button--quiet" onClick={props.onClose} disabled={busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="button button--primary"
+            onClick={() => {
+              if (trimmed === "") return;
+              void props.onConfirm(trimmed);
+            }}
+            disabled={busy || trimmed === ""}
+          >
+            确认解除
+          </button>
+        </>
+      }
+    >
+      {props.open && (
+        <>
+          {props.detail && <p className="modal__hint">{props.detail}</p>}
+          <p className="modal__hint">
+            说明这件事为什么不阻塞了；解除后这条会从待处理移出，复发会作为新的发生重新提醒。
+          </p>
+          <div className="chip-row" role="group" aria-label="快捷原因">
+            {RESOLVE_REASON_CHIPS.map((chip) => {
+              const active = reason === chip;
+              return (
+                <button
+                  key={chip}
+                  type="button"
+                  className={`chip${active ? " chip--active" : ""}`}
+                  aria-pressed={active}
+                  onClick={() => setReason(chip)}
+                >
+                  {chip}
+                </button>
+              );
+            })}
+          </div>
+          <label className="field">
+            <span className="field__label">解除原因</span>
+            <TextInput
+              aria-label="解除阻塞原因"
+              className="input--block"
+              value={reason}
+              placeholder="例如：已在终端里确认"
+              onChange={(ev) => setReason(ev.target.value)}
+            />
+          </label>
+          <Alert message={props.error} />
+        </>
+      )}
+    </ModalDialog>
+  );
+}
+
+// ----------------------------------------------------- 整行可点主从列表
+
+const ROW_INTERACTIVE = "button, a, input, select, textarea, label";
+
+/**
+ * handleSelectableRowClick 让整行都能点选：点到行内的嵌套交互元素（按钮、链接、
+ * 输入框等）时直接忽略，交给它自己的处理器，避免一次点击触发两次。
+ */
+export function handleSelectableRowClick(event: React.MouseEvent<HTMLElement>, onSelect: () => void): void {
+  const target = event.target as HTMLElement | null;
+  if (target && target !== event.currentTarget && typeof target.closest === "function") {
+    const nested = target.closest(ROW_INTERACTIVE);
+    if (nested && nested !== event.currentTarget) return;
+  }
+  onSelect();
+}
+
+/**
+ * handleSelectableRowKeyDown 给整行可点列表补键盘操作：Enter/Space 选中当前行；
+ * ArrowDown/ArrowUp 把焦点移到同列表里下一行/上一行并触发它的点击（从而选中）。
+ * 只处理行自身获得焦点时的按键，不拦截行内控件的键盘行为。
+ */
+export function handleSelectableRowKeyDown(event: React.KeyboardEvent<HTMLElement>, onSelect: () => void): void {
+  if (event.target !== event.currentTarget) return;
+  if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+    event.preventDefault();
+    onSelect();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  const current = event.currentTarget;
+  const list =
+    typeof current.closest === "function"
+      ? current.closest("[role='listbox'], ul, ol, .rows, [data-selectable-list]")
+      : null;
+  const container = list ?? current.parentElement;
+  if (!container) return;
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-selectable-row="true"]'));
+  const index = rows.indexOf(current);
+  if (index < 0) return;
+  const next = rows[event.key === "ArrowDown" ? index + 1 : index - 1];
+  if (!next) return;
+  event.preventDefault();
+  if (typeof next.focus === "function") next.focus();
+  if (typeof next.click === "function") next.click();
 }
 
 /** ThemeSwitcher 是顶栏里的主题三态按钮组（亮色 / 暗色 / 跟随系统）。 */

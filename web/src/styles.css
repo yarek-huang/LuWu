@@ -1901,6 +1901,575 @@ select.input {
   font-weight: 500;
 }
 
+/* ------------------------------------------- 两段式项目空间外壳（#52） */
+
+.sidenav__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sidenav__group + .sidenav__group {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sidenav__group-title {
+  margin: 0 0 4px;
+  padding: 0 10px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.project-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px 6px;
+  min-width: 0;
+}
+
+.project-switcher select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.project-switcher__hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-left: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* 项目空间里缩进一级的子导航：任务详情子项与项目子入口。 */
+.nav-item--scoped {
+  padding-left: 26px;
+  font-size: 12.5px;
+}
+
+.nav-item--scoped .nav-item__indent {
+  display: none;
+}
+
+@media (min-width: 861px) {
+  .app-shell--collapsed {
+    grid-template-columns: 56px minmax(0, 1fr);
+  }
+
+  .app-shell--collapsed .sidebar {
+    padding: 16px 6px 14px;
+  }
+
+  .app-shell--collapsed .sidebar__brand {
+    justify-content: center;
+    padding: 2px 0 12px;
+  }
+
+  .app-shell--collapsed .sidebar__brand-text,
+  .app-shell--collapsed .nav-item__label,
+  .app-shell--collapsed .sidenav__group-title,
+  .app-shell--collapsed .sidebar__foot,
+  .app-shell--collapsed .project-switcher {
+    display: none;
+  }
+
+  .app-shell--collapsed .nav-item {
+    position: relative;
+    justify-content: center;
+    gap: 0;
+    padding: 6px 0;
+    border-left-width: 0;
+    border-bottom: 2px solid transparent;
+  }
+
+  .app-shell--collapsed .nav-item--current,
+  .app-shell--collapsed .nav-item[aria-current="page"] {
+    border-bottom-color: var(--fact-action);
+  }
+
+  .app-shell--collapsed .nav-item--scoped {
+    padding-left: 0;
+  }
+
+  .app-shell--collapsed .nav-item__indent {
+    display: none;
+  }
+
+  .app-shell--collapsed .nav-item__badge {
+    position: absolute;
+    top: 1px;
+    right: 2px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 3px;
+    font-size: 9.5px;
+  }
+}
+
+/* ------------------------------------------- 顶栏面包屑与命令面板触发 */
+
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.breadcrumbs__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 120ms linear, color 120ms linear;
+}
+
+.breadcrumbs__back:hover {
+  border-color: var(--fact-action);
+  color: var(--fact-action);
+}
+
+.breadcrumbs__item {
+  padding: 2px 4px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.breadcrumbs__item:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.breadcrumbs__sep {
+  color: var(--text-muted);
+}
+
+.breadcrumbs__current {
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+  color: var(--text-primary);
+}
+
+.cmdk-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 4px 8px 4px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 120ms linear, color 120ms linear;
+}
+
+.cmdk-trigger:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.cmdk-trigger__kbd,
+.cmdk-trigger kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--surface-muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cmdk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh 20px 20px;
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.cmdk {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: 70vh;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  box-shadow: 0 18px 48px rgba(8, 12, 22, 0.32);
+  overflow: hidden;
+}
+
+.cmdk__input {
+  width: 100%;
+  padding: 13px 16px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+.cmdk__input::placeholder {
+  color: var(--text-muted);
+}
+
+.cmdk__input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.cmdk__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.cmdk__group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0;
+  min-width: 0;
+}
+
+.cmdk__group-title {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.cmdk__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cmdk__item:hover {
+  background: var(--surface-muted);
+}
+
+.cmdk__item--active,
+.cmdk__item[aria-selected="true"] {
+  background: var(--fact-action-soft);
+  border-left-color: var(--fact-action);
+}
+
+.cmdk__meta {
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cmdk__empty {
+  margin: 0;
+  padding: 18px 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------- 整行可点主从列表 */
+
+.row--selectable {
+  position: relative;
+  cursor: pointer;
+  border-left: 3px solid transparent;
+  padding-left: 10px;
+  transition: background-color 120ms linear, border-color 120ms linear;
+}
+
+.row--selectable:hover {
+  background: var(--surface-muted);
+}
+
+.row--selectable:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.row--selected {
+  border-left: 3px solid var(--fact-action);
+  background: var(--fact-action-soft);
+}
+
+.row--selectable.row--selected {
+  border-left-color: var(--fact-action);
+}
+
+/* ------------------------------------------- 实体芯片与一键复制 */
+
+.entity-chip-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.entity-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.entity-chip--interactive {
+  cursor: pointer;
+  transition: border-color 120ms linear, background-color 120ms linear;
+}
+
+.entity-chip--interactive:hover {
+  border-color: var(--fact-action);
+  background: var(--fact-action-soft);
+}
+
+.entity-chip__kind {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.entity-chip__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.entity-chip__id {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 120ms linear, background-color 120ms linear, color 120ms linear;
+}
+
+.copy-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.copy-btn--copied {
+  border-color: var(--fact-ok);
+  background: var(--fact-ok-soft);
+  color: var(--fact-ok);
+}
+
+/* ------------------------------------------- 收件箱现场快处分屏（#53） */
+
+.triage-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(420px, 50%);
+  gap: 18px;
+  align-items: start;
+}
+
+.triage-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: calc(100vh - 96px);
+  position: sticky;
+  top: 64px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.triage-panel__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-muted);
+}
+
+.triage-panel__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.triage-panel__resolve {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+}
+
+@media (max-width: 1024px) {
+  .triage-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .triage-panel {
+    position: static;
+    max-height: none;
+  }
+}
+
+/* ------------------------------------------- 统一编排台与常驻终端停靠栏（#54） */
+
+.workbench-with-dock {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.workbench-with-dock--right {
+  grid-template-columns: minmax(0, 1fr) minmax(380px, 46%);
+}
+
+.terminal-dock {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--terminal-rule);
+  border-radius: 4px;
+  background: var(--terminal-bg);
+  color: var(--terminal-ink);
+  overflow: hidden;
+}
+
+.terminal-dock__toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--terminal-rule);
+  background: var(--terminal-bg);
+  color: var(--terminal-ink);
+  font-size: 12.5px;
+}
+
+/* 收起只藏画布区（display: none 不改 DOM，连接保持），顶条仍显示状态与阻塞。 */
+.terminal-dock--minimized .terminal__surface {
+  display: none;
+}
+
+.terminal-dock--minimized .terminal {
+  border: none;
+  border-radius: 0;
+}
+
+.terminal-dock--minimized .terminal__bar {
+  border-bottom: none;
+}
+
+.terminal-dock--minimized .terminal-dock__toolbar {
+  border-bottom: none;
+}
+
+/* 全屏专注：覆盖整个视口。 */
+.terminal-dock--focus {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  border-radius: 0;
+  border-width: 0;
+}
+
+.terminal-dock--focus .terminal {
+  flex: 1 1 auto;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.terminal-dock--focus .terminal__surface {
+  flex: 1 1 auto;
+  height: auto;
+}
+
+@media (max-width: 1100px) {
+  .workbench-with-dock--right {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ------------------------------------------------------------- 响应式 */
 
 @media (max-width: 860px) {
@@ -1940,12 +2509,46 @@ select.input {
     padding-bottom: 2px;
   }
 
+  .sidenav__group {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .sidenav__group + .sidenav__group {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: none;
+  }
+
+  .sidenav__group-title {
+    display: none;
+  }
+
+  .project-switcher {
+    flex: none;
+    padding: 0;
+  }
+
+  .project-switcher select {
+    width: 132px;
+  }
+
+  .project-switcher__hint {
+    display: none;
+  }
+
   .nav-item {
     width: auto;
     flex: none;
     border: 1px solid transparent;
     border-bottom: 2px solid transparent;
     white-space: nowrap;
+  }
+
+  .nav-item--scoped {
+    padding-left: 10px;
   }
 
   .nav-item--current,
@@ -2041,7 +2644,12 @@ select.input {
   .chip,
   .input,
   .nav-item,
-  .terminal__button {
+  .terminal__button,
+  .row--selectable,
+  .copy-btn,
+  .breadcrumbs__back,
+  .cmdk-trigger,
+  .entity-chip--interactive {
     transition: none !important;
   }
 }

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LuWuClient } from "../api/client";
@@ -165,6 +165,7 @@ function navInboxItem(blockId: string) {
 afterEach(() => {
   delete document.documentElement.dataset.theme;
   window.localStorage.clear();
+  window.history.replaceState({}, "", "/");
 });
 
 describe("值班台工作台外壳", () => {
@@ -278,5 +279,411 @@ describe("值班台工作台外壳", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "终端" })).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "终端" }));
     await waitFor(() => expect(screen.getByText("还没有终端会话")).toBeTruthy());
+  });
+});
+
+
+function projectRows() {
+  return [
+    {
+      id: "proj-1",
+      workspace_id: "ws-1",
+      owner_actor_id: "act-1",
+      name: "控制面",
+      revision: 1,
+      created_at: 1,
+      updated_at: 1,
+    },
+    {
+      id: "proj-2",
+      workspace_id: "ws-1",
+      owner_actor_id: "act-1",
+      name: "数据面",
+      revision: 1,
+      created_at: 1,
+      updated_at: 1,
+    },
+  ];
+}
+
+function boundInboxItem(blockId: string, taskId: string) {
+  const base = navInboxItem(blockId);
+  return { ...base, session: { ...base.session, task_id: taskId } };
+}
+
+describe("两段式项目空间侧栏（#52）", () => {
+  it("切换「当前项目」联动任务页，直达项目子入口，折叠/展开记忆到 localStorage，可快速新建项目", async () => {
+    const projects = projectRows();
+    const listProjects = vi.fn(async () => ({ projects: [...projects], workspaceId: "ws-1" }));
+    const listTasks = vi.fn(async () => []);
+    const createProject = vi.fn(async (name: string) => {
+      const created = {
+        id: "proj-3",
+        workspace_id: "ws-1",
+        owner_actor_id: "act-1",
+        name,
+        revision: 1,
+        created_at: 1,
+        updated_at: 1,
+      };
+      projects.push(created);
+      return created;
+    });
+    const listRepositories = vi.fn(async () => []);
+    const listBindings = vi.fn(async () => []);
+    const listBots = vi.fn(async () => []);
+    const client = shellClient({ listProjects, listTasks, createProject, listRepositories, listBindings, listBots });
+
+    const view = render(<App client={client} />);
+    const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
+    const switcher = (await waitFor(() => screen.getByLabelText("当前项目"))) as HTMLSelectElement;
+    await waitFor(() => expect(switcher.value).toBe("proj-1"));
+
+    // 进入任务页：默认带着当前项目。
+    fireEvent.click(within(nav).getByRole("button", { name: "任务" }));
+    await waitFor(() => expect(listTasks).toHaveBeenCalledWith("proj-1"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeTruthy());
+
+    // 切换当前项目：任务页立即联动到新项目。
+    fireEvent.change(switcher, { target: { value: "proj-2" } });
+    await waitFor(() => expect(listTasks).toHaveBeenCalledWith("proj-2"));
+    expect(window.localStorage.getItem("luwu.activeProjectId")).toBe("proj-2");
+
+    // 项目内快捷子项：逻辑仓库 / 仓库绑定 / Bot 成员直达对应子页签。
+    fireEvent.click(within(nav).getByRole("button", { name: "逻辑仓库" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "项目" })).toBeTruthy());
+    await waitFor(() => expect(listRepositories).toHaveBeenCalledWith("proj-2"));
+    let subTabs = screen.getByRole("group", { name: "项目子视图" });
+    expect(within(subTabs).getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(within(nav).getByRole("button", { name: "仓库绑定" }));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed"),
+      ).toBe("true"),
+    );
+
+    fireEvent.click(within(nav).getByRole("button", { name: "Bot 成员" }));
+    await waitFor(() => expect(listBots).toHaveBeenCalledWith("proj-2"));
+    subTabs = screen.getByRole("group", { name: "项目子视图" });
+    expect(within(subTabs).getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
+
+    // 折叠 / 展开侧栏：状态写入 localStorage。
+    fireEvent.click(screen.getByRole("button", { name: "折叠侧边栏" }));
+    expect(view.container.querySelector(".app-shell--collapsed")).toBeTruthy();
+    expect(window.localStorage.getItem("luwu.sidebarCollapsed")).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "展开侧边栏" }));
+    expect(view.container.querySelector(".app-shell--collapsed")).toBeNull();
+    expect(window.localStorage.getItem("luwu.sidebarCollapsed")).toBe("0");
+
+    // 重新挂载时从 localStorage 恢复折叠状态。
+    view.unmount();
+    window.localStorage.setItem("luwu.sidebarCollapsed", "1");
+    const reopened = render(<App client={client} />);
+    await waitFor(() => expect(reopened.container.querySelector(".app-shell--collapsed")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "展开侧边栏" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "展开侧边栏" }));
+    expect(reopened.container.querySelector(".app-shell--collapsed")).toBeNull();
+
+    // 快速新建项目：创建后自动切为当前项目。
+    fireEvent.click(screen.getByRole("button", { name: "快速新建项目" }));
+    const dialog = screen.getByRole("dialog", { name: "新建项目" });
+    fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "新项目" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "创建项目" }));
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith("新项目"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull());
+    await waitFor(() => expect((screen.getByLabelText("当前项目") as HTMLSelectElement).value).toBe("proj-3"));
+    expect(window.localStorage.getItem("luwu.activeProjectId")).toBe("proj-3");
+  });
+
+  it("外壳级收件箱轮询：切到节点页后待处理角标与读屏播报依然刷新", async () => {
+    const intervals: { fn: () => void; ms: number }[] = [];
+    const spy = vi.spyOn(window, "setInterval").mockImplementation(((handler: TimerHandler, timeout?: number) => {
+      if (typeof handler === "function") intervals.push({ fn: handler as () => void, ms: timeout ?? 0 });
+      return intervals.length;
+    }) as unknown as typeof window.setInterval);
+    let count = 1;
+    const client = shellClient({
+      inbox: vi.fn(async () => ({
+        items: Array.from({ length: count }, (_, index) => navInboxItem(`blk-${index}`)),
+        cursor: count,
+      })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after === 1 ? 2 : after })),
+    });
+    try {
+      render(<App client={client} />);
+      const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
+      const inboxButton = within(nav).getByRole("button", { name: "收件箱" });
+      await waitFor(() => expect(within(inboxButton).getByText("1")).toBeTruthy());
+
+      // 切到节点页：收件箱页卸载了，但外壳的轮询还在。
+      fireEvent.click(within(nav).getByRole("button", { name: "节点" }));
+      await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
+
+      count = 2;
+      const pollers = intervals.filter((interval) => interval.ms === 5000);
+      expect(pollers.length).toBeGreaterThan(0);
+      await act(async () => {
+        for (const poller of pollers) poller.fn();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(client.eventsAfter).toHaveBeenCalled());
+      await waitFor(() => expect(within(inboxButton).getByText("2")).toBeTruthy());
+      expect(screen.getByRole("status").textContent).toContain("待处理阻塞 2 条");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("跨页跳转顶栏与地址栏历史栈（#52）", () => {
+  it("从收件箱定位终端进任务详情：顶栏出现返回收件箱与层级面包屑，面包屑可跳转，popstate 回放历史", async () => {
+    const boundSession = (sessionId: string) => ({
+      session_id: sessionId,
+      display_name: "值班终端",
+      node_trusted: true,
+      isolated: false,
+      interactive: true,
+      cols: 120,
+      rows: 32,
+      facts: navFacts,
+      control: { writable: false, control_epoch: 0 },
+      pending_blocks: 0,
+      binding: {
+        session_id: sessionId,
+        run_id: "run-1",
+        assignment_id: "asg-1",
+        task_id: "task-9",
+        node_id: "node-1",
+        process_address: "p1",
+        bound_at: 1,
+      },
+    });
+    const client = shellClient({
+      inbox: vi.fn(async () => ({ items: [boundInboxItem("blk-1", "task-9")], cursor: 1 })),
+      listTerminalSessions: vi.fn(async () => [boundSession("ses-1")]),
+      getTerminalSession: vi.fn(async (sessionId: string) => boundSession(sessionId)),
+      getFacts: vi.fn(async () => ({ facts: navFacts, history: [] })),
+      terminalTicket: vi.fn(() => new Promise(() => undefined)),
+      takeControl: vi.fn(),
+      releaseControl: vi.fn(),
+    });
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "定位终端" }));
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+
+    // 顶栏返回按钮与面包屑
+    const back = screen.getByRole("button", { name: "返回收件箱" });
+    expect(back).toBeTruthy();
+    const crumbs = screen.getByRole("navigation", { name: "面包屑" });
+    expect(within(crumbs).getByRole("button", { name: "前往收件箱" }).textContent).toBe("值班台");
+    expect(within(crumbs).getByRole("button", { name: "前往任务" }).textContent).toBe("任务");
+    expect(within(crumbs).getByText("任务详情")).toBeTruthy();
+    // 地址栏同步 ?task=
+    expect(window.location.search).toContain("task=task-9");
+
+    // 一键返回收件箱：地址恢复为干净的 pathname，返回按钮消失。
+    fireEvent.click(back);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "待处理" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "返回收件箱" })).toBeNull();
+    expect(window.location.search).toBe("");
+
+    // 浏览器后退 / 前进：popstate 按查询参数回到对应视图。
+    window.history.replaceState({}, "", "/?task=task-9");
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+
+    // 面包屑父级可点击：任务详情 → 任务列表。
+    const crumbsAgain = screen.getByRole("navigation", { name: "面包屑" });
+    fireEvent.click(within(crumbsAgain).getByRole("button", { name: "前往任务" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "任务" })).toBeTruthy());
+    expect(window.location.search).toContain("view=tasks");
+  });
+
+  it("从终端打开任务：顶栏出现返回终端，点它一键回到终端页", async () => {
+    const terminalSession = {
+      session_id: "ses-t1",
+      display_name: "值班终端",
+      node_label: "本机",
+      node_trusted: true,
+      isolated: false,
+      interactive: true,
+      cols: 120,
+      rows: 32,
+      facts: navFacts,
+      control: { writable: false, control_epoch: 0 },
+      pending_blocks: 0,
+      binding: {
+        session_id: "ses-t1",
+        run_id: "run-1",
+        assignment_id: "asg-1",
+        task_id: "task-9",
+        node_id: "node-1",
+        process_address: "p1",
+        bound_at: 1,
+      },
+    };
+    const client = shellClient({
+      listTerminalSessions: vi.fn(async () => [terminalSession]),
+      terminalTicket: vi.fn(() => new Promise(() => undefined)),
+      getTerminalSession: vi.fn(async () => terminalSession),
+      getFacts: vi.fn(async () => ({ facts: navFacts, history: [] })),
+      takeControl: vi.fn(),
+      releaseControl: vi.fn(),
+    });
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "终端" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "终端" }));
+    await waitFor(() => expect(screen.getByText("值班终端")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "打开任务" }));
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+
+    const back = screen.getByRole("button", { name: "返回终端" });
+    const crumbs = screen.getByRole("navigation", { name: "面包屑" });
+    expect(within(crumbs).getByText("任务详情")).toBeTruthy();
+    fireEvent.click(back);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "终端" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "返回终端" })).toBeNull();
+  });
+});
+
+describe("⌘K 命令面板（#52）", () => {
+  function paletteClient(extra: Partial<Record<string, unknown>> = {}) {
+    return shellClient({
+      listProjects: vi.fn(async () => ({ projects: projectRows(), workspaceId: "ws-1" })),
+      listTasks: vi.fn(async () => []),
+      listNodes: vi.fn(async () => []),
+      listTerminalSessions: vi.fn(async () => []),
+      ...extra,
+    });
+  }
+
+  it("按钮与 Meta+K 打开，输入过滤后回车跳转，Escape 关闭并把焦点还给触发按钮", async () => {
+    const client = paletteClient();
+    render(<App client={client} />);
+    const trigger = await waitFor(() => screen.getByRole("button", { name: "打开命令面板" }));
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    let dialog = screen.getByRole("dialog", { name: "命令面板" });
+    let input = within(dialog).getByLabelText("搜索与命令");
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Meta+K 打开
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    dialog = screen.getByRole("dialog", { name: "命令面板" });
+    input = within(dialog).getByLabelText("搜索与命令");
+    expect(document.activeElement).toBe(input);
+
+    // 关键词过滤 → 高亮首项 → 回车立即跳转
+    fireEvent.change(input, { target: { value: "节点" } });
+    await waitFor(() =>
+      expect(within(dialog).getByRole("option", { name: /去节点/ }).getAttribute("aria-selected")).toBe("true"),
+    );
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    expect(window.location.search).toContain("view=nodes");
+    // 跳到别的视图会记下来源：顶栏出现返回收件箱。
+    expect(screen.getByRole("button", { name: "返回收件箱" })).toBeTruthy();
+  });
+
+  it("命令面板里能搜索项目与任务并直达，快捷动作可折叠侧栏、切换主题与快速新建项目", async () => {
+    const task = {
+      id: "task-1",
+      project_id: "proj-1",
+      title: "任务甲",
+      goal: "目标",
+      state: "draft",
+      revision: 1,
+      acceptance_items: [],
+      assignments: [],
+    };
+    const client = paletteClient({ listTasks: vi.fn(async () => [task]) });
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "打开命令面板" })).toBeTruthy());
+
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    let dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = within(dialog).getByLabelText("搜索与命令");
+
+    // 搜索项目名并回车：切为当前项目。
+    fireEvent.change(input, { target: { value: "数据面" } });
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /切换到项目 数据面/ })).toBeTruthy());
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(window.localStorage.getItem("luwu.activeProjectId")).toBe("proj-2"));
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+
+    // 活跃任务直达
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input2 = within(dialog).getByLabelText("搜索与命令");
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /任务甲/ })).toBeTruthy());
+    fireEvent.change(input2, { target: { value: "任务甲" } });
+    fireEvent.keyDown(input2, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+
+    // 快捷动作：折叠侧边栏（面板保持打开）
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input3 = within(dialog).getByLabelText("搜索与命令");
+    fireEvent.change(input3, { target: { value: "折叠侧边栏" } });
+    fireEvent.keyDown(input3, { key: "Enter" });
+    await waitFor(() => expect(document.querySelector(".app-shell--collapsed")).toBeTruthy());
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+
+    // 快捷动作：切换主题
+    fireEvent.change(input3, { target: { value: "切换主题 · 暗色" } });
+    fireEvent.keyDown(input3, { key: "Enter" });
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
+
+    // 快捷动作：快速新建项目（打开模态框）
+    fireEvent.change(input3, { target: { value: "快速新建项目" } });
+    fireEvent.keyDown(input3, { key: "Enter" });
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+  });
+
+  it("输入控件聚焦时不抢占 Ctrl+K / Ctrl+B，可写终端里也绝不拦截任何按键", async () => {
+    const client = paletteClient();
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "项目" })).toBeTruthy());
+
+    // 项目页里有真实输入框（搜索项目）
+    fireEvent.click(screen.getByRole("button", { name: "项目" }));
+    const search = await waitFor(() => screen.getByLabelText("搜索项目"));
+    search.focus();
+    expect(document.activeElement).toBe(search);
+    expect(fireEvent.keyDown(search, { key: "k", ctrlKey: true })).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    expect(fireEvent.keyDown(search, { key: "b", ctrlKey: true })).toBe(true);
+    expect(document.querySelector(".app-shell--collapsed")).toBeNull();
+
+    // 可写终端：Ctrl+K / Meta+K / 单键 / Escape 都归终端程序
+    const term = document.createElement("div");
+    term.className = "terminal terminal--writable";
+    term.tabIndex = -1;
+    document.body.appendChild(term);
+    try {
+      term.focus();
+      expect(document.activeElement).toBe(term);
+      expect(fireEvent.keyDown(term, { key: "k", ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(term, { key: "k", metaKey: true })).toBe(true);
+      expect(fireEvent.keyDown(term, { key: "Escape" })).toBe(true);
+      expect(fireEvent.keyDown(term, { key: "j" })).toBe(true);
+      expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+      expect(document.querySelector(".app-shell--collapsed")).toBeNull();
+    } finally {
+      term.remove();
+    }
   });
 });

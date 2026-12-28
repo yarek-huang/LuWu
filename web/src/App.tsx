@@ -1,37 +1,59 @@
 // 应用外壳：先看这台浏览器是不是已经有会话（GET /session，刷新即恢复，不必
 // 重新粘贴凭据）；没有才要求粘贴一次性凭据（引导凭据或另一端签发的配对凭据，
-// 两者都走 /session/bootstrap 的正文）。之后在统一的侧边栏导航里切换：收件箱、
-// 项目、节点、任务、终端，以及从收件箱或任务页打开的任务详情（终端与四类状态
-// 在那里）。
+// 两者都走 /session/bootstrap 的正文）。
 //
-// 未登录时是一张居中的登录工作台卡片（.auth-shell / .auth-card）；已登录时是
-// App Shell：左侧导航 + 顶栏（当前页面上下文、只读恢复模式徽标、主题切换与
-// 本端会话操作）+ 主工作区。
+// 已登录时是 App Shell：左侧两段式项目空间侧栏（全局值班：收件箱 / 节点 / 终端；
+// 当前项目空间：项目切换器 + 任务 / 项目内子入口 / 项目）+ 顶栏（返回来源页、
+// 层级面包屑、只读恢复模式徽标、⌘K 命令面板触发、主题切换与本端会话操作）+
+// 主工作区。
+//
+// 路由状态与地址栏查询参数双向同步（历史栈可回跳）：?task=&session= 是任务详情
+// 的深链，其余视图走 ?view=inbox|projects|nodes|tasks|terminals&project=&tab=；
+// 回到默认收件箱时地址恢复为干净的 pathname。外壳自己轮询收件箱待处理计数，
+// 无论人在哪个页面，侧栏角标都保持实时准确。
 
-import { useCallback, useMemo, useState, useEffect } from "react";
-import type { ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { LuWuClient, type SessionInfo } from "./api/client";
+import { LuWuClient, type ProjectView, type SessionInfo } from "./api/client";
 import { InboxPage } from "./features/inbox/InboxPage";
 import { NodesPage } from "./features/nodes/NodesPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
+import { CommandPalette } from "./features/shell/CommandPalette";
 import { SessionControls } from "./features/session/SessionControls";
 import { TaskDetailPage } from "./features/tasks/TaskDetailPage";
 import { TasksPage } from "./features/tasks/TasksPage";
 import { TerminalsPage } from "./features/terminals/TerminalsPage";
-import { ThemeSwitcher, useTheme } from "./features/ui/controls";
 import {
+  Alert,
+  Field,
+  ModalDialog,
+  TextInput,
+  ThemeSwitcher,
+  describeError,
+  shortEntityId,
+  useTheme,
+} from "./features/ui/controls";
+import {
+  IconArrowLeft,
+  IconBot,
   IconCheckSquare,
   IconFolder,
+  IconGitBranch,
   IconInbox,
+  IconListChecks,
   IconLock,
+  IconPlus,
+  IconSearch,
   IconServer,
+  IconSidebar,
   IconTerminal,
 } from "./features/ui/icons";
 
-type Route =
+export type ProjectTab = "repos" | "bindings" | "bots";
+
+export type Route =
   | { name: "inbox" }
-  | { name: "projects" }
+  | { name: "projects"; tab?: ProjectTab }
   | { name: "nodes" }
   | { name: "tasks"; projectId?: string }
   | { name: "task"; taskId: string; sessionId?: string }
@@ -39,6 +61,9 @@ type Route =
 
 /** 页面处在哪个阶段：正在问服务端、未登录、已就绪。 */
 type Auth = "checking" | "anonymous" | "ready";
+
+/** 跨视图跳转时记下的来源，用于顶栏「← 返回…」。 */
+type BackEntry = { route: Route; label: string };
 
 const ROUTE_TITLES: Record<Route["name"], string> = {
   inbox: "收件箱",
@@ -48,6 +73,113 @@ const ROUTE_TITLES: Record<Route["name"], string> = {
   task: "任务详情",
   terminals: "终端",
 };
+
+const TAB_LABELS: Record<ProjectTab, string> = {
+  repos: "逻辑仓库",
+  bindings: "仓库绑定",
+  bots: "Bot 成员",
+};
+
+const ACTIVE_PROJECT_KEY = "luwu.activeProjectId";
+const SIDEBAR_COLLAPSED_KEY = "luwu.sidebarCollapsed";
+
+function readStorage(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch {
+    // 隐私模式或存储被禁用：只影响记忆，不影响本次会话。
+  }
+}
+
+function isProjectTab(value: string | null): value is ProjectTab {
+  return value === "repos" || value === "bindings" || value === "bots";
+}
+
+function currentPathname(): string {
+  if (typeof window === "undefined" || !window.location) return "/";
+  return window.location.pathname || "/";
+}
+
+/** routeToUrl 把路由与当前项目写成地址栏查询参数；默认收件箱是干净的 pathname。 */
+function routeToUrl(route: Route, activeProjectId: string): string {
+  const base = currentPathname();
+  const params = new URLSearchParams();
+  if (route.name === "task") {
+    params.set("task", route.taskId);
+    if (route.sessionId) params.set("session", route.sessionId);
+  } else if (route.name === "inbox") {
+    return base;
+  } else {
+    params.set("view", route.name);
+    if (activeProjectId) params.set("project", activeProjectId);
+    if (route.name === "projects" && route.tab) params.set("tab", route.tab);
+  }
+  const search = params.toString();
+  return search ? `${base}?${search}` : base;
+}
+
+/** parseLocation 从查询参数解析路由：?task=&session= 优先，其次 ?view=。 */
+function parseLocation(search: string): { route: Route; projectId?: string } | null {
+  if (!search) return null;
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(search);
+  } catch {
+    return null;
+  }
+  const projectId = params.get("project") ?? undefined;
+  const taskId = params.get("task");
+  if (taskId) {
+    const sessionId = params.get("session") ?? undefined;
+    return {
+      route: sessionId ? { name: "task", taskId, sessionId } : { name: "task", taskId },
+      ...(projectId ? { projectId } : {}),
+    };
+  }
+  const view = params.get("view");
+  switch (view) {
+    case "inbox":
+      return { route: { name: "inbox" }, ...(projectId ? { projectId } : {}) };
+    case "projects": {
+      const tab = params.get("tab");
+      const route: Route = isProjectTab(tab) ? { name: "projects", tab } : { name: "projects" };
+      return { route, ...(projectId ? { projectId } : {}) };
+    }
+    case "nodes":
+      return { route: { name: "nodes" }, ...(projectId ? { projectId } : {}) };
+    case "tasks": {
+      const route: Route = projectId ? { name: "tasks", projectId } : { name: "tasks" };
+      return { route, ...(projectId ? { projectId } : {}) };
+    }
+    case "terminals":
+      return { route: { name: "terminals" }, ...(projectId ? { projectId } : {}) };
+    default:
+      return null;
+  }
+}
+
+function initialRoute(): Route {
+  if (typeof window === "undefined") return { name: "inbox" };
+  return parseLocation(window.location.search)?.route ?? { name: "inbox" };
+}
+
+function initialActiveProjectId(): string {
+  if (typeof window === "undefined") return "";
+  const fromUrl = parseLocation(window.location.search)?.projectId;
+  if (fromUrl) return fromUrl;
+  return readStorage(ACTIVE_PROJECT_KEY) ?? "";
+}
 
 export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.Element {
   const client = useMemo(() => props.client ?? new LuWuClient(), [props.client]);
@@ -61,9 +193,36 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState(false);
   const [passwordEnabled, setPasswordEnabled] = useState(false);
-  const [route, setRoute] = useState<Route>({ name: "inbox" });
+  const [route, setRoute] = useState<Route>(() => initialRoute());
+  const [backEntry, setBackEntry] = useState<BackEntry | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>(() => initialActiveProjectId());
+  const [projectTab, setProjectTab] = useState<ProjectTab | null>(() => {
+    const initial = initialRoute();
+    return initial.name === "projects" && initial.tab ? initial.tab : null;
+  });
+  const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>({});
+  const [collapsed, setCollapsed] = useState<boolean>(() => readStorage(SIDEBAR_COLLAPSED_KEY) === "1");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [quickProjectName, setQuickProjectName] = useState("");
+  const [quickCreateBusy, setQuickCreateBusy] = useState(false);
+  const [quickCreateError, setQuickCreateError] = useState<string | null>(null);
   const theme = useTheme();
+
+  // 回调里要读最新值，又不想因此重新创建回调：放到 ref 上。
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const backEntryRef = useRef(backEntry);
+  backEntryRef.current = backEntry;
+  const projectTabRef = useRef<ProjectTab | null>(projectTab);
+  projectTabRef.current = projectTab;
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const inboxCursorRef = useRef(0);
 
   // 会话响应里带来只读标记与口令开关；老桩数据没带 password_enabled 时视为未启用。
   const applySession = useCallback((info: SessionInfo, fallbackPasswordEnabled = false) => {
@@ -145,15 +304,327 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     };
   }, [auth, client]);
 
-  // 地址栏带 ?task=… 时直接进任务详情；带 ?session=… 时定位到对应终端。
+  // 地址栏的历史栈：浏览器后退 / 前进时按查询参数回到对应视图。
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const taskId = params.get("task");
-    if (taskId) {
-      setRoute({ name: "task", taskId, sessionId: params.get("session") ?? undefined });
-    }
+    const onPopState = () => {
+      const parsed = parseLocation(window.location.search);
+      const next: Route = parsed?.route ?? { name: "inbox" };
+      setRoute(next);
+      routeRef.current = next;
+      setBackEntry(null);
+      if (next.name === "projects" && next.tab) {
+        setProjectTab(next.tab);
+        projectTabRef.current = next.tab;
+      }
+      const fromUrl = parsed?.projectId;
+      if (fromUrl) {
+        setActiveProjectId(fromUrl);
+        activeProjectIdRef.current = fromUrl;
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  // 项目列表：侧栏切换器、命令面板与「快速新建项目」都要用。
+  const refreshProjects = useCallback(async () => {
+    if (typeof client.listProjects !== "function") return;
+    try {
+      const page = await client.listProjects();
+      setProjects(Array.isArray(page?.projects) ? page.projects : []);
+    } catch {
+      // 读不到项目列表时保留现有内容，不打断当前页面。
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (auth !== "ready") return;
+    void refreshProjects();
+  }, [auth, refreshProjects]);
+
+  // 项目列表到了但还没选过项目：默认选第一个。
+  useEffect(() => {
+    if (auth !== "ready") return;
+    if (activeProjectId !== "") return;
+    const first = projects[0];
+    if (!first) return;
+    activeProjectIdRef.current = first.id;
+    setActiveProjectId(first.id);
+  }, [activeProjectId, auth, projects]);
+
+  // 记住当前项目，下次打开还是它。
+  useEffect(() => {
+    if (auth !== "ready") return;
+    if (activeProjectId !== "") writeStorage(ACTIVE_PROJECT_KEY, activeProjectId);
+  }, [activeProjectId, auth]);
+
+  // 外壳级收件箱待处理计数：无论人在哪个页面，侧栏角标都要准。
+  const refreshShellInbox = useCallback(async () => {
+    if (typeof client.inbox !== "function") return;
+    try {
+      const page = await client.inbox();
+      setPendingCount(Array.isArray(page?.items) ? page.items.length : 0);
+      if (typeof page?.cursor === "number") {
+        inboxCursorRef.current = page.cursor;
+      }
+    } catch {
+      // 静默容错：读不到就保持当前计数，下一轮再试。
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (auth !== "ready") return;
+    inboxCursorRef.current = 0;
+    void refreshShellInbox();
+  }, [auth, refreshShellInbox]);
+
+  // 事件流有新增就增量刷新一次收件箱（只按服务端游标读，不猜）。
+  useEffect(() => {
+    if (auth !== "ready") return;
+    if (typeof client.eventsAfter !== "function") return;
+    let stop = false;
+    const timer = window.setInterval(() => {
+      if (stop) return;
+      const cursor = inboxCursorRef.current;
+      void Promise.resolve()
+        .then(() => client.eventsAfter(cursor))
+        .then((page) => {
+          if (stop) return;
+          if (page && page.cursor !== cursor) void refreshShellInbox();
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [auth, client, refreshShellInbox]);
+
+  // commit 切换视图、同步地址栏，并按调用方要求更新返回来源。
+  const commit = useCallback(
+    (next: Route, options: { back?: BackEntry | null; projectId?: string } = {}) => {
+      let projectId = activeProjectIdRef.current;
+      if (options.projectId !== undefined) {
+        projectId = options.projectId;
+        activeProjectIdRef.current = projectId;
+        setActiveProjectId(projectId);
+      }
+      setRoute(next);
+      routeRef.current = next;
+      if ("back" in options) setBackEntry(options.back ?? null);
+      if (typeof window !== "undefined" && typeof window.history?.pushState === "function") {
+        try {
+          window.history.pushState({}, "", routeToUrl(next, projectId));
+        } catch {
+          // 写不了地址栏时照常切换视图。
+        }
+      }
+    },
+    [],
+  );
+
+  const goInbox = useCallback(() => commit({ name: "inbox" }, { back: null }), [commit]);
+
+  const goNodes = useCallback(() => commit({ name: "nodes" }, { back: null }), [commit]);
+
+  const goTerminals = useCallback(() => commit({ name: "terminals" }, { back: null }), [commit]);
+
+  const goProjects = useCallback(
+    () => commit({ name: "projects", tab: projectTabRef.current ?? undefined }, { back: null }),
+    [commit],
+  );
+
+  const openTasks = useCallback(
+    (projectId?: string) => {
+      const target = projectId ?? (activeProjectIdRef.current || undefined);
+      commit({ name: "tasks", projectId: target }, { back: null, projectId: target });
+    },
+    [commit],
+  );
+
+  const openProjectTab = useCallback(
+    (tab: ProjectTab) => {
+      setProjectTab(tab);
+      projectTabRef.current = tab;
+      commit({ name: "projects", tab }, { back: null });
+    },
+    [commit],
+  );
+
+  const selectProject = useCallback(
+    (projectId: string) => {
+      const current = routeRef.current;
+      const next: Route = current.name === "tasks" ? { name: "tasks", projectId } : current;
+      commit(next, { projectId });
+    },
+    [commit],
+  );
+
+  const applyActiveProject = useCallback((projectId: string) => {
+    activeProjectIdRef.current = projectId;
+    setActiveProjectId(projectId);
+    writeStorage(ACTIVE_PROJECT_KEY, projectId);
+  }, []);
+
+  const rememberTask = useCallback((taskId: string | null) => {
+    if (!taskId) return;
+    const projectId = activeProjectIdRef.current;
+    if (!projectId) return;
+    setLastTaskByProject((prev) => (prev[projectId] === taskId ? prev : { ...prev, [projectId]: taskId }));
+  }, []);
+
+  const goBack = useCallback(() => {
+    const entry = backEntryRef.current;
+    if (!entry) return;
+    const target = entry.route;
+    commit(target, { back: null, projectId: target.name === "tasks" ? target.projectId : undefined });
+  }, [commit]);
+
+  const openTaskFromInbox = useCallback(
+    (taskId: string, sessionId: string) => {
+      commit(
+        { name: "task", taskId, sessionId },
+        { back: { route: { name: "inbox" }, label: "收件箱" } },
+      );
+    },
+    [commit],
+  );
+
+  const openTaskFromTerminal = useCallback(
+    (taskId: string, sessionId: string) => {
+      commit(
+        { name: "task", taskId, sessionId },
+        { back: { route: { name: "terminals" }, label: "终端" } },
+      );
+    },
+    [commit],
+  );
+
+  const openTasksFromProject = useCallback(
+    (projectId: string) => {
+      const current = routeRef.current;
+      const backRoute: Route =
+        current.name === "projects" && current.tab
+          ? { name: "projects", tab: current.tab }
+          : { name: "projects" };
+      commit({ name: "tasks", projectId }, { back: { route: backRoute, label: "项目" }, projectId });
+    },
+    [commit],
+  );
+
+  const openTaskFromTasks = useCallback(
+    (taskId: string) => {
+      const current = routeRef.current;
+      const backRoute: Route =
+        current.name === "tasks"
+          ? current
+          : { name: "tasks", projectId: activeProjectIdRef.current || undefined };
+      commit({ name: "task", taskId }, { back: { route: backRoute, label: "任务" } });
+    },
+    [commit],
+  );
+
+  const paletteNavigate = useCallback(
+    (next: Route, projectId?: string) => {
+      const previous = routeRef.current;
+      const options: { back?: BackEntry | null; projectId?: string } = {};
+      if (projectId !== undefined) options.projectId = projectId;
+      if (previous.name !== next.name) {
+        options.back = { route: previous, label: ROUTE_TITLES[previous.name] };
+      }
+      if (next.name === "projects" && next.tab) {
+        setProjectTab(next.tab);
+        projectTabRef.current = next.tab;
+      }
+      commit(next, options);
+    },
+    [commit],
+  );
+
+  // 只在用户主动折叠/展开时写存储：没动过侧栏就不往 localStorage 里留东西。
+  const toggleSidebar = useCallback(() => {
+    const next = !collapsedRef.current;
+    collapsedRef.current = next;
+    setCollapsed(next);
+    writeStorage(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
+  }, []);
+
+  // 全局快捷键：⌘K / Ctrl+K 打开命令面板，⌘B / Ctrl+B 折叠侧栏。
+  // 输入控件里的 Ctrl+K / Ctrl+B 属于控件本身；可写终端里的一切按键归终端程序。
+  useEffect(() => {
+    if (auth !== "ready" || typeof window === "undefined") return;
+    const isWritableTerminal = (el: HTMLElement | null): boolean =>
+      Boolean(el && typeof el.closest === "function" && el.closest(".terminal--writable"));
+    const isEditable = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      if (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+      if (el.isContentEditable) return true;
+      return typeof el.closest === "function" && Boolean(el.closest('[contenteditable="true"]'));
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.metaKey && !event.ctrlKey) return;
+      const key = event.key.toLowerCase();
+      if (key !== "k" && key !== "b") return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const active =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (isWritableTerminal(target) || isWritableTerminal(active)) return;
+      const editable = isEditable(target) || isEditable(active);
+      if (key === "b") {
+        // 输入控件里的 Ctrl+B / ⌘B 是光标移动，不能抢。
+        if (editable) return;
+        event.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      // Ctrl+K 在输入控件里是 shell 删行 / 编辑器删行：不拦；⌘K 仍可打开面板。
+      if (editable && !event.metaKey) return;
+      event.preventDefault();
+      setPaletteOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [auth, toggleSidebar]);
+
+  const openQuickCreate = useCallback(() => {
+    setQuickProjectName("");
+    setQuickCreateError(null);
+    setQuickCreateOpen(true);
+  }, []);
+
+  const closeQuickCreate = useCallback(() => {
+    if (quickCreateBusy) return;
+    setQuickCreateOpen(false);
+    setQuickCreateError(null);
+  }, [quickCreateBusy]);
+
+  const submitQuickCreate = useCallback(async () => {
+    const name = quickProjectName.trim();
+    if (name === "") return;
+    if (typeof client.createProject !== "function") {
+      setQuickCreateError("当前服务不支持新建项目");
+      return;
+    }
+    setQuickCreateBusy(true);
+    setQuickCreateError(null);
+    try {
+      const created = await client.createProject(name);
+      setQuickCreateBusy(false);
+      setQuickCreateOpen(false);
+      await refreshProjects();
+      if (created?.id) {
+        activeProjectIdRef.current = created.id;
+        setActiveProjectId(created.id);
+        writeStorage(ACTIVE_PROJECT_KEY, created.id);
+      }
+    } catch (err) {
+      setQuickCreateBusy(false);
+      setQuickCreateError(describeError(err));
+    }
+  }, [client, quickProjectName, refreshProjects]);
 
   if (auth === "checking") {
     return (
@@ -269,25 +740,39 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     );
   }
 
-  const navItem = (name: Route["name"], label: string, icon: ReactNode, extra?: ReactNode): JSX.Element => {
-    const current = route.name === name;
-    return (
-      <button
-        key={name}
-        type="button"
-        className={`nav-item${current ? " nav-item--current" : ""}`}
-        aria-current={current ? "page" : undefined}
-        onClick={() => setRoute({ name } as Route)}
-      >
-        {icon}
-        <span className="nav-item__label">{label}</span>
-        {extra}
-      </button>
-    );
+  const crumbClick = (target: Route) => {
+    const projectId =
+      target.name === "tasks" ? target.projectId : undefined;
+    commit(target, { back: null, projectId });
   };
 
+  // 面包屑：根是值班台（回收件箱），任务详情多一层「任务」，项目子页签多一层「项目」。
+  const crumbs: { label: string; ariaLabel: string; route: Route }[] = [
+    { label: "值班台", ariaLabel: "前往收件箱", route: { name: "inbox" } },
+  ];
+  if (route.name === "task") {
+    crumbs.push({
+      label: "任务",
+      ariaLabel: "前往任务",
+      route: { name: "tasks", projectId: activeProjectId || undefined },
+    });
+  }
+  if (route.name === "projects" && route.tab) {
+    crumbs.push({ label: "项目", ariaLabel: "前往项目", route: { name: "projects" } });
+  }
+  const currentLabel =
+    route.name === "projects" && route.tab ? TAB_LABELS[route.tab] : ROUTE_TITLES[route.name];
+
+  const isSubTab = (tab: ProjectTab): boolean => route.name === "projects" && route.tab === tab;
+
+  const navItemClass = (current: boolean, scoped = false): string =>
+    `nav-item${scoped ? " nav-item--scoped" : ""}${current ? " nav-item--current" : ""}`;
+
+  const tasksActive =
+    route.name === "task" ? activeProjectId : route.name === "tasks" ? route.projectId ?? activeProjectId : "";
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${collapsed ? " app-shell--collapsed" : ""}`}>
       <aside className="sidebar">
         <div className="sidebar__brand">
           <span className="brand-mark" aria-hidden="true">
@@ -300,32 +785,181 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         </div>
 
         <nav className="sidenav" aria-label="主导航">
-          <button
-            type="button"
-            className={`nav-item${route.name === "inbox" ? " nav-item--current" : ""}`}
-            aria-label="收件箱"
-            aria-current={route.name === "inbox" ? "page" : undefined}
-            onClick={() => setRoute({ name: "inbox" })}
-          >
-            <IconInbox size={16} />
-            <span className="nav-item__label">收件箱</span>
-            {pendingCount > 0 && (
-              <span className="nav-item__badge" aria-hidden="true">
-                {pendingCount}
-              </span>
-            )}
-          </button>
-          {navItem("projects", "项目", <IconFolder size={16} />)}
-          {navItem("nodes", "节点", <IconServer size={16} />)}
-          {navItem("tasks", "任务", <IconCheckSquare size={16} />)}
-          {route.name === "task" && (
-            <button type="button" className="nav-item nav-item--current nav-item--sub" aria-current="page">
-              <span className="nav-item__indent" aria-hidden="true" />
-              <span className="nav-item__label">任务详情</span>
+          <div className="sidenav__group">
+            <p className="sidenav__group-title">全局值班</p>
+            <button
+              type="button"
+              className={`nav-item${route.name === "inbox" ? " nav-item--current" : ""}`}
+              aria-label="收件箱"
+              title="收件箱"
+              aria-current={route.name === "inbox" ? "page" : undefined}
+              onClick={goInbox}
+            >
+              <IconInbox size={16} />
+              <span className="nav-item__label">收件箱</span>
+              {pendingCount > 0 && (
+                <span className="nav-item__badge" aria-hidden="true">
+                  {pendingCount}
+                </span>
+              )}
             </button>
-          )}
-          {navItem("terminals", "终端", <IconTerminal size={16} />)}
+            <button
+              type="button"
+              className={`nav-item${route.name === "nodes" ? " nav-item--current" : ""}`}
+              aria-label="节点"
+              title="节点"
+              aria-current={route.name === "nodes" ? "page" : undefined}
+              onClick={goNodes}
+            >
+              <IconServer size={16} />
+              <span className="nav-item__label">节点</span>
+            </button>
+            <button
+              type="button"
+              className={`nav-item${route.name === "terminals" ? " nav-item--current" : ""}`}
+              aria-label="终端"
+              title="终端"
+              aria-current={route.name === "terminals" ? "page" : undefined}
+              onClick={goTerminals}
+            >
+              <IconTerminal size={16} />
+              <span className="nav-item__label">终端</span>
+            </button>
+          </div>
+
+          <div className="sidenav__group">
+            <p className="sidenav__group-title">项目空间</p>
+
+            {projects.length > 0 ? (
+              <div className="project-switcher">
+                <select
+                  className="input input--sm"
+                  aria-label="当前项目"
+                  value={activeProjectId}
+                  onChange={(ev) => selectProject(ev.target.value)}
+                >
+                  {activeProjectId !== "" && !projects.some((project) => project.id === activeProjectId) && (
+                    <option value={activeProjectId}>{activeProjectId}</option>
+                  )}
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {`${project.name} · ${shortEntityId(project.id)}`}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="快速新建项目"
+                  title="快速新建项目"
+                  onClick={openQuickCreate}
+                >
+                  <IconPlus size={14} />
+                </button>
+              </div>
+            ) : (
+              <div className="project-switcher project-switcher--empty">
+                <span className="project-switcher__hint">全部项目</span>
+                <button
+                  type="button"
+                  className="button button--sm"
+                  aria-label="快速新建项目"
+                  title="快速新建项目"
+                  onClick={openQuickCreate}
+                >
+                  <IconPlus size={12} />
+                  新建项目
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className={navItemClass(route.name === "tasks" || route.name === "task")}
+              aria-label="任务"
+              title="任务"
+              aria-current={route.name === "tasks" ? "page" : undefined}
+              onClick={() => openTasks(route.name === "tasks" ? tasksActive || undefined : undefined)}
+            >
+              <IconCheckSquare size={16} />
+              <span className="nav-item__label">任务</span>
+            </button>
+
+            {route.name === "task" && (
+              <button
+                type="button"
+                className={navItemClass(true, true)}
+                aria-label="任务详情"
+                title="任务详情"
+                aria-current="page"
+              >
+                <IconListChecks size={14} />
+                <span className="nav-item__label">任务详情</span>
+              </button>
+            )}
+
+            {activeProjectId !== "" && (
+              <>
+                <button
+                  type="button"
+                  className={navItemClass(isSubTab("repos"), true)}
+                  aria-label="逻辑仓库"
+                  title="逻辑仓库"
+                  aria-current={isSubTab("repos") ? "page" : undefined}
+                  onClick={() => openProjectTab("repos")}
+                >
+                  <IconGitBranch size={14} />
+                  <span className="nav-item__label">逻辑仓库</span>
+                </button>
+                <button
+                  type="button"
+                  className={navItemClass(isSubTab("bindings"), true)}
+                  aria-label="仓库绑定"
+                  title="仓库绑定"
+                  aria-current={isSubTab("bindings") ? "page" : undefined}
+                  onClick={() => openProjectTab("bindings")}
+                >
+                  <IconFolder size={14} />
+                  <span className="nav-item__label">仓库绑定</span>
+                </button>
+                <button
+                  type="button"
+                  className={navItemClass(isSubTab("bots"), true)}
+                  aria-label="Bot 成员"
+                  title="Bot 成员"
+                  aria-current={isSubTab("bots") ? "page" : undefined}
+                  onClick={() => openProjectTab("bots")}
+                >
+                  <IconBot size={14} />
+                  <span className="nav-item__label">Bot 成员</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              className={`nav-item${route.name === "projects" ? " nav-item--current" : ""}`}
+              aria-label="项目"
+              title="项目"
+              aria-current={route.name === "projects" && !route.tab ? "page" : undefined}
+              onClick={goProjects}
+            >
+              <IconFolder size={16} />
+              <span className="nav-item__label">项目</span>
+            </button>
+          </div>
         </nav>
+
+        <button
+          type="button"
+          className="nav-item sidebar__collapse"
+          aria-label={collapsed ? "展开侧边栏" : "折叠侧边栏"}
+          title={collapsed ? "展开侧边栏" : "折叠侧边栏"}
+          onClick={toggleSidebar}
+        >
+          <IconSidebar size={16} />
+          <span className="nav-item__label">{collapsed ? "展开侧边栏" : "折叠侧边栏"}</span>
+        </button>
 
         <div className="sidebar__foot">
           <p className="sidebar__foot-note">
@@ -339,7 +973,32 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
       <div className="shell-main">
         <header className="topbar">
           <div className="topbar__context">
-            <span className="topbar__title">{ROUTE_TITLES[route.name]}</span>
+            {backEntry && (
+              <button type="button" className="breadcrumbs__back" onClick={goBack}>
+                <IconArrowLeft size={14} />
+                返回{backEntry.label}
+              </button>
+            )}
+            <nav className="breadcrumbs" aria-label="面包屑">
+              {crumbs.map((crumb) => (
+                <Fragment key={crumb.ariaLabel}>
+                  <button
+                    type="button"
+                    className="breadcrumbs__item"
+                    aria-label={crumb.ariaLabel}
+                    onClick={() => crumbClick(crumb.route)}
+                  >
+                    {crumb.label}
+                  </button>
+                  <span className="breadcrumbs__sep" aria-hidden="true">
+                    ›
+                  </span>
+                </Fragment>
+              ))}
+              <span className="breadcrumbs__current" aria-current="page">
+                {currentLabel}
+              </span>
+            </nav>
             {readOnly && (
               <span className="badge badge--warning" role="note">
                 <IconLock size={12} />
@@ -348,6 +1007,16 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             )}
           </div>
           <div className="topbar__tools">
+            <button
+              type="button"
+              className="cmdk-trigger"
+              aria-label="打开命令面板"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <IconSearch size={14} />
+              <span className="cmdk-trigger__label">搜索与命令</span>
+              <kbd>⌘K</kbd>
+            </button>
             <ThemeSwitcher mode={theme.mode} onChange={theme.setMode} />
             <SessionControls
               client={client}
@@ -357,11 +1026,16 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
               onLogout={() => {
                 setAuth("anonymous");
                 setRoute({ name: "inbox" });
+                setBackEntry(null);
                 setError(null);
                 setPasswordError(null);
                 setReadOnly(false);
                 setPasswordEnabled(false);
                 setPendingCount(0);
+                setPaletteOpen(false);
+                setProjects([]);
+                setActiveProjectId("");
+                setQuickCreateOpen(false);
               }}
             />
           </div>
@@ -378,35 +1052,107 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             <InboxPage
               client={client}
               onPendingCount={setPendingCount}
-              onLocate={(taskId, sessionId) => {
-                // The task id comes from the session's binding, never from the
-                // session id itself.
-                setRoute({ name: "task", taskId, sessionId });
-              }}
+              onBlocksChanged={refreshShellInbox}
+              onLocate={openTaskFromInbox}
             />
           )}
           {route.name === "projects" && (
-            <ProjectsPage client={client} onOpenTasks={(projectId) => setRoute({ name: "tasks", projectId })} />
+            <ProjectsPage
+              client={client}
+              activeProjectId={activeProjectId || undefined}
+              initialTab={route.tab}
+              onSelectProject={applyActiveProject}
+              onProjectsChanged={refreshProjects}
+              onOpenTasks={openTasksFromProject}
+            />
           )}
           {route.name === "nodes" && <NodesPage client={client} />}
           {route.name === "tasks" && (
             <TasksPage
               client={client}
-              initialProjectId={route.projectId}
-              onOpenDetail={(taskId) => setRoute({ name: "task", taskId })}
+              initialProjectId={route.projectId ?? (activeProjectId || undefined)}
+              initialTaskId={activeProjectId ? lastTaskByProject[activeProjectId] ?? null : null}
+              onSelectTask={rememberTask}
+              onProjectChange={selectProject}
+              onPendingBlocksChanged={refreshShellInbox}
+              onOpenDetail={openTaskFromTasks}
             />
           )}
           {route.name === "task" && (
-            <TaskDetailPage client={client} taskId={route.taskId} sessionId={route.sessionId} />
-          )}
-          {route.name === "terminals" && (
-            <TerminalsPage
+            <TaskDetailPage
               client={client}
-              onOpenTask={(taskId, sessionId) => setRoute({ name: "task", taskId, sessionId })}
+              taskId={route.taskId}
+              sessionId={route.sessionId}
+              onBack={backEntry ? goBack : undefined}
+              backLabel={backEntry?.label}
+              onPendingBlocksChanged={refreshShellInbox}
             />
           )}
+          {route.name === "terminals" && <TerminalsPage client={client} onOpenTask={openTaskFromTerminal} />}
         </main>
       </div>
+
+      <CommandPalette
+        client={client}
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        projects={projects}
+        activeProjectId={activeProjectId}
+        pendingCount={pendingCount}
+        themeMode={theme.mode}
+        collapsed={collapsed}
+        onNavigate={paletteNavigate}
+        onSwitchProject={selectProject}
+        onQuickCreateProject={openQuickCreate}
+        onThemeChange={theme.setMode}
+        onToggleSidebar={toggleSidebar}
+      />
+
+      <ModalDialog
+        open={quickCreateOpen}
+        title="新建项目"
+        subtitle="创建成功后自动切为当前项目。"
+        onClose={closeQuickCreate}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeQuickCreate}
+              disabled={quickCreateBusy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitQuickCreate()}
+              disabled={quickCreateBusy || quickProjectName.trim() === ""}
+            >
+              创建项目
+            </button>
+          </>
+        }
+      >
+        <form
+          aria-label="快速新建项目表单"
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitQuickCreate();
+          }}
+        >
+          <Field label="项目名">
+            <TextInput
+              aria-label="项目名"
+              value={quickProjectName}
+              onChange={(ev) => setQuickProjectName(ev.target.value)}
+              placeholder="例如：LuWu 控制面"
+              autoFocus
+            />
+          </Field>
+        </form>
+        <Alert message={quickCreateError} />
+      </ModalDialog>
     </div>
   );
 }

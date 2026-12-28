@@ -1,7 +1,8 @@
 # LuWu 值班台设计系统（MASTER）
 
 > 本文件是 LuWu Web 界面（`web/`）的**单一设计规范来源**。Issue #48 建立基座，
-> #50（项目/节点/任务管理页）与 #51 共同遵守。所有样式落在
+> #50（项目/节点/任务管理页）、#51 与 #52（两段式项目空间外壳、URL 历史栈
+> 面包屑、⌘K 命令面板与共用速览原语）共同遵守。所有样式落在
 > `web/src/styles.css`，通用控件落在 `web/src/features/ui/controls.tsx` 与
 > `web/src/features/ui/icons.tsx`。
 
@@ -121,8 +122,39 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | `.chip` / `.chip--active` | 快捷原因芯片。 |
 | `.badge` / `.badge--warning` / `.badge--danger` | 只读恢复模式等状态徽标。 |
 | `.sr-only` | 仅供读屏的状态播报。 |
+| `.row--selectable` / `.row--selected` | 整行可点主从列表行：`cursor: pointer`，hover 与 `:focus-visible` 高亮且不抖动盒模型；选中行左侧 `3px solid var(--fact-action)` + `var(--fact-action-soft)` 底。 |
+| `.entity-chip-group` / `.entity-chip` | 实体芯片（种类 + 名称 + 短等宽 ID，完整 ID 在 `title`）。`--interactive` hover 高亮边框；`.entity-chip__kind` / `.entity-chip__name` / `.entity-chip__id`。包裹组避免 `<button>` 嵌套 `<button>`。 |
+| `.copy-btn` / `.copy-btn--copied` | 一键复制按钮：固定 `24×24`，进入 1.5s「已复制」态只换图标与语义色，尺寸不变。 |
+| `.triage-layout` / `.triage-panel` | 收件箱现场快处分屏（左待处理列表 + 右 `minmax(420px, 50%)` 现场终端面板；`<= 1024px` 叠放）。`.triage-panel__head` / `__body` / `__resolve`（粘性底栏：快捷芯片 + 输入框 + 确认解除）。 |
+| `.workbench-with-dock` / `--right` | 统一任务编排台 + 常驻终端停靠栏：默认上下排布，`--right` 左右分屏 `minmax(0, 1fr) minmax(380px, 46%)`，`<= 1100px` 回退上下。 |
+| `.terminal-dock` | 常驻终端停靠栏：`.terminal-dock__toolbar` 顶条；`--minimized` 用 `display: none` 只藏 `.terminal__surface`（不卸载组件、保留连接），顶条仍显示会话状态与阻塞徽标；`--focus` 全屏覆盖层。 |
 
-## 7. 无障碍约定
+## 7. 两段式项目空间外壳与头部原语（#52）
+
+| 类 / 组件 | 用途 |
+| --- | --- |
+| `.app-shell--collapsed` | 折叠侧栏：`> 860px` 左列固定 `56px`，隐藏 `.nav-item__label`、`.sidebar__brand-text`、`.sidenav__group-title` 与底部说明，图标居中并通过 `title` / `aria-label` 保持可读；`<= 860px` 自动退回顶部横向导航（不显示折叠态）。 |
+| `.sidenav__group` / `.sidenav__group-title` | 侧栏两段分组：全局值班（收件箱 / 节点 / 终端）与项目空间（当前项目切换器 + 任务 / 项目子入口 / 项目）。 |
+| `.project-switcher` | 当前项目切换卡：`<select aria-label="当前项目">` + 「快速新建项目」按钮；无项目时展示「全部项目 / 新建项目」提示。 |
+| `.nav-item--scoped` | 项目空间里缩进一级的子导航（任务详情子项与逻辑仓库 / 仓库绑定 / Bot 成员）。 |
+| `.breadcrumbs` | 顶栏层级面包屑：`.breadcrumbs__back`（返回来源页）、`.breadcrumbs__item`（父级可点击）、`.breadcrumbs__sep`、`.breadcrumbs__current`。父级按钮用 `aria-label` 与主导航按钮区分。 |
+| `.cmdk-trigger` | 顶栏命令面板触发按钮：搜索图标 + 「搜索与命令」+ `<kbd>⌘K</kbd>`，`aria-label="打开命令面板"`。 |
+| `.cmdk-backdrop` / `.cmdk` | `⌘K` 命令面板：`.cmdk__input`、`.cmdk__list`（`role="listbox"`）、`.cmdk__group`、`.cmdk__item`（`role="option"`）/`--active`、`.cmdk__meta`、`.cmdk__empty`。 |
+| `CopyButton` / `EntityChip` / `BlockResolveDialog` | `controls.tsx` 共用原语：一键复制（1.5s 已复制态）、实体芯片（严禁 button 嵌套）、解除阻塞模态框（快捷原因芯片 + 原因输入框，默认预填 `已在终端里确认`）。 |
+| `handleSelectableRowClick` / `handleSelectableRowKeyDown` | 整行可点列表原语：点击行内按钮/输入框不触发选中；Enter / Space 选中；ArrowUp / ArrowDown 在同列表 `[data-selectable-row="true"]` 行之间移动焦点并选中。 |
+| `EntityPeekDrawer` | 跨对象速览抽屉（`features/peek/`）：Bot / 节点 / 绑定 / 逻辑仓库速览，节点可就地「发起观测检查」（`nodeCheck(..., { mode: "probe" })`）。 |
+
+### 7.1 全局快捷键与终端避让
+
+全局快捷键（`⌘K` / `Ctrl+K` 打开命令面板、`⌘B` / `Ctrl+B` 折叠侧栏）触发前必须检查：
+
+- `document.activeElement` 或 `event.target` 位于 `.terminal--writable` 内时，**不拦截任何按键**（含 `Escape` 与单键）；
+- `event.target` 位于 `input / textarea / select / [contenteditable="true"]` 内时，不拦截 `Ctrl+K` 与 `Ctrl+B`（输入控件自身的删行 / 光标移动）；
+- `Escape` 只在命令面板内关闭面板；可写终端里的 `Escape` 永远属于终端程序。
+
+新增内联图标（1.5px 统一描边）：`IconSearch`、`IconSidebar`、`IconArrowLeft`、`IconBot`、`IconGitBranch`、`IconDockBottom`、`IconDockRight`、`IconMinimize`。
+
+## 8. 无障碍约定
 
 - 模态框使用 `role="dialog"` + `aria-modal="true"` + `aria-label={title}`；支持 `Escape` 关闭，
   打开时聚焦对话框内首个表单控件（否则关闭按钮），卸载时把焦点还给打开前的元素。
@@ -133,7 +165,7 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 - 终端全屏：可写态下 `Escape` 属于终端程序（vim/claude/codex），**不能**被界面拦截退出全屏；
   只读态或点击「退出全屏」按钮才退出。
 
-## 8. 四态事实铁律（摘自 `GLOSSARY.md`）
+## 9. 四态事实铁律（摘自 `GLOSSARY.md`）
 
 连接、进程、Agent、交付四个维度各自独立、不互相派生；未上报显示为「未上报」，
 过期显示为「已过期，不构成当前依据」。「进程已退出」不会把交付显示成「通过」。

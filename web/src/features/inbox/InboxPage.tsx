@@ -4,13 +4,14 @@
 // 发生，因此会重新出现在这里并标出「第几次」。
 //
 // 解除阻塞不再走 window.prompt：点击后打开模态框，给出快捷原因芯片与原因
-// 输入框（默认预填「已在终端里确认」），确认才调用 resolveBlock。
+// 输入框（默认预填「已在终端里确认」），确认才调用 resolveBlock。模态框复用
+// controls.tsx 的 BlockResolveDialog，与速览面板共用同一套交互。
 
 import { useCallback, useEffect, useState } from "react";
 
 import type { InboxItem, LuWuClient } from "../../api/client";
 import { FactsSummary } from "../facts/FactsSummary";
-import { Alert, ModalDialog, TextInput } from "../ui/controls";
+import { BlockResolveDialog } from "../ui/controls";
 import { IconCheck, IconTerminal } from "../ui/icons";
 
 export type InboxPageProps = {
@@ -23,13 +24,12 @@ export type InboxPageProps = {
   onLocate?: (taskId: string, sessionId: string) => void;
   /** 待处理总数变化时通知外壳（侧边栏角标与读屏播报）。 */
   onPendingCount?: (count: number) => void;
+  /** 阻塞被解除 / 状态变化后通知外壳刷新待处理计数。 */
+  onBlocksChanged?: () => void;
 };
 
-const RESOLVE_CHIPS = ["已在终端里确认", "已补充权限", "人工处理完毕"] as const;
-const DEFAULT_RESOLVE_REASON = RESOLVE_CHIPS[0];
-
 export function InboxPage(props: InboxPageProps): JSX.Element {
-  const { client, onPendingCount } = props;
+  const { client, onPendingCount, onBlocksChanged } = props;
   const [items, setItems] = useState<InboxItem[] | null>(null);
   // 按真实 task_id 过滤：只看某个任务的阻塞，或看全部未绑定任务之外的所有项。
   const [taskFilter, setTaskFilter] = useState<string>("");
@@ -38,7 +38,6 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
   const [busy, setBusy] = useState<string | null>(null);
   // 正在解除的那一条：非空时打开解除阻塞模态框。
   const [resolving, setResolving] = useState<InboxItem | null>(null);
-  const [reason, setReason] = useState<string>(DEFAULT_RESOLVE_REASON);
 
   const refresh = useCallback(async () => {
     try {
@@ -102,47 +101,49 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
       try {
         await client.markBlockRead(item.block.session_id, item.block.block_id);
         await refresh();
+        onBlocksChanged?.();
       } catch (err) {
         setError(describe(err));
       } finally {
         setBusy(null);
       }
     },
-    [client, refresh],
+    [client, onBlocksChanged, refresh],
   );
 
-  // 打开解除阻塞面板：默认原因预填好，点一下「确认解除」就行，也能自行改。
+  // 打开解除阻塞面板：默认原因由 BlockResolveDialog 预填好，点一下「确认解除」就行。
   const openResolve = useCallback((item: InboxItem) => {
     setError(null);
-    setReason(DEFAULT_RESOLVE_REASON);
     setResolving(item);
   }, []);
 
   const closeResolve = useCallback(() => {
     if (busy !== null) return;
     setResolving(null);
-    setReason(DEFAULT_RESOLVE_REASON);
     setError(null);
   }, [busy]);
 
-  const confirmResolve = useCallback(async () => {
-    if (!resolving) return;
-    const trimmed = reason.trim();
-    if (!trimmed) return;
-    const item = resolving;
-    setBusy(item.block.block_id);
-    setError(null);
-    try {
-      await client.resolveBlock(item.block.session_id, item.block.block_id, trimmed);
-      setResolving(null);
-      setReason(DEFAULT_RESOLVE_REASON);
-      await refresh();
-    } catch (err) {
-      setError(describe(err));
-    } finally {
-      setBusy(null);
-    }
-  }, [client, reason, refresh, resolving]);
+  const confirmResolve = useCallback(
+    async (reason: string) => {
+      if (!resolving) return;
+      const trimmed = reason.trim();
+      if (!trimmed) return;
+      const item = resolving;
+      setBusy(item.block.block_id);
+      setError(null);
+      try {
+        await client.resolveBlock(item.block.session_id, item.block.block_id, trimmed);
+        setResolving(null);
+        await refresh();
+        onBlocksChanged?.();
+      } catch (err) {
+        setError(describe(err));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [client, onBlocksChanged, refresh, resolving],
+  );
 
   const resolveBusy = resolving !== null && busy === resolving.block.block_id;
 
@@ -261,74 +262,19 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         </ul>
       )}
 
-      <ModalDialog
+      <BlockResolveDialog
         open={resolving !== null}
-        title="解除阻塞"
         subtitle={
           resolving
             ? `${resolving.block.kind} · ${resolving.session.display_name}`
             : undefined
         }
+        detail={resolving?.block.detail}
+        busy={resolveBusy}
+        error={resolving ? error : null}
         onClose={closeResolve}
-        footer={
-          <>
-            <button
-              type="button"
-              className="button button--quiet"
-              onClick={closeResolve}
-              disabled={resolveBusy}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="button button--primary"
-              onClick={() => void confirmResolve()}
-              disabled={resolveBusy || reason.trim() === ""}
-            >
-              确认解除
-            </button>
-          </>
-        }
-      >
-        {resolving && (
-          <>
-            {resolving.block.detail && (
-              <p className="modal__hint">{resolving.block.detail}</p>
-            )}
-            <p className="modal__hint">
-              说明这件事为什么不阻塞了；解除后这条会从待处理移出，复发会作为新的发生重新提醒。
-            </p>
-            <div className="chip-row" role="group" aria-label="快捷原因">
-              {RESOLVE_CHIPS.map((chip) => {
-                const active = reason === chip;
-                return (
-                  <button
-                    key={chip}
-                    type="button"
-                    className={`chip${active ? " chip--active" : ""}`}
-                    aria-pressed={active}
-                    onClick={() => setReason(chip)}
-                  >
-                    {chip}
-                  </button>
-                );
-              })}
-            </div>
-            <label className="field">
-              <span className="field__label">解除原因</span>
-              <TextInput
-                aria-label="解除阻塞原因"
-                className="input--block"
-                value={reason}
-                placeholder="例如：已在终端里确认"
-                onChange={(ev) => setReason(ev.target.value)}
-              />
-            </label>
-            {error && <Alert message={error} />}
-          </>
-        )}
-      </ModalDialog>
+        onConfirm={confirmResolve}
+      />
     </section>
   );
 }

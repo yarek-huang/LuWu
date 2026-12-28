@@ -35,6 +35,12 @@ export type TaskDetailPageProps = {
   taskId: string;
   /** 这个任务所在的终端会话；没有会话时页面自动查找绑定到本任务的终端。 */
   sessionId?: string;
+  /** 返回来源页（外壳在顶栏渲染返回按钮，这里预留给页内联动）。 */
+  onBack?: () => void;
+  /** 返回按钮的文案（如「收件箱」「终端」）。 */
+  backLabel?: string;
+  /** 阻塞状态变化后通知外壳刷新待处理计数。 */
+  onPendingBlocksChanged?: () => void;
 };
 
 type DetailView = "overview" | "workbench";

@@ -25,8 +25,16 @@ export type TasksPageProps = {
   client: LuWuClient;
   /** 从项目页跳过来时预选这个项目。 */
   initialProjectId?: string;
+  /** 回到这个页面时恢复上次选中的任务。 */
+  initialTaskId?: string | null;
   /** 打开任务详情页（终端与四类状态）。 */
   onOpenDetail?: (taskId: string) => void;
+  /** 记住当前选中的任务，供外壳切页回来时恢复。 */
+  onSelectTask?: (taskId: string | null) => void;
+  /** 用户在本页切换项目时通知外壳同步「当前项目」。 */
+  onProjectChange?: (projectId: string) => void;
+  /** 待处理阻塞变化时通知外壳刷新角标。 */
+  onPendingBlocksChanged?: () => void;
 };
 
 type ItemDraft = { stableKey: string; text: string; required: boolean; verificationMethod: string };
@@ -72,6 +80,12 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     })();
   }, [client, props.initialProjectId]);
 
+  // 外壳切了「当前项目」：任务页立即联动到那个项目的任务。
+  useEffect(() => {
+    if (!props.initialProjectId) return;
+    setProjectId((current) => (current === props.initialProjectId ? current : props.initialProjectId ?? current));
+  }, [props.initialProjectId]);
+
   const refreshTasks = useCallback(async () => {
     if (!projectId) {
       setTasks([]);
@@ -97,6 +111,15 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       loadRef.current += 1;
     };
   }, [refreshTasks]);
+
+  // 回到任务页时恢复上次选中的任务（只在它仍属于当前列表时）。
+  useEffect(() => {
+    if (!props.initialTaskId || selectedTaskId !== null) return;
+    if (!tasks) return;
+    if (tasks.some((task) => task.id === props.initialTaskId)) {
+      setSelectedTaskId(props.initialTaskId);
+    }
+  }, [props.initialTaskId, selectedTaskId, tasks]);
 
   const resetCreateForm = useCallback(() => {
     setTitle(EMPTY_FORM.title);
@@ -128,7 +151,14 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         {hasProjects && (
           <div className="form-row" style={{ alignItems: "flex-end" }}>
             <Field label="项目">
-              <Select aria-label="任务所属项目" value={projectId} onChange={(ev) => setProjectId(ev.target.value)}>
+              <Select
+                aria-label="任务所属项目"
+                value={projectId}
+                onChange={(ev) => {
+                  setProjectId(ev.target.value);
+                  props.onProjectChange?.(ev.target.value);
+                }}
+              >
                 {projects!.map((project) => (
                   <option key={project.id} value={project.id}>
                     {project.name}
@@ -218,7 +248,10 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                           type="button"
                           className="button button--sm"
                           aria-current={selected ? "true" : undefined}
-                          onClick={() => setSelectedTaskId(task.id)}
+                          onClick={() => {
+                            setSelectedTaskId(task.id);
+                            props.onSelectTask?.(task.id);
+                          }}
                         >
                           管理工作台
                         </button>
@@ -282,6 +315,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               setCreateOpen(false);
               await refreshTasks();
               setSelectedTaskId(created.id);
+              props.onSelectTask?.(created.id);
             });
           }}
         >

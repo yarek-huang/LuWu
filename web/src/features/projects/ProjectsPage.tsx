@@ -35,6 +35,14 @@ export type ProjectsPageProps = {
   client: LuWuClient;
   /** 从项目跳到任务页时带上这个项目的 id。 */
   onOpenTasks?: (projectId: string) => void;
+  /** 外壳里当前选中的项目：配合 initialTab 打开时自动选中它。 */
+  activeProjectId?: string;
+  /** 从侧栏子入口进来时直接落到对应子页签（逻辑仓库 / 仓库绑定 / Bot 成员）。 */
+  initialTab?: ProjectTab;
+  /** 用户在本页选中某个项目时通知外壳记住。 */
+  onSelectProject?: (projectId: string) => void;
+  /** 项目列表发生写操作（新建 / 改名）后通知外壳刷新。 */
+  onProjectsChanged?: () => void;
 };
 
 // 版式只用既有设计系统的类，个别排布（工具栏、分组栅格）就近用内联样式，
@@ -54,7 +62,16 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   const { client } = props;
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // 只有带着子入口（initialTab）进来时才顺手选中当前项目；普通进入仍然
+  // 保持「先不选中，等用户在左侧点一个项目」的既有行为。
+  const [selectedId, setSelectedId] = useState<string | null>(() =>
+    props.initialTab ? props.activeProjectId ?? null : null,
+  );
+
+  useEffect(() => {
+    if (!props.initialTab) return;
+    if (props.activeProjectId) setSelectedId(props.activeProjectId);
+  }, [props.initialTab, props.activeProjectId]);
   const [filter, setFilter] = useState("");
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
@@ -105,7 +122,11 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
       setNewName("");
       await refresh();
       // 新项目建立后自动选中，右侧直接落到它的详情。
-      if (created?.id) setSelectedId(created.id);
+      if (created?.id) {
+        setSelectedId(created.id);
+        props.onSelectProject?.(created.id);
+      }
+      props.onProjectsChanged?.();
     });
     if (ok) {
       setCreating(false);
@@ -131,6 +152,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
     const ok = await rename.run(async () => {
       await client.renameProject(target.id, name, target.revision);
       await refresh();
+      props.onProjectsChanged?.();
     });
     if (ok) {
       setRenaming(null);
@@ -213,7 +235,10 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
                       type="button"
                       className={`button button--sm${active ? " button--primary" : ""}`}
                       aria-pressed={active}
-                      onClick={() => setSelectedId(project.id)}
+                      onClick={() => {
+                        setSelectedId(project.id);
+                        props.onSelectProject?.(project.id);
+                      }}
                     >
                       <IconEye size={14} />
                       查看项目
@@ -238,6 +263,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
               <ProjectDetail
                 client={client}
                 project={selected}
+                initialTab={props.initialTab}
                 onRename={openRename}
                 onOpenTasks={props.onOpenTasks}
               />
@@ -348,11 +374,16 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
 function ProjectDetail(props: {
   client: LuWuClient;
   project: ProjectView;
+  initialTab?: ProjectTab;
   onRename: (project: ProjectView) => void;
   onOpenTasks?: (projectId: string) => void;
 }): JSX.Element {
-  const { client, project, onRename, onOpenTasks } = props;
-  const [tab, setTab] = useState<ProjectTab>("repos");
+  const { client, project, initialTab, onRename, onOpenTasks } = props;
+  const [tab, setTab] = useState<ProjectTab>(initialTab ?? "repos");
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [repositories, setRepositories] = useState<RepositoryView[] | null>(null);
   const [bindings, setBindings] = useState<BindingView[] | null>(null);
   const [bots, setBots] = useState<BotView[] | null>(null);

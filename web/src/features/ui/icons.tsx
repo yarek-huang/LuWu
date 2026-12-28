@@ -252,3 +252,75 @@ export function IconCircleDot(props: IconProps): JSX.Element {
     </IconBase>
   );
 }
+
+export function IconSearch(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <circle cx="11" cy="11" r="6" />
+      <path d="m15.5 15.5 4 4" />
+    </IconBase>
+  );
+}
+
+export function IconSidebar(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M9.5 4.5v15" />
+    </IconBase>
+  );
+}
+
+export function IconArrowLeft(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <path d="M19.5 12h-15M10.5 6l-6 6 6 6" />
+    </IconBase>
+  );
+}
+
+export function IconBot(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <rect x="4.5" y="8" width="15" height="10.5" rx="2.5" />
+      <path d="M12 4.5V8M9.5 13h.01M14.5 13h.01M9.5 15.8h5" />
+    </IconBase>
+  );
+}
+
+export function IconGitBranch(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <circle cx="6.5" cy="5.5" r="2" />
+      <circle cx="6.5" cy="18.5" r="2" />
+      <circle cx="17.5" cy="8" r="2" />
+      <path d="M6.5 7.5v9M17.5 10c0 4.5-4.5 6.5-9 6.5" />
+    </IconBase>
+  );
+}
+
+export function IconDockBottom(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M3.5 14.5h17" />
+    </IconBase>
+  );
+}
+
+export function IconDockRight(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <path d="M14.5 4.5v15" />
+    </IconBase>
+  );
+}
+
+export function IconMinimize(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <path d="m6 9.5 6 6 6-6" />
+    </IconBase>
+  );
+}
