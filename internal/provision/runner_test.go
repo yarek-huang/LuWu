@@ -1183,3 +1183,93 @@ func TestASecondJobOnTheSameNodeIsRefusedWhileOneIsUnfinished(t *testing.T) {
 	}
 	_ = first
 }
+
+// TestDistributionPlainHTTPIsRefusedByDefaultAndMarkedWhenAllowed proves the
+// runner side of the plaintext HTTP switch: the source is validated through
+// the service's allow list, a refused http:// source never reaches the fetcher,
+// and an allowed one is marked 明文 HTTP in the resolve/fetch step details and
+// the audit trail.
+func TestDistributionPlainHTTPIsRefusedByDefaultAndMarkedWhenAllowed(t *testing.T) {
+	f := newRunnerFixture(t)
+	now := f.clock.Now().UTC().UnixMilli()
+	const httpRemote = "http://git.internal:8080/org/app.git"
+	err := f.store.WriteTx(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO repositories (id, project_id, logical_key, revision, created_at, updated_at)
+			 VALUES ('repo-http', ?, 'http-app', 1, ?, ?)`, fxProject, now, now); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO repository_aliases (id, repo_id, project_id, trusted_remote, confirmed_by, confirmed_at)
+			 VALUES ('alias-http', 'repo-http', ?, ?, ?, ?)`, fxProject, httpRemote, fxActorID, now)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("写入 http 仓库与可信别名: %v", err)
+	}
+	f.conn.on(ActionDistribute, func(_ context.Context, req Request) (Response, error) {
+		return Response{
+			Head: req.OID, Dirty: false,
+			Distributed: &Distribution{
+				Path: req.Path, Branch: "luwu-baseline", Head: req.OID, Changed: true, Verified: true,
+			},
+		}, nil
+	})
+
+	// Default: refused before any fetch; the reason names the allow-host switch.
+	f.service(nil)
+	deniedID := f.newDistributionJob("job-http-denied", "repo-http", httpRemote, fxCommit, fxRoot+"/repos/http-denied")
+	denied := f.run(deniedID)
+	if denied.State != sqlite.ProvFailed {
+		t.Fatalf("未放行 http 作业状态 = %s，期望 failed", denied.State)
+	}
+	_, deniedSteps := f.stepStates(denied.ID)
+	if detail := f.stepDetail(deniedSteps, StepResolveSource); !strings.Contains(detail, "未获放行") {
+		t.Errorf("未放行 http 的拒绝说明 = %q", detail)
+	}
+	if len(f.git.bundled) != 0 {
+		t.Fatalf("未放行的 http 来源仍然被拉取: %v", f.git.bundled)
+	}
+	f.svc.Close()
+
+	// Allowed: the same source succeeds and every step detail / audit line
+	// carries the plaintext HTTP marker.
+	allowed := New(Options{
+		Store: f.store, Connector: f.conn, Git: f.git, Probe: nil,
+		WorkRoot: filepath.Join(f.dir, "work"), Now: f.clock.Now,
+		GitHTTPAllowHosts: []string{"git.internal:8080"},
+	})
+	if allowed == nil {
+		t.Fatal("带白名单的服务没有建起来")
+	}
+	f.svc = allowed
+	t.Cleanup(allowed.Close)
+
+	allowedID := f.newDistributionJob("job-http-allowed", "repo-http", httpRemote, fxCommit, fxRoot+"/repos/http-allowed")
+	job := f.run(allowedID)
+	if job.State != sqlite.ProvSucceeded {
+		t.Fatalf("放行 http 作业状态 = %s，期望 succeeded（%s）", job.State, job.Error)
+	}
+	if len(f.git.bundled) != 1 || f.git.bundled[0] != fxCommit {
+		t.Fatalf("放行 http 的 bundle = %v, 期望 %s", f.git.bundled, fxCommit)
+	}
+	_, steps := f.stepStates(job.ID)
+	for _, name := range []string{StepResolveSource, StepFetchBundle} {
+		if detail := f.stepDetail(steps, name); !strings.Contains(detail, "明文 HTTP") {
+			t.Errorf("%s 的步骤详情没有标注明文 HTTP: %q", name, detail)
+		}
+	}
+	records, err := f.store.AuditEvents(context.Background(), f.store.Read(), AuditJob, 30)
+	if err != nil {
+		t.Fatalf("读取审计: %v", err)
+	}
+	marked := false
+	for _, rec := range records {
+		if strings.Contains(rec.Summary, "明文 HTTP") {
+			marked = true
+		}
+	}
+	if !marked {
+		t.Fatalf("审计记录没有标注明文 HTTP: %+v", records)
+	}
+}

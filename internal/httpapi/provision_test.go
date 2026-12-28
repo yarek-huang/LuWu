@@ -157,6 +157,11 @@ type managedTestSetup struct {
 // the connector accepts.
 func newManagedTestSetup(t *testing.T) *managedTestSetup {
 	t.Helper()
+	return newManagedTestSetupWith(t, nil)
+}
+
+func newManagedTestSetupWith(t *testing.T, tune func(*controlConfig)) *managedTestSetup {
+	t.Helper()
 	dir := t.TempDir()
 	ssh := &stubSSH{key: managedTestHostKey}
 	mgr, err := managedssh.New(dir)
@@ -167,12 +172,20 @@ func newManagedTestSetup(t *testing.T) *managedTestSetup {
 	if err := os.MkdirAll(filepath.Join(dir, managedssh.KeysDir), 0o700); err != nil {
 		t.Fatalf("stage keys dir: %v", err)
 	}
+	if err := os.MkdirAll(filepath.Join(dir, provision.TokensDir), 0o700); err != nil {
+		t.Fatalf("stage tokens dir: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, managedssh.KeysDir, managedTestCredRef),
 		[]byte("test double: not a key\n"), 0o600); err != nil {
 		t.Fatalf("stage credential: %v", err)
 	}
 
-	h := newHarness(t, func(cfg *controlConfig) { cfg.ManagedNodes = mgr })
+	h := newHarness(t, func(cfg *controlConfig) {
+		cfg.ManagedNodes = mgr
+		if tune != nil {
+			tune(cfg)
+		}
+	})
 	csrf := h.mustBootstrap()
 	root := filepath.Join(t.TempDir(), "node-root")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -208,9 +221,14 @@ func (s *managedTestSetup) provision(host, hostKey string, packages []string) re
 
 func (s *managedTestSetup) distribute(repoID, path, remote, ref string) response {
 	s.h.t.Helper()
+	return s.distributeWithCred(repoID, path, remote, ref, managedTestCredRef)
+}
+
+func (s *managedTestSetup) distributeWithCred(repoID, path, remote, ref, credRef string) response {
+	s.h.t.Helper()
 	return s.h.do(http.MethodPost, "/api/v1/projects/"+s.proj+"/distributions", map[string]any{
 		"node_id": s.node, "repo_id": repoID, "path": path,
-		"remote": remote, "ref": ref, "credential_ref": "",
+		"remote": remote, "ref": ref, "credential_ref": credRef,
 	}, s.h.writeHeaders(s.csrf, "dist-"+uuidKey()))
 }
 
@@ -1042,4 +1060,183 @@ func TestManagedNodesAreDisabledOnAReadOnlyRecoveryCopy(t *testing.T) {
 	if got := s.ssh.count(""); got != before {
 		t.Fatalf("a read-only recovery copy started %d processes: %v", got-before, s.ssh.call(before, got))
 	}
+}
+
+// TestManagedDistributionValidatesSourceCredentials covers the submission
+// checks of a distribution source: the remote shape (with the plaintext HTTP
+// allow list applied) and the credential reference of that kind of source —
+// existence, permissions and, for a token, the two-line format — are refused
+// with 422 before any job or alias is written.
+func TestManagedDistributionValidatesSourceCredentials(t *testing.T) {
+	s := newManagedTestSetup(t)
+	s.pin()
+	oid := strings.Repeat("f", 40)
+	target := filepath.Join(s.root, "backend")
+
+	submit := func(remote, credRef string) response {
+		return s.h.do(http.MethodPost, "/api/v1/projects/"+s.proj+"/distributions", map[string]any{
+			"node_id": s.node, "repo_id": s.repos[0], "path": target,
+			"remote": remote, "ref": oid, "credential_ref": credRef,
+		}, s.h.writeHeaders(s.csrf, "cred-"+uuidKey()))
+	}
+	expectField := func(name string, resp response, want string) {
+		t.Helper()
+		if resp.status != http.StatusUnprocessableEntity || resp.errorCode() != "INVALID_BODY" {
+			t.Fatalf("%s: status=%d body=%s, want 422 INVALID_BODY", name, resp.status, resp.body)
+		}
+		if got, _ := resp.errorField("field").(string); got != want {
+			t.Fatalf("%s: field = %q, want %q (%s)", name, got, want, resp.body)
+		}
+	}
+
+	const sshRemote = "git@git.example.invalid:luwu/backend.git"
+	const httpsRemote = "https://git.example.invalid/luwu/backend.git"
+
+	// SSH requires a credential reference, and a named key must be staged and
+	// 0600.
+	expectField("ssh without credential_ref", submit(sshRemote, ""), "credential_ref")
+	expectField("ssh unknown key", submit(sshRemote, "no-such-key"), "credential_ref")
+	looseKey := filepath.Join(s.dir, managedssh.KeysDir, "loose-key")
+	if err := os.WriteFile(looseKey, []byte("test double\n"), 0o644); err != nil {
+		t.Fatalf("stage loose key: %v", err)
+	}
+	expectField("ssh loose key", submit(sshRemote, "loose-key"), "credential_ref")
+
+	// HTTPS and allow-listed HTTP: "agent" is SSH only; a named token file must
+	// exist, be 0600, stay inside DIR and have the two-line format.
+	expectField("https with agent", submit(httpsRemote, "agent"), "credential_ref")
+	expectField("https missing token", submit(httpsRemote, "github_ro"), "credential_ref")
+
+	tokenDir := filepath.Join(s.dir, provision.TokensDir)
+	writeToken := func(name, body string, mode os.FileMode) {
+		if err := os.WriteFile(filepath.Join(tokenDir, name), []byte(body), mode); err != nil {
+			t.Fatalf("stage token %s: %v", name, err)
+		}
+	}
+	writeToken("loose_token", "alice\nsecret-token-value\n", 0o644)
+	expectField("token with loose permissions", submit(httpsRemote, "loose_token"), "credential_ref")
+	writeToken("one_line", "only-a-username\n", 0o600)
+	expectField("token with one line", submit(httpsRemote, "one_line"), "credential_ref")
+	writeToken("three_lines", "alice\nsecret-token-value\nextra\n", 0o600)
+	expectField("token with three lines", submit(httpsRemote, "three_lines"), "credential_ref")
+	writeToken("blank_line", "alice\n\n", 0o600)
+	expectField("token with empty token", submit(httpsRemote, "blank_line"), "credential_ref")
+	writeToken("control_char", "alice\nsecret\x01value\n", 0o600)
+	expectField("token with control char", submit(httpsRemote, "control_char"), "credential_ref")
+	writeToken("too_big", "alice\n"+strings.Repeat("x", 9000)+"\n", 0o600)
+	expectField("token over size limit", submit(httpsRemote, "too_big"), "credential_ref")
+	outside := filepath.Join(t.TempDir(), "outside-token")
+	if err := os.WriteFile(outside, []byte("alice\nsecret-token-value\n"), 0o600); err != nil {
+		t.Fatalf("stage outside token: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(tokenDir, "escaping_token")); err != nil {
+		t.Fatalf("symlink token: %v", err)
+	}
+	expectField("token symlink escaping DIR", submit(httpsRemote, "escaping_token"), "credential_ref")
+
+	// Offline sources under DIR/sources take no credential reference.
+	expectField("local source with credential_ref",
+		submit(filepath.Join(s.dir, provision.SourcesDir, "app"), "github_ro"), "credential_ref")
+
+	// http:// is refused by default and the refusal belongs to the remote field.
+	expectField("plaintext http by default",
+		submit("http://git.internal:8080/org/app.git", ""), "remote")
+
+	if n := countRows(t, s.h, "repository_aliases"); n != 0 {
+		t.Fatalf("a refused distribution wrote %d aliases", n)
+	}
+	var distributionJobs int
+	if err := s.h.ctrl.Store().Read().QueryRow(
+		`SELECT count(*) FROM provision_jobs WHERE kind = 'repo_distribution'`).Scan(&distributionJobs); err != nil {
+		t.Fatalf("count distribution jobs: %v", err)
+	}
+	if distributionJobs != 0 {
+		t.Fatalf("a refused distribution wrote %d distribution jobs", distributionJobs)
+	}
+
+	// A valid token file is accepted; the job records only the reference and
+	// never the username or the token value.
+	writeToken("github_ro", "alice\nsecret-token-value\n", 0o600)
+	resp := submit(httpsRemote, "github_ro")
+	if resp.status < 200 || resp.status >= 300 {
+		t.Fatalf("valid https token distribution: status=%d body=%s", resp.status, resp.body)
+	}
+	job := s.managedJobOf(resp)
+	var recorded string
+	if err := s.h.ctrl.Store().Read().QueryRow(
+		`SELECT credential_ref FROM provision_jobs WHERE id = ?`, fmt.Sprint(job["id"])).Scan(&recorded); err != nil {
+		t.Fatalf("read job credential_ref: %v", err)
+	}
+	if recorded != "github_ro" {
+		t.Fatalf("job credential_ref = %q, want github_ro", recorded)
+	}
+	for _, summary := range s.auditSummaries(provision.AuditDistRequest) {
+		if strings.Contains(summary, "secret-token-value") || strings.Contains(summary, "alice") {
+			t.Fatalf("distribution audit summary carries token material: %q", summary)
+		}
+	}
+	s.settle(fmt.Sprint(job["id"]))
+}
+
+// TestManagedDistributionPlainHTTPAllowList proves http:// stays refused until
+// the operator allow-lists its exact host:port, and that an allowed plaintext
+// HTTP distribution is marked 明文 HTTP in the audit summary.
+func TestManagedDistributionPlainHTTPAllowList(t *testing.T) {
+	oid := strings.Repeat("9", 40)
+
+	// Default: every http:// source is refused as a remote field error.
+	denied := newManagedTestSetup(t)
+	denied.pin()
+	body := map[string]any{
+		"node_id": denied.node, "repo_id": denied.repos[0],
+		"path": filepath.Join(denied.root, "backend"), "ref": oid,
+		"remote": "http://git.internal:8080/org/app.git", "credential_ref": "",
+	}
+	resp := denied.h.do(http.MethodPost, "/api/v1/projects/"+denied.proj+"/distributions",
+		body, denied.h.writeHeaders(denied.csrf, "http-denied-"+uuidKey()))
+	if resp.status != http.StatusUnprocessableEntity || resp.errorCode() != "INVALID_BODY" {
+		t.Fatalf("http without allow list: status=%d body=%s", resp.status, resp.body)
+	}
+	if got, _ := resp.errorField("field").(string); got != "remote" {
+		t.Fatalf("http without allow list: field = %q, want remote", got)
+	}
+
+	// With the exact host:port allow-listed the same source is accepted.
+	allowed := newManagedTestSetupWith(t, func(cfg *controlConfig) {
+		cfg.GitHTTPAllowHosts = []string{"git.internal:8080"}
+	})
+	allowed.pin()
+	submit := func(remote string) response {
+		return allowed.h.do(http.MethodPost, "/api/v1/projects/"+allowed.proj+"/distributions", map[string]any{
+			"node_id": allowed.node, "repo_id": allowed.repos[0],
+			"path": filepath.Join(allowed.root, "backend"), "ref": oid,
+			"remote": remote, "credential_ref": "",
+		}, allowed.h.writeHeaders(allowed.csrf, "http-"+uuidKey()))
+	}
+	// Exact match only: another port, or the default :80 spelling, is refused.
+	for _, remote := range []string{
+		"http://git.internal:8081/org/app.git",
+		"http://git.internal/org/app.git",
+		"http://sub.git.internal:8080/org/app.git",
+	} {
+		if got := submit(remote); got.status != http.StatusUnprocessableEntity {
+			t.Fatalf("http %q outside the allow list: status=%d body=%s", remote, got.status, got.body)
+		}
+	}
+	ok := submit("http://git.internal:8080/org/app.git")
+	if ok.status < 200 || ok.status >= 300 {
+		t.Fatalf("allowed http distribution: status=%d body=%s", ok.status, ok.body)
+	}
+	job := allowed.managedJobOf(ok)
+	marked := false
+	for _, summary := range allowed.auditSummaries(provision.AuditDistRequest) {
+		if strings.Contains(summary, "明文 HTTP") {
+			marked = true
+		}
+	}
+	if !marked {
+		t.Fatalf("allowed http distribution audit does not mark 明文 HTTP: %v",
+			allowed.auditSummaries(provision.AuditDistRequest))
+	}
+	allowed.settle(fmt.Sprint(job["id"]))
 }

@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,13 +54,25 @@ const (
 const (
 	// KeysDir is where the operator stages an SSH identity file.
 	KeysDir = "keys"
+	// TokensDir is where the operator stages an HTTPS (or allow-listed HTTP)
+	// credential file: line 1 is the username, line 2 is the token.
+	TokensDir = "tokens"
 	// GitKnownHosts is the only known_hosts a Git SSH transport is told about.
 	GitKnownHosts = "git_known_hosts"
 	// SourcesDir holds the local repositories an offline distribution reads.
 	SourcesDir = "sources"
+	// GitCABundle is the optional CA bundle for HTTPS fetches. When present it
+	// *replaces* the system trust store for git, so it must hold the whole
+	// chain (system roots + the operator's own CA).
+	GitCABundle = "git_ca_bundle.pem"
 	// agentCredential is the one credential reference that names no file: it is
-	// the ssh-agent of the account this service runs as.
+	// the ssh-agent of the account this service runs as. It applies to SSH only.
 	agentCredential = "agent"
+	// maxTokenFileBytes bounds one token file. A token file holds a user name
+	// and a personal access token, not a payload.
+	maxTokenFileBytes = 8192
+	// askpassTokenEnv names the resolved token file the askpass helper reads.
+	askpassTokenEnv = "LUWU_GIT_ASKPASS_TOKEN_FILE"
 )
 
 // ---------------------------------------------------------------------------
@@ -66,11 +81,12 @@ const (
 
 // remoteKind says how a validated source is reached. Every kind has its own
 // transport allowlist and its own credential rule, and nothing outside these
-// three is reachable.
+// four is reachable.
 type remoteKind int
 
 const (
-	// remoteHTTPS is an https:// URL. It carries no credential of any kind.
+	// remoteHTTPS is an https:// URL. A credential reference names a token file
+	// under DIR/tokens or is empty for an anonymous fetch.
 	remoteHTTPS remoteKind = iota + 1
 	// remoteSSH is an ssh:// URL or the scp-like user@host:path form. It is only
 	// reachable through an explicit credential reference.
@@ -78,6 +94,9 @@ const (
 	// remoteLocal is an absolute path to a repository the operator staged under
 	// DIR/sources, for a machine with no way out.
 	remoteLocal
+	// remoteHTTP is a plaintext http:// URL. It is refused by default and only
+	// reachable when the operator allow-lists its exact host:port at startup.
+	remoteHTTP
 )
 
 func (k remoteKind) String() string {
@@ -88,6 +107,8 @@ func (k remoteKind) String() string {
 		return "ssh"
 	case remoteLocal:
 		return "local"
+	case remoteHTTP:
+		return "http"
 	}
 	return "unknown"
 }
@@ -105,9 +126,15 @@ func (k remoteKind) allowProtocol() string {
 		return "GIT_ALLOW_PROTOCOL=https"
 	case remoteSSH:
 		return "GIT_ALLOW_PROTOCOL=ssh"
+	case remoteHTTP:
+		return "GIT_ALLOW_PROTOCOL=http"
 	}
 	return "GIT_ALLOW_PROTOCOL=file"
 }
+
+// isHTTP reports whether the source is fetched over HTTP(S): the two kinds
+// that can carry a credential reference naming a token file.
+func (k remoteKind) isHTTP() bool { return k == remoteHTTPS || k == remoteHTTP }
 
 // gitSource is one validated repository source: what git is given, and how it
 // is reached.
@@ -116,6 +143,39 @@ type gitSource struct {
 	// offline repository.
 	Value string
 	Kind  remoteKind
+	// CredentialRef is the trimmed credential reference of this fetch. It is
+	// part of the cache key: one source fetched with two references, or without
+	// one, must never share a bare mirror.
+	CredentialRef string
+	// secrets are credential values (a token file's username and token) that
+	// must never appear in an error message or a step detail. They are scrubbed
+	// out of git's own output before it is reported.
+	secrets []string
+}
+
+// problem sanitizes one git failure's output for this source: credential
+// values are scrubbed before the line is cut to size, so a truncated line
+// cannot leak a prefix of a secret either.
+func (src gitSource) problem(res gitops.Result) string {
+	text := strings.TrimSpace(res.Stderr)
+	if text == "" {
+		text = strings.TrimSpace(res.Stdout)
+	}
+	for _, secret := range src.secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "***")
+		}
+	}
+	if i := strings.IndexAny(text, "\r\n"); i >= 0 {
+		text = text[:i]
+	}
+	if len(text) > 200 {
+		text = text[:200]
+	}
+	if text == "" {
+		return fmt.Sprintf("git 退出码 %d", res.ExitCode)
+	}
+	return text
 }
 
 // ValidateRemote checks the shape of a repository source before anything asks
@@ -124,7 +184,8 @@ type gitSource struct {
 // The rule is a whitelist, because git has more ways to run a program than it
 // has ways to reach one: `ext::sh -c ...` and every other `helper::` form is a
 // program git starts, and a remote beginning with `-` is read as an option by
-// the transport. What is left is three shapes:
+// the transport. What is left is three shapes (plus the allow-listed plaintext
+// HTTP described at ValidateRemoteWithHTTPAllowHosts):
 //
 //   - https:// — no userinfo, no query, no fragment. A credential inside a URL
 //     ends up in the process table, in a log line and in the record, which is
@@ -135,18 +196,100 @@ type gitSource struct {
 //   - an absolute local path, which resolveSource only accepts when it is a
 //     directory the operator staged under DIR/sources.
 //
-// http, git and file are refused outright: an unauthenticated transport, or a
-// URL that names a file on this machine, is not a source this service
-// distributes from.
+// http, git and file are refused outright by default: an unauthenticated
+// transport, or a URL that names a file on this machine, is not a source this
+// service distributes from.
 func ValidateRemote(remote string) (string, error) {
-	src, err := parseRemote(remote)
+	return ValidateRemoteWithHTTPAllowHosts(remote, nil)
+}
+
+// ValidateRemoteWithHTTPAllowHosts is ValidateRemote with the operator's
+// plaintext HTTP allow list applied. An http:// URL is accepted only when its
+// canonical host:port (port 80 when the URL names none) matches one entry of
+// allowHosts exactly: no wildcard, no subdomain match, no port shorthand.
+func ValidateRemoteWithHTTPAllowHosts(remote string, allowHosts []string) (string, error) {
+	src, err := parseRemoteWithAllowHosts(remote, allowHosts)
 	if err != nil {
 		return "", err
 	}
 	return src.Value, nil
 }
 
+// ParseHTTPAllowHosts validates the `--git-http-allow-host` values: each must
+// be one exact host:port. Scheme, path, userinfo, query, fragment, whitespace
+// and any wildcard are refused. Host names are lowercased and the port is
+// normalized to a plain decimal so matching is a string equality on the
+// canonical host:port.
+func ParseHTTPAllowHosts(values []string) ([]string, error) {
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, raw := range values {
+		canonical, ok := canonicalAllowHost(raw)
+		if !ok {
+			return nil, fmt.Errorf("--git-http-allow-host 的取值 %q 不是精确的 host:port（不接受 scheme、路径、通配符、userinfo 或空白）", raw)
+		}
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	return out, nil
+}
+
+// canonicalAllowHost normalizes one allow-list entry or one URL host to the
+// `host:port` spelling the equality check compares. A value that cannot be an
+// exact host:port is refused.
+func canonicalAllowHost(raw string) (string, bool) {
+	if raw == "" || len(raw) > 300 {
+		return "", false
+	}
+	for _, r := range raw {
+		switch {
+		case r <= 0x20, r == 0x7f:
+			return "", false
+		case r == '*', r == '/', r == '@', r == '?', r == '#', r == '\\':
+			return "", false
+		}
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return "", false
+	}
+	if strings.HasPrefix(host, "-") || strings.HasPrefix(host, ".") {
+		return "", false
+	}
+	if strings.ContainsAny(host, "[]") {
+		return "", false
+	}
+	if strings.Contains(host, ":") {
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return "", false
+		}
+		// Canonicalize equivalent IPv6 spellings (for example
+		// 0:0:0:0:0:0:0:1 and ::1) to one form so they compare equal.
+		host = ip.String()
+	}
+	if len(port) == 0 || len(port) > 5 {
+		return "", false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(n)), true
+}
+
 func parseRemote(remote string) (gitSource, error) {
+	return parseRemoteWithAllowHosts(remote, nil)
+}
+
+func parseRemoteWithAllowHosts(remote string, allowHosts []string) (gitSource, error) {
 	value := strings.TrimSpace(remote)
 	if value == "" {
 		return gitSource{}, fmt.Errorf("%w: 远端地址不能为空", GitError)
@@ -175,7 +318,7 @@ func parseRemote(remote string) (gitSource, error) {
 			return gitSource{}, fmt.Errorf("%w: 远端地址不能含空白", GitError)
 		}
 	}
-	if i := strings.Index(value, "::"); i > 0 {
+	if i, helper := remoteHelperPrefix(value); helper {
 		// `ext::`, `fd::`, `foo::` are remote helpers: a helper name is a
 		// program git starts. None of them is a repository source.
 		return gitSource{}, fmt.Errorf("%w: 远端地址不能用 remote helper 形式（%q）", GitError, value[:i])
@@ -219,7 +362,27 @@ func parseRemote(remote string) (gitSource, error) {
 				return gitSource{}, fmt.Errorf("%w: 远端地址缺少仓库路径", GitError)
 			}
 			return gitSource{Value: value, Kind: remoteSSH}, nil
-		case "http", "git", "file":
+		case "http":
+			if u.User != nil {
+				return gitSource{}, fmt.Errorf("%w: 明文 HTTP 地址不能带用户名或口令，凭据只能走 credential_ref", GitError)
+			}
+			if u.Host == "" {
+				return gitSource{}, fmt.Errorf("%w: 远端地址缺少主机", GitError)
+			}
+			if u.Path == "" || u.Path == "/" {
+				return gitSource{}, fmt.Errorf("%w: 远端地址缺少仓库路径", GitError)
+			}
+			canonical, ok := canonicalURLHost(u)
+			if !ok {
+				return gitSource{}, fmt.Errorf("%w: 明文 HTTP 地址的主机或端口不合法", GitError)
+			}
+			for _, allowed := range allowHosts {
+				if normalized, aok := canonicalAllowHost(allowed); aok && normalized == canonical {
+					return gitSource{Value: value, Kind: remoteHTTP}, nil
+				}
+			}
+			return gitSource{}, fmt.Errorf("%w: 明文 HTTP 来源未获放行：只有启动时通过 --git-http-allow-host 精确放行的 host:port 才可用", GitError)
+		case "git", "file":
 			return gitSource{}, fmt.Errorf("%w: 不支持的远端协议 %q：只有 HTTPS、带凭据引用的 SSH 和托管目录 sources/ 下的离线仓库", GitError, u.Scheme)
 		default:
 			return gitSource{}, fmt.Errorf("%w: 不支持的远端协议 %q", GitError, u.Scheme)
@@ -237,6 +400,62 @@ func parseRemote(remote string) (gitSource, error) {
 		return gitSource{Value: value, Kind: remoteSSH}, nil
 	}
 	return gitSource{}, fmt.Errorf("%w: 远端地址必须是 HTTPS 地址、SSH 地址或托管目录 sources/ 下的绝对路径", GitError)
+}
+
+// canonicalURLHost is the `host:port` spelling of an http:// URL: the host is
+// lowercased and an omitted port is the scheme default 80. It is what the exact
+// match against the allow list compares.
+func canonicalURLHost(u *url.URL) (string, bool) {
+	host := u.Hostname()
+	if host == "" || strings.ContainsAny(host, "*@/\\?#") || strings.HasPrefix(host, "-") {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	if len(port) > 5 {
+		return "", false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", false
+	}
+	if strings.Contains(host, ":") {
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return "", false
+		}
+		// Canonicalize equivalent IPv6 spellings to one form so they compare
+		// equal to the allow-list entry.
+		host = ip.String()
+	}
+	return net.JoinHostPort(strings.ToLower(host), strconv.Itoa(n)), true
+}
+
+// remoteHelperPrefix finds a `name::` remote helper outside an IPv6 literal:
+// `::` inside `[...]` is part of an IPv6 host, not a helper separator.
+func remoteHelperPrefix(value string) (int, bool) {
+	depth := 0
+	for i := 0; i+1 < len(value); i++ {
+		switch value[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth == 0 && value[i] == ':' && value[i+1] == ':' {
+			return i, i > 0
+		}
+	}
+	return 0, false
 }
 
 // splitScp splits the scp-like `user@host:path` form.
@@ -545,6 +764,9 @@ func localSource(value, dir string) (string, error) {
 type GitCredential struct {
 	Env    []string
 	Detail string
+	// secrets are values (a token file's username and token) the caller must
+	// scrub from any git output it reports. They are never logged themselves.
+	secrets []string
 }
 
 // CredentialSource resolves an external credential reference for a Git
@@ -555,23 +777,30 @@ type CredentialSource interface {
 	GitCredential(ctx context.Context, ref string) (GitCredential, error)
 }
 
+// TokenCredentialSource is the HTTP(S) half of a credential source: it
+// resolves a reference to the token file the askpass helper reads. A source
+// that only implements CredentialSource can still serve SSH, but a private
+// HTTPS fetch is refused with a clear message instead of falling back.
+type TokenCredentialSource interface {
+	GitTokenCredential(ctx context.Context, ref string) (GitCredential, error)
+}
+
 // DirCredentialSource resolves a reference against the managed directory (DIR):
-// `agent` means the ssh-agent of the account this service runs as, and any other
-// reference names a key file under DIR/keys. Whatever the reference, the ssh
-// command it produces is this service's own — see gitSSHCommand.
 //
-// A token (an HTTPS personal access token) is not supported here: putting one on
-// a command line or in a URL is what this design refuses, and an askpass helper
-// would be a second credential store nobody audited. A private repository over
-// HTTPS is therefore refused with a message that says so, rather than silently
-// trying and failing.
+//   - for SSH, `agent` means the ssh-agent of the account this service runs as,
+//     and any other reference names a key file under DIR/keys. Whatever the
+//     reference, the ssh command it produces is this service's own — see
+//     gitSSHCommand;
+//   - for HTTPS (and allow-listed plaintext HTTP), a reference names a token
+//     file under DIR/tokens: line 1 is the username, line 2 is the token. Only
+//     the file path is handed to the git child; the askpass helper reads it.
 type DirCredentialSource struct {
 	// Dir is the managed directory: the same one internal/managedssh owns, so
 	// the operator prepares one directory and LuWu owns the whole of it.
 	Dir string
 }
 
-// GitCredential implements CredentialSource.
+// GitCredential implements CredentialSource (the SSH half).
 func (s DirCredentialSource) GitCredential(_ context.Context, ref string) (GitCredential, error) {
 	value := strings.TrimSpace(ref)
 	if value == "" {
@@ -594,22 +823,9 @@ func (s DirCredentialSource) GitCredential(_ context.Context, ref string) (GitCr
 			Detail: "ssh-agent",
 		}, nil
 	}
-	if !safeCredentialName(value) {
-		return GitCredential{}, fmt.Errorf("%w: 凭据引用 %q 不是安全的名字", GitError, ref)
-	}
-	path, err := managedFile(s.Dir, KeysDir, value)
+	path, err := managedKeyFile(s.Dir, value)
 	if err != nil {
-		return GitCredential{}, fmt.Errorf("%w: 凭据 %q 不可用: %v", GitError, value, err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return GitCredential{}, fmt.Errorf("%w: 凭据 %q 读不到", GitError, value)
-	}
-	if !info.Mode().IsRegular() {
-		return GitCredential{}, fmt.Errorf("%w: 凭据 %q 不是普通文件", GitError, value)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return GitCredential{}, fmt.Errorf("%w: 凭据 %q 的权限过宽（需 0600）", GitError, value)
+		return GitCredential{}, fmt.Errorf("%w: %v", GitError, err)
 	}
 	// The key file is read by ssh, not by this service: only its path is put in
 	// the child's environment, and only inside a command ssh itself parses.
@@ -621,6 +837,203 @@ func (s DirCredentialSource) GitCredential(_ context.Context, ref string) (GitCr
 		Env:    sshEnv(command),
 		Detail: "managed key " + value,
 	}, nil
+}
+
+// GitTokenCredential implements TokenCredentialSource (the HTTPS / HTTP half).
+func (s DirCredentialSource) GitTokenCredential(_ context.Context, ref string) (GitCredential, error) {
+	value := strings.TrimSpace(ref)
+	if value == "" {
+		return GitCredential{}, nil
+	}
+	if value == agentCredential {
+		return GitCredential{}, fmt.Errorf("%w: agent 只能用于 SSH，不能用于 HTTPS/HTTP 凭据", GitError)
+	}
+	if !safeCredentialName(value) {
+		return GitCredential{}, fmt.Errorf("%w: 凭据引用 %q 不是安全的名字", GitError, value)
+	}
+	path, cred, err := managedTokenFile(s.Dir, value)
+	if err != nil {
+		return GitCredential{}, fmt.Errorf("%w: 令牌凭据 %q 不可用: %v", GitError, value, err)
+	}
+	return GitCredential{
+		Env:     []string{askpassTokenEnv + "=" + path},
+		Detail:  "managed token " + value,
+		secrets: []string{cred.Username, cred.Token},
+	}, nil
+}
+
+// managedKeyFile resolves DIR/keys/<name> and checks what makes a usable SSH
+// identity file: a plain named file inside DIR, regular, and readable by the
+// service account only.
+func managedKeyFile(dir, name string) (string, error) {
+	if !safeCredentialName(name) {
+		return "", fmt.Errorf("凭据引用 %q 不是安全的名字", name)
+	}
+	path, err := managedFile(dir, KeysDir, name)
+	if err != nil {
+		return "", fmt.Errorf("凭据 %q 不可用: %v", name, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("凭据 %q 读不到", name)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("凭据 %q 不是普通文件", name)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("凭据 %q 的权限过宽（需 0600）", name)
+	}
+	return path, nil
+}
+
+// tokenCredential is what a token file holds: the username on line 1 and the
+// token on line 2. Neither value ever appears in an error, a log or an argv.
+type tokenCredential struct {
+	Username string
+	Token    string
+}
+
+// managedTokenFile resolves DIR/tokens/<name> and validates it: inside DIR,
+// regular, 0600, at most 8192 bytes, exactly two non-empty lines with no
+// control characters. Errors name the reference and the reason only.
+func managedTokenFile(dir, name string) (string, tokenCredential, error) {
+	if !safeCredentialName(name) {
+		return "", tokenCredential{}, fmt.Errorf("凭据引用 %q 不是安全的名字", name)
+	}
+	path, err := managedFile(dir, TokensDir, name)
+	if err != nil {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 不可用: %v", name, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 读不到", name)
+	}
+	if !info.Mode().IsRegular() {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 不是普通文件", name)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 的权限过宽（需 0600）", name)
+	}
+	if info.Size() > maxTokenFileBytes {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 过大（上限 %d 字节）", name, maxTokenFileBytes)
+	}
+	cred, rerr := readTokenFile(path)
+	if rerr != nil {
+		return "", tokenCredential{}, fmt.Errorf("令牌凭据 %q 格式不合法: %v", name, rerr)
+	}
+	return path, cred, nil
+}
+
+// readTokenFile reads a token file boundedly and parses it. The error never
+// carries any part of the content.
+func readTokenFile(path string) (tokenCredential, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return tokenCredential{}, errors.New("读不到文件")
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, maxTokenFileBytes+1))
+	if err != nil {
+		return tokenCredential{}, errors.New("读取失败")
+	}
+	return parseTokenText(raw)
+}
+
+// parseTokenText is the token file format: CRLF is normalized to LF, exactly
+// one trailing LF is dropped, and what remains must be exactly two lines: the
+// username and the token. Both are non-empty and neither carries a NUL or any
+// control character.
+func parseTokenText(raw []byte) (tokenCredential, error) {
+	if len(raw) > maxTokenFileBytes {
+		return tokenCredential{}, fmt.Errorf("文件超过 %d 字节", maxTokenFileBytes)
+	}
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	text = strings.TrimSuffix(text, "\n")
+	lines := strings.Split(text, "\n")
+	if len(lines) != 2 {
+		return tokenCredential{}, fmt.Errorf("必须恰好 2 行（第 1 行用户名、第 2 行令牌），实际 %d 行", len(lines))
+	}
+	for _, line := range lines {
+		if line == "" {
+			return tokenCredential{}, errors.New("用户名和令牌都不能为空")
+		}
+		for i := 0; i < len(line); i++ {
+			if line[i] < 0x20 || line[i] == 0x7f {
+				return tokenCredential{}, errors.New("不能含 NUL 或控制字符")
+			}
+		}
+	}
+	return tokenCredential{Username: lines[0], Token: lines[1]}, nil
+}
+
+// RunGitAskpass is the hidden `luwu __git-askpass` helper git runs as its
+// GIT_ASKPASS program. It reads the token file named by
+// LUWU_GIT_ASKPASS_TOKEN_FILE, re-validates it (an absolute, regular,
+// non-symlink file with mode 0600 and at most 8192 bytes) and prints either
+// the username or the token for the prompt git asked with. Any other prompt
+// gets no output and a non-zero exit status.
+func RunGitAskpass(args []string, getenv func(string) string, stdout, _ io.Writer) int {
+	if getenv == nil || len(args) == 0 {
+		return 1
+	}
+	path := getenv(askpassTokenEnv)
+	cred, err := readAskpassTokenFile(path)
+	if err != nil {
+		return 1
+	}
+	prompt := strings.ToLower(args[0])
+	switch {
+	case strings.HasPrefix(prompt, "username"):
+		fmt.Fprintln(stdout, cred.Username)
+		return 0
+	case strings.HasPrefix(prompt, "password"):
+		fmt.Fprintln(stdout, cred.Token)
+		return 0
+	}
+	return 1
+}
+
+// readAskpassTokenFile re-validates the token file at the moment the helper
+// runs. os.Lstat rejects a symbolic link outright (a link that passed the
+// earlier check could have been swapped for one that points elsewhere), and the
+// opened file is compared with what was inspected before anything is read.
+func readAskpassTokenFile(path string) (tokenCredential, error) {
+	if path == "" || !filepath.IsAbs(path) {
+		return tokenCredential{}, errors.New("令牌文件路径必须是绝对路径")
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		return tokenCredential{}, errors.New("令牌文件不可用")
+	}
+	if before.Mode()&os.ModeSymlink != 0 {
+		return tokenCredential{}, errors.New("令牌文件不能是符号链接")
+	}
+	if !before.Mode().IsRegular() {
+		return tokenCredential{}, errors.New("令牌文件不是普通文件")
+	}
+	if before.Mode().Perm()&0o077 != 0 {
+		return tokenCredential{}, errors.New("令牌文件权限过宽（需 0600）")
+	}
+	if before.Size() > maxTokenFileBytes {
+		return tokenCredential{}, errors.New("令牌文件过大")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return tokenCredential{}, errors.New("令牌文件不可用")
+	}
+	defer file.Close()
+	after, err := file.Stat()
+	if err != nil || after.Mode()&os.ModeSymlink != 0 || !after.Mode().IsRegular() || !os.SameFile(before, after) {
+		return tokenCredential{}, errors.New("令牌文件在校验后发生了变化")
+	}
+	if after.Mode().Perm()&0o077 != 0 || after.Size() > maxTokenFileBytes {
+		return tokenCredential{}, errors.New("令牌文件在校验后发生了变化")
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxTokenFileBytes+1))
+	if err != nil {
+		return tokenCredential{}, errors.New("令牌文件读取失败")
+	}
+	return parseTokenText(raw)
 }
 
 // sshEnv is the environment that points git at the one ssh command it may run.
@@ -914,6 +1327,9 @@ func gitChildEnv(extra []string) []string {
 		switch {
 		case strings.HasPrefix(upper, "GIT_"):
 			// Rebuilt below.
+		case strings.HasPrefix(upper, "LUWU_GIT_ASKPASS_"):
+			// Rebuilt below: only the token file of this one call may reach
+			// the askpass helper.
 		case upper == "SSH_ASKPASS", upper == "SSH_ASKPASS_REQUIRE":
 		case upper == "LC_ALL", upper == "LANGUAGE":
 		case replace[upper]:
@@ -1008,6 +1424,17 @@ type GitFetcher struct {
 	MaxBundleBytes int64
 	// Now is the clock, for the bundle file name.
 	Now func() time.Time
+	// HTTPAllowHosts is the operator's plaintext HTTP allow list: exact,
+	// normalized host:port strings (see ParseHTTPAllowHosts). Empty refuses
+	// every http:// source.
+	HTTPAllowHosts []string
+	// AskpassDir holds the generated GIT_ASKPASS wrapper script; defaults to
+	// filepath.Join(WorkDir, "askpass").
+	AskpassDir string
+	// AskpassCommand is the command the wrapper script execs with git's prompt
+	// arguments; defaults to [os.Executable(), "__git-askpass"]. It is a field
+	// so tests can point the wrapper at a test binary.
+	AskpassCommand []string
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -1047,20 +1474,26 @@ func (f *GitFetcher) lockFor(key string) *sync.Mutex {
 func (f *GitFetcher) cachePath(src gitSource) string {
 	// The kind is part of the name: the same digest of an https URL and of a
 	// local path names two different sources, and two sources must never share
-	// one object store.
-	sum := sha256Hex([]byte(src.Kind.String() + ":" + src.Value))
+	// one object store. The credential reference is part of it as well: two
+	// references (or anonymous access) to one URL never share a bare mirror,
+	// so revoking one reference cannot leave its objects behind for another.
+	sum := sha256Hex([]byte(src.Kind.String() + ":" + src.Value + ":" + strings.TrimSpace(src.CredentialRef)))
 	return filepath.Join(f.CacheDir, sum+".git")
 }
 
 // resolveSource turns a fetch input into what git is given: a validated source
 // and the environment one command may carry — the transport allowlist of that
-// kind and, for SSH, the credential of the named reference.
+// kind and, for HTTP(S), the optional CA bundle and credential of the named
+// reference.
 //
-// The three kinds differ in more than a string:
+// The four kinds differ in more than a string:
 //
-//   - https: a credential reference is refused. A private HTTPS repository needs
-//     a token, and a token would have to go into a URL, onto a command line or
-//     into an askpass helper — three places this design does not put one;
+//   - https: an empty credential reference is an anonymous fetch. Otherwise the
+//     reference names a token file under DIR/tokens (never the string "agent"),
+//     and the token reaches git only through the askpass wrapper — never through
+//     the URL, argv or a log line;
+//   - http: the same credential rule, reachable only when the operator
+//     allow-listed its exact host:port at startup;
 //   - ssh: a credential reference is required. The command it resolves to is
 //     this service's own, never the operator's ssh configuration and never a
 //     default identity file;
@@ -1068,11 +1501,12 @@ func (f *GitFetcher) cachePath(src gitSource) string {
 //     DIR/sources. It is resolved through every symbolic link first and refused
 //     if it lands anywhere else.
 func (f *GitFetcher) resolveSource(ctx context.Context, in FetchInput) (gitSource, []string, string, error) {
-	src, err := parseRemote(in.Remote)
+	src, err := parseRemoteWithAllowHosts(in.Remote, f.HTTPAllowHosts)
 	if err != nil {
 		return gitSource{}, nil, "", err
 	}
 	credRef := strings.TrimSpace(in.CredentialRef)
+	src.CredentialRef = credRef
 	switch src.Kind {
 	case remoteLocal:
 		if credRef != "" {
@@ -1084,56 +1518,276 @@ func (f *GitFetcher) resolveSource(ctx context.Context, in FetchInput) (gitSourc
 		}
 		src.Value = local
 		return src, []string{src.Kind.allowProtocol()}, "", nil
-	case remoteHTTPS:
-		if credRef != "" {
-			return gitSource{}, nil, "", fmt.Errorf("%w: HTTPS 来源不接受凭据引用：口令或令牌不允许出现在 URL、命令行或 askpass 里", GitError)
-		}
-		return src, []string{src.Kind.allowProtocol()}, "", nil
 	case remoteSSH:
 		if credRef == "" {
 			return gitSource{}, nil, "", fmt.Errorf("%w: SSH 来源必须给出 credential_ref", GitError)
 		}
-		credEnv, detail, cerr := f.credentialEnv(ctx, credRef)
+		credEnv, detail, secrets, cerr := f.credentialEnv(ctx, src.Kind, credRef)
 		if cerr != nil {
 			return gitSource{}, nil, "", cerr
 		}
+		src.secrets = secrets
 		return src, append([]string{src.Kind.allowProtocol()}, credEnv...), detail, nil
+	case remoteHTTPS, remoteHTTP:
+		env := []string{src.Kind.allowProtocol()}
+		if src.Kind == remoteHTTPS {
+			caEnv, caErr := f.caBundleEnv()
+			if caErr != nil {
+				return gitSource{}, nil, "", caErr
+			}
+			env = append(env, caEnv...)
+		}
+		if credRef == "" {
+			return src, env, "", nil
+		}
+		if credRef == agentCredential {
+			return gitSource{}, nil, "", fmt.Errorf("%w: agent 只能用于 SSH 凭据；%s 来源请填写 %s/ 下的令牌文件名或留空匿名拉取", GitError, src.Kind, TokensDir)
+		}
+		credEnv, detail, secrets, cerr := f.credentialEnv(ctx, src.Kind, credRef)
+		if cerr != nil {
+			return gitSource{}, nil, "", cerr
+		}
+		env = append(env, credEnv...)
+		src.secrets = secrets
+		return src, env, detail, nil
 	}
 	return gitSource{}, nil, "", fmt.Errorf("%w: 不支持的来源类型", GitError)
+}
+
+// caBundleEnv is the GIT_SSL_CAINFO of a managed custom CA bundle, when the
+// operator put one under DIR/git_ca_bundle.pem.
+//
+// A missing file means the system trust store is used as is. Anything else — a
+// broken link, a link that escapes DIR, a directory, an unreadable entry — is
+// a refusal: silently falling back to the system store after a CA was staged
+// would authenticate against a trust set nobody chose.
+func (f *GitFetcher) caBundleEnv() ([]string, error) {
+	dir := f.managedDir()
+	if dir == "" {
+		return nil, nil
+	}
+	realDir, err := managedDirReal(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 自定义 CA 包不可检查：%v", GitError, err)
+	}
+	path := filepath.Join(realDir, GitCABundle)
+	if _, lerr := os.Lstat(path); lerr != nil {
+		if os.IsNotExist(lerr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: 自定义 CA 包 %s 不可用", GitError, GitCABundle)
+	}
+	resolved, err := managedFile(dir, GitCABundle)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 自定义 CA 包 %s 不可用: %v", GitError, GitCABundle, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: 自定义 CA 包 %s 不是普通文件", GitError, GitCABundle)
+	}
+	return []string{"GIT_SSL_CAINFO=" + resolved}, nil
 }
 
 // credentialEnv resolves a credential reference into the environment of one
 // command.
 //
-// What a CredentialSource hands back is checked before it is used: only the two
-// variables that name the ssh command may come from a credential. A credential
-// is not allowed to point git at another config, add an askpass helper, set a
-// transport option or name a second transport — the rest of the environment is
-// built by gitChildEnv and nothing else. The check names the variable and never
-// echoes its value, so a secret cannot reach a log through a refusal.
-func (f *GitFetcher) credentialEnv(ctx context.Context, ref string) ([]string, string, error) {
+// What a CredentialSource hands back is checked before it is used, and the
+// allowed names depend on the kind of source: SSH may only set the two
+// variables that name the ssh command, HTTP(S) only the askpass and token
+// file variables. A credential is not allowed to point git at another config,
+// add an ssh command, set a transport option or name a second transport — the
+// rest of the environment is built by gitChildEnv and nothing else. The check
+// names the variable and never echoes its value, so a secret cannot reach a
+// log through a refusal.
+func (f *GitFetcher) credentialEnv(ctx context.Context, kind remoteKind, ref string) ([]string, string, []string, error) {
 	source := f.Credentials
 	if source == nil {
-		return nil, "", fmt.Errorf("%w: 私有来源需要外部凭据引用，但没有可用的凭据来源", GitError)
+		return nil, "", nil, fmt.Errorf("%w: 私有来源需要外部凭据引用，但没有可用的凭据来源", GitError)
 	}
-	cred, err := source.GitCredential(ctx, ref)
+	var (
+		cred GitCredential
+		err  error
+	)
+	if kind.isHTTP() {
+		tokens, ok := source.(TokenCredentialSource)
+		if !ok {
+			return nil, "", nil, fmt.Errorf("%w: 这个凭据来源不支持 HTTPS/HTTP 令牌引用", GitError)
+		}
+		cred, err = tokens.GitTokenCredential(ctx, ref)
+	} else {
+		cred, err = source.GitCredential(ctx, ref)
+	}
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	env := make([]string, 0, len(cred.Env))
 	for _, kv := range cred.Env {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok || key == "" {
-			return nil, "", fmt.Errorf("%w: 凭据来源返回了不可解析的环境项", GitError)
+			return nil, "", nil, fmt.Errorf("%w: 凭据来源返回了不可解析的环境项", GitError)
 		}
-		switch key {
-		case "GIT_SSH_COMMAND", "GIT_SSH_VARIANT":
-		default:
-			return nil, "", fmt.Errorf("%w: 凭据来源只能设置 SSH 命令（收到 %q）", GitError, key)
+		if kind.isHTTP() {
+			switch key {
+			case "GIT_ASKPASS", askpassTokenEnv:
+			default:
+				return nil, "", nil, fmt.Errorf("%w: HTTP(S) 凭据来源只能设置 askpass 变量（收到 %q）", GitError, key)
+			}
+		} else {
+			switch key {
+			case "GIT_SSH_COMMAND", "GIT_SSH_VARIANT":
+			default:
+				return nil, "", nil, fmt.Errorf("%w: 凭据来源只能设置 SSH 命令（收到 %q）", GitError, key)
+			}
 		}
 		env = append(env, kv)
 	}
-	return env, cred.Detail, nil
+	if kind.isHTTP() {
+		tokenFile := ""
+		for _, kv := range env {
+			if key, value, _ := strings.Cut(kv, "="); key == askpassTokenEnv {
+				tokenFile = value
+			}
+		}
+		if tokenFile == "" {
+			return nil, "", nil, fmt.Errorf("%w: HTTP(S) 凭据来源没有给出令牌文件", GitError)
+		}
+		script, serr := f.ensureAskpassScript()
+		if serr != nil {
+			return nil, "", nil, serr
+		}
+		// The askpass wrapper is this service's own script: any GIT_ASKPASS a
+		// credential source returned is replaced rather than trusted.
+		filtered := make([]string, 0, len(env)+1)
+		for _, kv := range env {
+			if key, _, _ := strings.Cut(kv, "="); key == "GIT_ASKPASS" {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		env = append(filtered, "GIT_ASKPASS="+script)
+	}
+	return env, cred.Detail, cred.secrets, nil
+}
+
+// PlaintextHTTPNote is the marker every step detail, bundle detail and audit
+// summary of a plaintext HTTP fetch carries.
+const PlaintextHTTPNote = "明文 HTTP：凭据与代码明文传输"
+
+// IsPlaintextHTTP reports whether a validated remote is an http:// URL.
+func IsPlaintextHTTP(remote string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(remote)), "http://")
+}
+
+// httpGuardArgs are the `-c` options placed before a subcommand of a
+// credentialed HTTP(S) fetch: redirects are never followed (a redirect would
+// carry the Authorization header or re-point the fetch at another host), and
+// any credential helper is cleared so only our askpass answers.
+func httpGuardArgs(src gitSource) []string {
+	if !src.Kind.isHTTP() || strings.TrimSpace(src.CredentialRef) == "" {
+		return nil
+	}
+	return []string{"-c", "http.followRedirects=false", "-c", "credential.helper="}
+}
+
+func withHTTPGuard(src gitSource, args []string) []string {
+	guard := httpGuardArgs(src)
+	if len(guard) == 0 {
+		return args
+	}
+	out := make([]string, 0, len(guard)+len(args))
+	out = append(out, guard...)
+	out = append(out, args...)
+	return out
+}
+
+// askpassDir is where the GIT_ASKPASS wrapper script lives.
+func (f *GitFetcher) askpassDir() string {
+	if dir := strings.TrimSpace(f.AskpassDir); dir != "" {
+		return dir
+	}
+	if strings.TrimSpace(f.WorkDir) == "" {
+		return ""
+	}
+	return filepath.Join(f.WorkDir, "askpass")
+}
+
+// ensureAskpassScript writes the wrapper script git runs as GIT_ASKPASS. It
+// execs the service command with the hidden __git-askpass subcommand and
+// passes git's own prompt arguments through, so the token never appears on a
+// command line. The write is atomic: a temp file is chmod'ed 0700 and renamed
+// over the final path.
+func (f *GitFetcher) ensureAskpassScript() (string, error) {
+	dir := f.askpassDir()
+	if dir == "" {
+		return "", fmt.Errorf("%w: 没有可写的工作目录，无法生成 askpass 包装脚本", GitError)
+	}
+	command := f.AskpassCommand
+	if len(command) == 0 {
+		exe, err := os.Executable()
+		if err != nil || strings.TrimSpace(exe) == "" {
+			return "", fmt.Errorf("%w: 无法定位当前可执行文件，不能生成 askpass 包装脚本", GitError)
+		}
+		command = []string{exe, "__git-askpass"}
+	}
+	words := make([]string, 0, len(command)+1)
+	for _, w := range command {
+		if w == "" || strings.ContainsRune(w, 0) {
+			return "", fmt.Errorf("%w: askpass 命令不可用", GitError)
+		}
+		words = append(words, shellWord(w))
+	}
+	words = append(words, `"$@"`)
+	content := "#!/bin/sh\nexec " + strings.Join(words, " ") + "\n"
+
+	// Two concurrent fetches may need the same wrapper script. The lock
+	// serializes the check-and-write; an already identical wrapper (regular
+	// file, not a symlink, mode 0700, same bytes) is reused as is.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("%w: 无法创建 askpass 目录", GitError)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", fmt.Errorf("%w: 无法设置 askpass 目录权限", GitError)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: askpass 目录不可用", GitError)
+	}
+	path := filepath.Join(absDir, "luwu-git-askpass")
+	if info, lerr := os.Lstat(path); lerr == nil {
+		if info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() &&
+			info.Mode().Perm() == 0o700 && info.Size() == int64(len(content)) {
+			if raw, rerr := os.ReadFile(path); rerr == nil && string(raw) == content {
+				return path, nil
+			}
+		}
+	}
+	tmp, err := os.CreateTemp(absDir, ".luwu-git-askpass-*")
+	if err != nil {
+		return "", fmt.Errorf("%w: 无法写入 askpass 包装脚本", GitError)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", fmt.Errorf("%w: 无法写入 askpass 包装脚本", GitError)
+	}
+	if err := tmp.Chmod(0o700); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", fmt.Errorf("%w: 无法设置 askpass 包装脚本权限", GitError)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("%w: 无法写入 askpass 包装脚本", GitError)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return "", fmt.Errorf("%w: 无法落盘 askpass 包装脚本", GitError)
+	}
+	return path, nil
 }
 
 // Resolve turns the requested ref into the one commit this job will carry.
@@ -1161,13 +1815,13 @@ func (f *GitFetcher) Resolve(ctx context.Context, in FetchInput) (string, error)
 	// Ask which commit the name points at. The patterns are fixed strings built
 	// from a validated ref, so nothing here can be read as an option.
 	patterns := []string{ref, "refs/heads/" + ref, "refs/tags/" + ref, "refs/tags/" + ref + "^{}"}
-	argv := append([]string{"ls-remote", "--", src.Value}, patterns...)
+	argv := append(withHTTPGuard(src, []string{"ls-remote", "--", src.Value}), patterns...)
 	res, err := f.runner().Run(ctx, dir, argv, env)
 	if err != nil {
 		return "", fmt.Errorf("%w: 无法读取远端引用: %v", GitError, err)
 	}
 	if res.ExitCode != 0 {
-		return "", fmt.Errorf("%w: 无法读取远端引用: %s", GitError, gitProblem(res))
+		return "", fmt.Errorf("%w: 无法读取远端引用: %s", GitError, src.problem(res))
 	}
 	return pickResolved(ref, res.Stdout)
 }
@@ -1251,7 +1905,7 @@ func (f *GitFetcher) Bundle(ctx context.Context, in FetchInput, oid string) (Bun
 	if res, err := f.runner().Run(ctx, dir, []string{"update-ref", PinRef, pinned}, env); err != nil {
 		return Bundle{}, fmt.Errorf("%w: 无法固定提交: %v", GitError, err)
 	} else if res.ExitCode != 0 {
-		return Bundle{}, fmt.Errorf("%w: 无法固定提交: %s", GitError, gitProblem(res))
+		return Bundle{}, fmt.Errorf("%w: 无法固定提交: %s", GitError, src.problem(res))
 	}
 	if err := os.MkdirAll(f.WorkDir, 0o700); err != nil {
 		return Bundle{}, fmt.Errorf("%w: 无法创建分发目录", GitError)
@@ -1265,7 +1919,7 @@ func (f *GitFetcher) Bundle(ctx context.Context, in FetchInput, oid string) (Bun
 		return Bundle{}, fmt.Errorf("%w: 无法生成 bundle: %v", GitError, err)
 	} else if res.ExitCode != 0 {
 		_ = os.Remove(path)
-		return Bundle{}, fmt.Errorf("%w: 无法生成 bundle: %s", GitError, gitProblem(res))
+		return Bundle{}, fmt.Errorf("%w: 无法生成 bundle: %s", GitError, src.problem(res))
 	}
 	// What is about to be sent must be what was pinned: the bundle's own head is
 	// read back before the file leaves this function, and both the commit and
@@ -1288,10 +1942,13 @@ func (f *GitFetcher) Bundle(ctx context.Context, in FetchInput, oid string) (Bun
 		_ = os.Remove(path)
 		return Bundle{}, fmt.Errorf("%w: bundle 超过大小上限（%d 字节）", GitError, info.Size())
 	}
+	detail := "bundle " + shortOID(pinned) + " " + PinBranch + " 来自 " +
+		redactRemote(src.Value) + credentialDetail(credDetail)
+	if src.Kind == remoteHTTP {
+		detail += "（" + PlaintextHTTPNote + "）"
+	}
 	return Bundle{
-		Path: path, Size: info.Size(), OID: pinned,
-		Detail: "bundle " + shortOID(pinned) + " " + PinBranch + " 来自 " +
-			redactRemote(src.Value) + credentialDetail(credDetail),
+		Path: path, Size: info.Size(), OID: pinned, Detail: detail,
 	}, nil
 }
 
@@ -1302,21 +1959,22 @@ func (f *GitFetcher) Bundle(ctx context.Context, in FetchInput, oid string) (Bun
 // and looks for the object locally. Either way the object must be there and must
 // be a commit before anything else happens.
 func (f *GitFetcher) fetchCommit(ctx context.Context, dir string, src gitSource, oid string, env []string) error {
-	res, err := f.runner().Run(ctx, dir, []string{"fetch", "--no-tags", "--quiet", "--", src.Value, oid}, env)
+	res, err := f.runner().Run(ctx, dir, withHTTPGuard(src,
+		[]string{"fetch", "--no-tags", "--quiet", "--", src.Value, oid}), env)
 	if err != nil {
 		return fmt.Errorf("%w: 无法从远端取提交: %v", GitError, err)
 	}
 	if res.ExitCode != 0 {
-		res, err = f.runner().Run(ctx, dir, []string{
+		res, err = f.runner().Run(ctx, dir, withHTTPGuard(src, []string{
 			"fetch", "--no-tags", "--quiet", "--", src.Value,
 			"+refs/heads/*:refs/luwu/heads/*",
 			"+refs/tags/*:refs/luwu/tags/*",
-		}, env)
+		}), env)
 		if err != nil {
 			return fmt.Errorf("%w: 无法从远端取提交: %v", GitError, err)
 		}
 		if res.ExitCode != 0 {
-			return fmt.Errorf("%w: 无法从远端取提交: %s", GitError, gitProblem(res))
+			return fmt.Errorf("%w: 无法从远端取提交: %s", GitError, src.problem(res))
 		}
 	}
 	kind, err := f.runner().Run(ctx, dir, []string{"cat-file", "-t", oid}, env)
@@ -1351,7 +2009,7 @@ func (f *GitFetcher) prepareCache(ctx context.Context, src gitSource, env []stri
 		[]string{"init", "--bare", "--quiet", dir}, env); err != nil {
 		return "", fmt.Errorf("%w: 无法建立镜像: %v", GitError, err)
 	} else if res.ExitCode != 0 {
-		return "", fmt.Errorf("%w: 无法建立镜像: %s", GitError, gitProblem(res))
+		return "", fmt.Errorf("%w: 无法建立镜像: %s", GitError, src.problem(res))
 	}
 	return dir, nil
 }

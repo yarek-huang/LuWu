@@ -406,4 +406,50 @@ describe("项目页：分发到节点", () => {
     await waitFor(() => expect(client.cancelProvisionJob).toHaveBeenCalledWith("job-1"));
     expect(client.getProvisionJob).not.toHaveBeenCalled();
   });
+
+  it("凭据说明与占位符写清 SSH / 私有 HTTPS / 留空规则，不再出现旧写法", async () => {
+    const client = makeClient();
+    await openRepos(client);
+    const drawer = await openDistributionDrawer();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "凭据引用填写说明" }));
+    const tip = await screen.findByRole("region", { name: "凭据引用填写说明" });
+    expect(tip.textContent).toContain("deploy_key");
+    expect(tip.textContent).toContain("github_ro");
+    expect(tip.textContent).toContain("agent");
+    expect(tip.textContent).toContain("留空");
+    expect(tip.textContent).not.toContain("key:deploy");
+    expect(tip.textContent).not.toContain("token:github");
+
+    const input = within(drawer).getByLabelText("凭据引用") as HTMLInputElement;
+    expect(input.placeholder).toContain("deploy_key");
+    expect(input.placeholder).toContain("github_ro");
+    expect(input.placeholder).not.toContain("agent:default");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "远程来源填写说明" }));
+    const remoteTip = await screen.findByRole("region", { name: "远程来源填写说明" });
+    expect(remoteTip.textContent).toContain("--git-http-allow-host");
+    expect(remoteTip.textContent).toContain("明文 HTTP");
+  });
+
+  it("远端地址填 http:// 时就地警告明文 HTTP 仅限白名单放行的内网", async () => {
+    const client = makeClient();
+    await openRepos(client);
+    const drawer = await openDistributionDrawer();
+
+    const remoteInput = within(drawer).getByLabelText("远程来源");
+    fireEvent.change(remoteInput, {
+      target: { value: "http://git.internal:8080/org/luwu.git" },
+    });
+    const warning = within(drawer).getByRole("alert");
+    expect(warning.textContent).toContain("明文 HTTP");
+    expect(warning.textContent).toContain("--git-http-allow-host");
+    expect(warning.textContent).toContain("明文传输");
+    expect(warning.textContent).toContain("受信任内网");
+
+    fireEvent.change(remoteInput, {
+      target: { value: "https://github.com/org/luwu.git" },
+    });
+    expect(within(drawer).queryByRole("alert")).toBeNull();
+  });
 });

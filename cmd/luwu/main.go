@@ -43,6 +43,7 @@ import (
 	"github.com/yarek-huang/LuWu/internal/managedssh"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/operatorauth"
+	"github.com/yarek-huang/LuWu/internal/provision"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
 
@@ -78,6 +79,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version":
 		fmt.Fprintln(stdout, control.Version)
 		return 0
+	case "__git-askpass":
+		// Hidden helper git runs as GIT_ASKPASS; not listed in usage().
+		return provision.RunGitAskpass(args, os.Getenv, stdout, stderr)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -93,6 +97,7 @@ func usage(w io.Writer) {
 
   luwu serve   --data-dir DIR [--listen 127.0.0.1:7777] [--allow-origin URL ...]
                [--runtime-config FILE] [--managed-nodes-dir DIR]
+               [--git-http-allow-host host:port ...]
                [--session-ttl 720h] [--idle-ttl 168h]
   luwu backup  --data-dir DIR --out DIR
   luwu restore --from DIR --data-dir DIR
@@ -150,11 +155,19 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		"浏览器会话空闲多久失效（默认 168h 即 7 天）")
 	var origins stringList
 	fs.Var(&origins, "allow-origin", "额外允许的 Origin（可重复）")
+	var httpAllowHosts stringList
+	fs.Var(&httpAllowHosts, "git-http-allow-host",
+		"允许明文 HTTP 拉取仓库的来源白名单，精确 host:port（可重复；默认全部拒绝）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *dataDir == "" {
 		fmt.Fprintln(stderr, "--data-dir 必填")
+		return 2
+	}
+	allowHosts, err := provision.ParseHTTPAllowHosts(httpAllowHosts.values)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
 		return 2
 	}
 	if *sessionTTL <= 0 {
@@ -244,7 +257,8 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		IdleTTL:        *idleTTL,
 		// The loopback admin channel is reachable only with the secret in the
 		// 0600 admin file this process writes below.
-		LocalAdminSecret: adminSecret,
+		LocalAdminSecret:  adminSecret,
+		GitHTTPAllowHosts: allowHosts,
 	}
 	// The registry of managed connections goes to the control service, which is
 	// what persists a registration and registers it again when the service

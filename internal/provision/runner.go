@@ -521,7 +521,7 @@ func (r *jobRun) stepResolveSource(ctx context.Context) (string, string) {
 	if !r.haveProf {
 		return "主机公钥未核对，不解析来源", sqlite.StepFailed
 	}
-	remote, err := ValidateRemote(r.job.Remote)
+	remote, err := r.svc.ValidateRemote(r.job.Remote)
 	if err != nil {
 		return err.Error(), sqlite.StepFailed
 	}
@@ -529,11 +529,15 @@ func (r *jobRun) stepResolveSource(ctx context.Context) (string, string) {
 	if err != nil {
 		return "读取仓库已确认的来源失败", sqlite.StepFailed
 	}
-	if !trustedRemote(trusted, remote) {
+	if !trustedRemote(trusted, remote, r.svc.gitHTTPAllowHosts) {
 		r.note(ctx, auditDenied, "分发来源 "+redactRemote(remote)+" 不是该仓库已确认的可信来源，拒绝拉取")
 		return "来源 " + redactRemote(remote) + " 不是该仓库已确认的可信来源，拒绝拉取", sqlite.StepFailed
 	}
 	r.remote = remote
+	plaintext := IsPlaintextHTTP(remote)
+	if plaintext {
+		r.note(ctx, auditOK, "分发来源 "+redactRemote(remote)+" 是"+PlaintextHTTPNote)
+	}
 
 	root, err := preflight.Canonical(r.profile.Root)
 	if err != nil {
@@ -576,7 +580,11 @@ func (r *jobRun) stepResolveSource(ctx context.Context) (string, string) {
 		}
 		r.oid = oid
 	}
-	return "source=" + redactRemote(r.remote) + " ref=" + r.job.Ref + " oid=" + shortOID(r.oid), sqlite.StepSucceeded
+	detail := "source=" + redactRemote(r.remote) + " ref=" + r.job.Ref + " oid=" + shortOID(r.oid)
+	if plaintext {
+		detail += "（" + PlaintextHTTPNote + "）"
+	}
+	return detail, sqlite.StepSucceeded
 }
 
 // stepFetchBundle has the central service fetch exactly the pinned commit and
@@ -603,7 +611,11 @@ func (r *jobRun) stepFetchBundle(ctx context.Context) (string, string) {
 		return "bundle 文件大小与生成时不一致，不发出去", sqlite.StepFailed
 	}
 	r.bundleSHA, r.sentSize = sum, size
-	return fmt.Sprintf("oid=%s bundle=%d 字节 sha256=%s", shortOID(bundle.OID), size, shortDigest(sum)), sqlite.StepSucceeded
+	detail := fmt.Sprintf("oid=%s bundle=%d 字节 sha256=%s", shortOID(bundle.OID), size, shortDigest(sum))
+	if IsPlaintextHTTP(r.remote) {
+		detail += "（" + PlaintextHTTPNote + "）"
+	}
+	return detail, sqlite.StepSucceeded
 }
 
 // stepDistribute hands the bundle to the node for one path at one pinned commit.
@@ -778,11 +790,12 @@ func nodeAnswer(resp Response, err error) string {
 }
 
 // trustedRemote reports whether one validated remote is among the remotes a
-// person confirmed for the repository. Both sides are validated the same way,
-// so the comparison is on the canon the connection layer would actually use.
-func trustedRemote(trusted []string, remote string) bool {
+// person confirmed for the repository. Both sides are validated the same way —
+// including the plaintext HTTP allow list — so the comparison is on the canon
+// the connection layer would actually use.
+func trustedRemote(trusted []string, remote string, allowHosts []string) bool {
 	for _, candidate := range trusted {
-		validated, err := ValidateRemote(candidate)
+		validated, err := ValidateRemoteWithHTTPAllowHosts(candidate, allowHosts)
 		if err != nil {
 			continue
 		}

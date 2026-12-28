@@ -149,11 +149,16 @@ const DIST_PATH_INFO: InfoContent = {
 };
 
 const DIST_REMOTE_INFO: InfoContent = {
-  summary: "远程来源：分发时从这个地址取仓库内容。填 git 地址，或节点上能访问到的仓库位置。",
-  constraints: ["不含空白或控制字符"],
+  summary:
+    "远程来源：分发时从这个地址取仓库内容。支持公开 / 私有 HTTPS、SSH，以及服务端用 --git-http-allow-host 精确放行的内网 HTTP；离线来源填托管目录 sources/ 下的仓库绝对路径。",
+  constraints: [
+    "不含空白或控制字符，不能在地址里写用户名、口令或查询参数",
+    "明文 HTTP 仅在服务端白名单放行时可用：凭据与代码将明文传输，仅限受信任内网",
+  ],
   examples: [
     { label: "SSH 地址", value: "git@github.com:org/luwu.git" },
     { label: "HTTPS 地址", value: "https://example.invalid/org/luwu.git" },
+    { label: "内网 HTTP", value: "http://git.internal:8080/org/luwu.git" },
   ],
 };
 
@@ -168,11 +173,17 @@ const DIST_REF_INFO: InfoContent = {
 
 const DIST_CREDENTIAL_INFO: InfoContent = {
   summary:
-    "访问远程来源用的凭据引用（中央服务里已配置好的外部密钥或令牌引用）。界面只发送这段引用，不读取也不保存凭据本身；公开来源可以留空。",
-  constraints: ["只填引用名，绝不粘贴密钥正文"],
+    "访问远程来源用的凭据引用，只填文件名或 agent，绝不粘贴凭据正文。SSH 填 agent 或托管目录 keys/ 下的密钥文件名；私有 HTTPS（及白名单内网 HTTP）填托管目录 tokens/ 下的令牌文件名（文件第 1 行用户名、第 2 行令牌，权限 0600）；公开 HTTPS 与离线来源留空。",
+  constraints: [
+    "只填引用名，绝不粘贴密钥、口令或令牌正文",
+    "SSH：agent，或 keys/ 下的文件名（如 deploy_key）",
+    "私有 HTTPS / 白名单 HTTP：tokens/ 下的文件名（如 github_ro）",
+    "公开 HTTPS / 离线来源：留空",
+  ],
   examples: [
-    { label: "密钥引用", value: "key:deploy" },
-    { label: "令牌引用", value: "token:github" },
+    { label: "SSH 密钥", value: "deploy_key" },
+    { label: "SSH agent", value: "agent" },
+    { label: "HTTPS 令牌", value: "github_ro" },
   ],
 };
 
@@ -911,6 +922,7 @@ function DistributionDrawer(props: {
   const nodeEndpoint = selectedNode?.endpoints?.[0]?.connection_ref ?? "";
   const canSubmit =
     nodeId !== "" && path.trim() !== "" && remote.trim() !== "" && gitRef.trim() !== "" && !submit.busy;
+  const plaintextHTTP = /^http:\/\//i.test(remote.trim());
 
   useProvisionJobPoll(
     client,
@@ -1069,11 +1081,18 @@ function DistributionDrawer(props: {
           <Field label="远程来源" info={DIST_REMOTE_INFO}>
             <TextInput
               mono
-              placeholder="例如：git@github.com:org/luwu.git"
+              placeholder="例如：https://github.com/org/luwu.git 或 git@github.com:org/luwu.git"
               value={remote}
               onChange={(ev) => setRemote(ev.target.value)}
             />
           </Field>
+          {plaintextHTTP && (
+            <Alert
+              message={
+                "明文 HTTP：只有服务端在启动时用 --git-http-allow-host 精确放行该 host:port 时才可用；凭据与代码将明文传输，仅限受信任内网。"
+              }
+            />
+          )}
           <Field
             label="引用（ref）"
             hint="分支、标签或完整提交 ID；分发后以节点上实际观测到的 HEAD 为准"
@@ -1088,12 +1107,12 @@ function DistributionDrawer(props: {
           </Field>
           <Field
             label="凭据引用"
-            hint="只填中央服务里已配置好的引用名，不要粘贴任何密钥内容；公开来源可以留空"
+            hint="SSH 填 agent 或 keys/ 下文件名；私有 HTTPS 填 tokens/ 下文件名；公开 HTTPS 与离线来源留空；不要粘贴任何凭据正文"
             info={DIST_CREDENTIAL_INFO}
           >
             <TextInput
               mono
-              placeholder="例如：agent:default"
+              placeholder="SSH：agent 或 deploy_key；私有 HTTPS：github_ro；公开来源留空"
               value={credentialRef}
               onChange={(ev) => setCredentialRef(ev.target.value)}
             />
