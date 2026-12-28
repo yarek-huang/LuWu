@@ -322,7 +322,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
 
       <Alert message={loadError} />
 
-      {projects === null && !loadError && <p className="label">正在读取项目……</p>}
+      {projects === null && !loadError && <p className="label loading-line">正在读取项目……</p>}
 
       {projects !== null && projects.length === 0 && (
         <div className="empty">
@@ -687,7 +687,7 @@ function RepositorySection(props: {
       </div>
       <p className="label section__note">一个逻辑仓库对应一份源码基线；绑定负责把它落到具体节点上的目录。</p>
 
-      {repositories === null && <p className="label">正在读取仓库……</p>}
+      {repositories === null && <p className="label loading-line">正在读取仓库……</p>}
       {repositories !== null && repositories.length === 0 && (
         <p className="label">这个项目还没有登记逻辑仓库。</p>
       )}
@@ -867,7 +867,7 @@ function BindingSection(props: {
         绑定把逻辑仓库对到一个节点上的目录。路径必须在节点的允许根目录内，同一节点上的重复占用会被拒绝。
       </p>
 
-      {bindings === null && <p className="label">正在读取绑定……</p>}
+      {bindings === null && <p className="label loading-line">正在读取绑定……</p>}
       {bindings !== null && bindings.length === 0 && <p className="label">这个项目还没有绑定。</p>}
       {bindings !== null && bindings.length > 0 && (
         <ul className="rows">
@@ -1156,7 +1156,7 @@ function BotSection(props: {
         Bot 的改动永远是新增一个不可变版本：已有预检仍指向它当初装配的版本，不会在用户脚下换掉。
       </p>
 
-      {bots === null && <p className="label">正在读取 Bot……</p>}
+      {bots === null && <p className="label loading-line">正在读取 Bot……</p>}
       {bots !== null && bots.length === 0 && <p className="label">这个项目还没有 Bot。</p>}
       {bots !== null && bots.length > 0 && (
         <ul className="rows">

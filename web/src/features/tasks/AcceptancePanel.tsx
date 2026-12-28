@@ -56,7 +56,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
       </p>
       <Alert message={loadError} />
 
-      {view === null && <p className="label">正在读取验收视图……</p>}
+      {view === null && <p className="label loading-line">正在读取验收视图……</p>}
 
       {view && review && (
         <div className="result" aria-label="验收视图">

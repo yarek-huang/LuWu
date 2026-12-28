@@ -273,7 +273,7 @@ export function EntityPeekDrawer(props: EntityPeekDrawerProps): JSX.Element | nu
       }
     >
       <Alert message={error} />
-      {loading && !snapshotMatches && <p className="label">正在读取速览……</p>}
+      {loading && !snapshotMatches && <p className="label loading-line">正在读取速览……</p>}
       {!loading && !error && snapshotMatches && snapshot.kind === "bot" && (
         <BotPeek bot={snapshot.bot} />
       )}

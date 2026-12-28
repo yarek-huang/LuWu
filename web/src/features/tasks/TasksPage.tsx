@@ -245,7 +245,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       {hasProjects && (
         <div className="master-detail" style={{ marginTop: 16 }}>
           <div>
-            {tasks === null && projectId && <p className="label">正在读取任务……</p>}
+            {tasks === null && projectId && <p className="label loading-line">正在读取任务……</p>}
 
             {tasks !== null && tasks.length === 0 && projectId && (
               <div className="empty">

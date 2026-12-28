@@ -677,6 +677,40 @@ describe("InfoTip 全局帮助浮层（#56）", () => {
     });
   });
 
+  it("打开后焦点进入浮层内首个复制按钮（Portal 在 body 末尾也能顺着 Tab 到），Escape 还给 ⓘ", () => {
+    render(
+      <InfoTip
+        label="项目名"
+        info={{ summary: "项目显示名。", examples: [{ label: "英文", value: "UAV Platform" }] }}
+      />,
+    );
+    const trigger = screen.getByRole("button", { name: "项目名填写说明" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const popover = screen.getByRole("region", { name: "项目名填写说明" });
+    const copy = within(popover).getByRole("button", { name: "复制示例 英文 UAV Platform" });
+    expect(document.activeElement).toBe(copy);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "项目名填写说明" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("只有摘要的 InfoTip 打开后焦点落在浮层本身（可继续 Tab 或 Escape），关闭时焦点回到 ⓘ", () => {
+    render(<InfoTip label="名称" info="只读字段的说明。" />);
+    const trigger = screen.getByRole("button", { name: "名称填写说明" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const popover = screen.getByRole("region", { name: "名称填写说明" });
+    expect(popover.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(popover);
+
+    // 再点一次 ⓘ 收起，焦点仍回到触发按钮。
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("region", { name: "名称填写说明" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("互斥单开：打开第二个 InfoTip 自动收起第一个；点外部区域关闭", () => {
     render(
       <div>

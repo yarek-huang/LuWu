@@ -73,6 +73,8 @@ export function InfoTip(props: { label: string; info: InfoContent; className?: s
   const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  // 每次打开只自动聚焦一次；之后滚动 / 窗口尺寸变化重算位置时不再抢回焦点。
+  const focusPendingRef = useRef(false);
   const popoverId = `infotip-${useId().replace(/:/g, "")}`;
   const content = useMemo(() => normalizeInfo(info), [info]);
 
@@ -162,6 +164,20 @@ export function InfoTip(props: { label: string; info: InfoContent; className?: s
     };
   }, [open]);
 
+  // 浮层挂在 body 末尾的 Portal 里，不在触发按钮的 DOM 顺序之后：打开时把焦点交给浮层，
+  // 有示例就落到第一个复制按钮，没有就落到浮层本身（tabIndex=-1）。这样 Tab 能直接进入
+  // 浮层内的交互元素，Escape 仍把焦点还给 ⓘ。
+  useEffect(() => {
+    if (!open || !position || !focusPendingRef.current) return;
+    focusPendingRef.current = false;
+    const node = popoverRef.current;
+    if (!node || node.contains(document.activeElement)) return;
+    const target = node.querySelector<HTMLElement>(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
+    );
+    (target ?? node).focus();
+  }, [open, position]);
+
   return (
     <>
       <button
@@ -176,7 +192,13 @@ export function InfoTip(props: { label: string; info: InfoContent; className?: s
         title={`查看「${label}」填写说明`}
         onClick={(ev) => {
           ev.stopPropagation();
-          setOpen((v) => !v);
+          if (open) {
+            setOpen(false);
+            triggerRef.current?.focus();
+            return;
+          }
+          focusPendingRef.current = true;
+          setOpen(true);
         }}
       >
         <IconInfo size={13} />
@@ -190,6 +212,7 @@ export function InfoTip(props: { label: string; info: InfoContent; className?: s
             className="info-tip__popover"
             role="region"
             aria-label={`${label}填写说明`}
+            tabIndex={-1}
             style={position ? { top: position.top, left: position.left } : { top: 0, left: 0, visibility: "hidden" }}
             onMouseDown={(ev) => ev.stopPropagation()}
           >

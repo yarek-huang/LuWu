@@ -126,7 +126,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       </p>
     );
   }
-  if (!task) return <p className="label">正在读取任务……</p>;
+  if (!task) return <p className="label loading-line">正在读取任务……</p>;
 
   const canCreateBot = typeof client.createBot === "function";
   const canCreateBinding = typeof client.createBinding === "function";

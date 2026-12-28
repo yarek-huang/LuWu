@@ -79,7 +79,7 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
           {error}
         </p>
       ) : !task ? (
-        <p className="ledger__session">正在读取任务……</p>
+        <p className="ledger__session loading-line">正在读取任务……</p>
       ) : (
         <>
           <div className="row__headline">

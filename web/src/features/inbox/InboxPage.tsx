@@ -273,7 +273,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         </p>
       )}
 
-      {items === null && <p className="ledger__session">正在读取待处理……</p>}
+      {items === null && <p className="ledger__session loading-line">正在读取待处理……</p>}
 
       {items !== null && taskOptions.length > 0 && (
         <div className="ledger__filter">

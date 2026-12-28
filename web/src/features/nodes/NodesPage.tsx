@@ -135,11 +135,6 @@ const PENDING_BOX: CSSProperties = {
   color: "var(--text-primary)",
   fontSize: 12.5,
 };
-const TRUSTED_BADGE: CSSProperties = {
-  borderColor: "var(--fact-ok)",
-  background: "var(--fact-ok-soft)",
-  color: "var(--fact-ok)",
-};
 const COPY_ROW: CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" };
 
 /** CopyableValue 把一段等宽文本与它的一键复制按钮并排放在一起；文本原样保留。 */
@@ -261,7 +256,7 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
 
       <Alert message={loadError} />
 
-      {nodes === null && !loadError && <p className="label">正在读取节点……</p>}
+      {nodes === null && !loadError && <p className="label loading-line">正在读取节点……</p>}
 
       {nodes !== null && nodes.length === 0 && (
         <div className="empty">
@@ -797,7 +792,7 @@ function CheckSection(props: {
           <div className="result" aria-label="检查结果">
             <div className="row__headline">
               {check.trusted ? (
-                <span className="badge" style={TRUSTED_BADGE}>
+                <span className="badge badge--ok">
                   <span className="tick tick--ok" style={{ marginRight: 0 }} aria-hidden="true" />
                   节点观测（可信）
                 </span>
@@ -829,7 +824,7 @@ function CapabilitySection(props: { capabilities: CapabilityView[] | null }): JS
   const { capabilities } = props;
   return (
     <section aria-label="能力快照记录">
-      {capabilities === null && <p className="label">正在读取能力记录……</p>}
+      {capabilities === null && <p className="label loading-line">正在读取能力记录……</p>}
       {capabilities !== null && capabilities.length === 0 && (
         <p className="label">这个节点还没有能力记录。发起一次检查才会产生记录。</p>
       )}
@@ -840,7 +835,7 @@ function CapabilitySection(props: { capabilities: CapabilityView[] | null }): JS
               <div>
                 <div className="row__headline">
                   {cap.trusted ? (
-                    <span className="badge" style={TRUSTED_BADGE}>
+                    <span className="badge badge--ok">
                       <span className="tick tick--ok" style={{ marginRight: 0 }} aria-hidden="true" />
                       节点观测
                     </span>

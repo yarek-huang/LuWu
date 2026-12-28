@@ -88,7 +88,7 @@ export function TerminalsPage(props: TerminalsPageProps): JSX.Element {
 
       {error && <Alert message={error} />}
 
-      {sessions === null && <p className="label">正在读取终端会话……</p>}
+      {sessions === null && <p className="label loading-line">正在读取终端会话……</p>}
 
       {sessions !== null && sessions.length === 0 && (
         <div className="empty">
