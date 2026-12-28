@@ -131,7 +131,13 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
             submit();
           }}
         >
-          <Field label="Bot 名字">
+          <Field
+            label="Bot 名字"
+            info={{
+              summary: "这个 Bot 在本项目里的显示名称。",
+              examples: [{ label: "实现", value: "实现 Bot" }],
+            }}
+          >
             <TextInput
               aria-label="Bot 名字"
               value={name}
@@ -139,7 +145,13 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
               onChange={(ev) => setName(ev.target.value)}
             />
           </Field>
-          <Field label="角色">
+          <Field
+            label="角色"
+            info={{
+              summary: "这个 Bot 承担的职责，会写进 Bot 的首个版本配置。",
+              examples: [{ label: "实现", value: "实现工程师" }],
+            }}
+          >
             <TextInput
               aria-label="Bot 角色"
               value={role}
@@ -148,20 +160,37 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
             />
           </Field>
           <div className="form-row">
-            <Field label="编程工具名" hint="默认 codex">
+            <Field
+              label="编程工具名"
+              hint="默认 codex"
+              info={{
+                summary: "Bot 使用的编程工具名，需要是该节点已安装的工具。",
+                constraints: ["默认 codex。", "仅填写工具名，不写启动参数。"],
+                examples: [{ value: "codex" }, { value: "claude" }],
+              }}
+            >
               <TextInput
                 aria-label="编程工具名"
                 mono
                 value={toolName}
+                placeholder="例如：codex"
                 onChange={(ev) => setToolName(ev.target.value)}
               />
             </Field>
-            <Field label="并发名额上限">
+            <Field
+              label="并发名额上限"
+              info={{
+                summary: "这个 Bot 同时可占用的执行名额上限；占满后新的派发要等名额释放。",
+                constraints: ["正整数，至少为 1。"],
+                examples: [{ value: "1" }],
+              }}
+            >
               <TextInput
                 aria-label="并发名额上限"
                 type="number"
                 min={1}
                 value={concurrency}
+                placeholder="例如：1"
                 onChange={(ev) => setConcurrency(ev.target.value)}
               />
             </Field>
@@ -304,7 +333,12 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
             submit();
           }}
         >
-          <Field label="逻辑仓库">
+          <Field
+            label="逻辑仓库"
+            info={{
+              summary: "这次绑定对应的逻辑仓库；还没有逻辑仓库时，用下方「逻辑仓库标识」先登记一个。",
+            }}
+          >
             <Select
               aria-label="绑定的逻辑仓库"
               value={repoId}
@@ -321,7 +355,15 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
 
           {typeof client.createRepository === "function" && (
             <div className="form-row" style={{ alignItems: "flex-end" }}>
-              <Field label="逻辑仓库标识" hint="还没有逻辑仓库时就在这里先建一个">
+              <Field
+                label="逻辑仓库标识"
+                hint="还没有逻辑仓库时就在这里先建一个"
+                info={{
+                  summary: "逻辑仓库在本项目内的稳定标识。",
+                  constraints: ["同一项目内唯一。"],
+                  examples: [{ label: "核心仓库", value: "luwu-core" }],
+                }}
+              >
                 <TextInput
                   aria-label="逻辑仓库标识"
                   mono
@@ -343,7 +385,13 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
           )}
           <Alert message={repoAction.error} />
 
-          <Field label="节点">
+          <Field
+            label="节点"
+            info={{
+              summary: "这条绑定所在的执行节点，只列出已登记的节点。",
+              constraints: ["列表为空时先到节点页登记一个执行节点。"],
+            }}
+          >
             <Select aria-label="绑定的节点" value={nodeId} onChange={(ev) => setNodeId(ev.target.value)}>
               <option value="">选择节点</option>
               {nodes.map((node) => (
@@ -358,7 +406,17 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
             <p className="label">还没有登记节点：先到节点页登记一个执行节点，再回来绑定。</p>
           )}
 
-          <Field label="节点上的目录">
+          <Field
+            label="节点上的目录"
+            info={{
+              summary: "代码仓库在该节点上的实际目录。",
+              constraints: [
+                "必须在该节点允许的根目录之内。",
+                "登记后的绑定是待确认状态，确认在项目页完成。",
+              ],
+              examples: [{ label: "节点目录", value: "/srv/luwu/core" }],
+            }}
+          >
             <TextInput
               aria-label="节点上的目录"
               mono

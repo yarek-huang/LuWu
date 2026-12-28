@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { LuWuClient, ProjectView, TaskView } from "../../api/client";
 import {
   Alert,
+  CheckField,
   Drawer,
   Field,
   ModalDialog,
@@ -364,7 +365,16 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             submitProject();
           }}
         >
-          <Field label="项目名">
+          <Field
+            label="项目名"
+            info={{
+              summary: "项目的显示名称；任务、Bot 与绑定都归属于项目，建好后会自动切换为当前项目。",
+              examples: [
+                { label: "英文", value: "UAV Platform" },
+                { label: "中文", value: "LuWu 控制面" },
+              ],
+            }}
+          >
             <TextInput
               aria-label="项目名"
               value={newProjectName}
@@ -410,32 +420,89 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             });
           }}
         >
-          <Field label="任务标题">
-            <TextInput aria-label="任务标题" value={title} onChange={(ev) => setTitle(ev.target.value)} />
+          <Field
+            label="任务标题"
+            info={{
+              summary: "一句话概括这次要交付的需求；会显示在任务列表与工作台顶部。",
+              constraints: ["写清要做什么，不写实现步骤。"],
+              examples: [
+                { label: "交付需求", value: "把派发做成人工确认" },
+                { label: "界面改动", value: "任务页支持按状态筛选" },
+              ],
+            }}
+          >
+            <TextInput
+              aria-label="任务标题"
+              value={title}
+              placeholder="例如：把派发做成人工确认"
+              onChange={(ev) => setTitle(ev.target.value)}
+            />
           </Field>
-          <Field label="目标">
-            <TextArea aria-label="任务目标" rows={2} value={goal} onChange={(ev) => setGoal(ev.target.value)} />
+          <Field
+            label="目标"
+            info={{
+              summary: "这次任务要达成的可验收结果；描述做完之后世界是什么样，不要写成命令或步骤。",
+              constraints: ["写成可复查的结果描述，而不是要去执行的命令。"],
+              examples: [{ label: "结果描述", value: "派发只能由人确认，服务不自动开始。" }],
+            }}
+          >
+            <TextArea
+              aria-label="任务目标"
+              rows={2}
+              value={goal}
+              placeholder="例如：派发只能由人确认，服务不自动开始。"
+              onChange={(ev) => setGoal(ev.target.value)}
+            />
           </Field>
           <fieldset className="itemset">
             <legend className="field__label">验收项</legend>
             {items.map((item, index) => (
               <div className="form-row" key={index}>
-                <Field label="标识">
+                <Field
+                  label="标识"
+                  info={{
+                    summary: "验收项在任务内的稳定 key，用于证据与判定对齐；创建后尽量不要改。",
+                    constraints: ["仅允许字母、数字与短横线（-）。", "同一任务内不重复。"],
+                    examples: [
+                      { label: "默认", value: "item-1" },
+                      { label: "验收点", value: "ac-1" },
+                    ],
+                  }}
+                >
                   <TextInput
                     aria-label={`验收项 ${index + 1} 标识`}
                     mono
                     value={item.stableKey}
+                    placeholder="例如：item-1"
                     onChange={(ev) => setItems(replace(items, index, { ...item, stableKey: ev.target.value }))}
                   />
                 </Field>
-                <Field label="描述">
+                <Field
+                  label="描述"
+                  info={{
+                    summary: "可复查的一句话结论：满足什么条件算通过。",
+                    examples: [{ label: "可复查结论", value: "有权限的用户能看到订单状态" }],
+                  }}
+                >
                   <TextInput
                     aria-label={`验收项 ${index + 1} 描述`}
                     value={item.text}
+                    placeholder="例如：有权限的用户能看到订单状态"
                     onChange={(ev) => setItems(replace(items, index, { ...item, text: ev.target.value }))}
                   />
                 </Field>
-                <Field label="验证方式">
+                <Field
+                  label="验证方式"
+                  info={{
+                    summary: "这一项准备用什么方式验证；判定时按对应方式收集证据。",
+                    constraints: [
+                      "自动化测试：由测试用例或脚本给出通过/失败。",
+                      "人工测试：由人按步骤实际操作确认。",
+                      "人工评审：由人审阅改动、文档或产物。",
+                      "混合验证：以上多种方式组合使用。",
+                    ],
+                  }}
+                >
                   <Select
                     aria-label={`验收项 ${index + 1} 验证方式`}
                     value={item.verificationMethod}
@@ -449,15 +516,15 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                     <option value="mixed">混合验证</option>
                   </Select>
                 </Field>
-                <label className="field field--check">
-                  <input
-                    type="checkbox"
-                    aria-label={`验收项 ${index + 1} 必需`}
-                    checked={item.required}
-                    onChange={(ev) => setItems(replace(items, index, { ...item, required: ev.target.checked }))}
-                  />
-                  <span className="field__label">必需</span>
-                </label>
+                <CheckField
+                  label="必需"
+                  ariaLabel={`验收项 ${index + 1} 必需`}
+                  checked={item.required}
+                  info={{
+                    summary: "必需项全部通过才允许任务验收通过；勾掉后成为可选项，只作提示。",
+                  }}
+                  onChange={(checked) => setItems(replace(items, index, { ...item, required: checked }))}
+                />
                 <button
                   type="button"
                   className="button button--quiet"

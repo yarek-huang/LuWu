@@ -30,6 +30,27 @@ beforeEach(() => {
   xtermSpy.disposed = 0;
 });
 
+/** withNavigatorClipboard 临时替换 navigator.clipboard，结束后还原（与 controls.test.tsx 同款）。 */
+function withNavigatorClipboard<T>(value: unknown, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const restore = () => {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  };
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    const result = run();
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      return (result as unknown as Promise<unknown>).finally(restore) as unknown as T;
+    }
+    restore();
+    return result;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
 // xterm 需要 canvas 与布局，jsdom 里没有：与 pages.test.tsx / link.test.tsx 一样用替身。
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
@@ -1464,5 +1485,183 @@ describe("整行操控与跨对象速览（#54）", () => {
     const nodePeek = await screen.findByRole("dialog", { name: "节点速览" });
     await waitFor(() => expect(within(nodePeek).getByText("这个节点还没有登记端点。")).toBeTruthy());
     expect(within(nodePeek).getByText("身份确认状态")).toBeTruthy();
+  });
+});
+
+// --------------------------------------------------------------------------- #58
+
+describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", () => {
+  it("新建任务抽屉：标识与验证方式说明可展开、示例可复制，Escape 只关浮层不关抽屉", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient();
+    await withNavigatorClipboard({ writeText }, async () => {
+      render(<TasksPage client={client} />);
+      await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+      fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+      const drawer = await screen.findByRole("dialog", { name: "新建任务" });
+
+      // 任务标题、目标与验收项各字段都带说明按钮。
+      for (const label of ["任务标题", "目标", "标识", "描述", "验证方式", "必需"]) {
+        expect(within(drawer).getByRole("button", { name: `${label}填写说明` })).toBeTruthy();
+      }
+
+      // 标识说明带示例；点示例旁的复制按钮把示例写进剪贴板。
+      fireEvent.click(within(drawer).getByRole("button", { name: "标识填写说明" }));
+      const idInfo = screen.getByRole("region", { name: "标识填写说明" });
+      expect(within(idInfo).getByText(/稳定 key/)).toBeTruthy();
+      expect(within(idInfo).getByText("item-1")).toBeTruthy();
+      expect(within(idInfo).getByText("ac-1")).toBeTruthy();
+      fireEvent.click(within(idInfo).getByRole("button", { name: "复制示例 默认 item-1" }));
+      expect(writeText).toHaveBeenCalledWith("item-1");
+      // 复制不会把浮层关掉。
+      expect(screen.getByRole("region", { name: "标识填写说明" })).toBeTruthy();
+
+      // 互斥单开：点验证方式说明，标识说明收起。
+      fireEvent.click(within(drawer).getByRole("button", { name: "验证方式填写说明" }));
+      expect(screen.queryByRole("region", { name: "标识填写说明" })).toBeNull();
+      const methodInfo = screen.getByRole("region", { name: "验证方式填写说明" });
+      expect(within(methodInfo).getByText(/自动化测试：/)).toBeTruthy();
+      expect(within(methodInfo).getByText(/混合验证：/)).toBeTruthy();
+
+      // Escape 只关浮层，不关抽屉。
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "验证方式填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "新建任务" })).toBeTruthy();
+      // 加说明后标签仍精确关联输入框：getByLabelText 照常命中。
+      expect((within(drawer).getByLabelText("验收项 1 标识") as HTMLInputElement).value).toBe("item-1");
+      expect(within(drawer).getByLabelText("验收项 1 验证方式")).toBeTruthy();
+
+      // 必需改成 CheckField：点 ⓘ 只开说明，不切换勾选态。
+      const required = within(drawer).getByLabelText("验收项 1 必需") as HTMLInputElement;
+      expect(required.checked).toBe(true);
+      fireEvent.click(within(drawer).getByRole("button", { name: "必需填写说明" }));
+      expect(screen.getByRole("region", { name: "必需填写说明" })).toBeTruthy();
+      expect(required.checked).toBe(true);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "必需填写说明" })).toBeNull();
+      expect(required.checked).toBe(true);
+    });
+  });
+
+  it("创建分工抽屉：Bot 与必需分工说明可展开，点 ⓘ 不切换必需分工勾选态", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+
+    for (const label of ["Bot", "绑定（可选）", "这条分工要做什么", "期望交付（可选）", "必需分工"]) {
+      expect(within(drawer).getByRole("button", { name: `${label}填写说明` })).toBeTruthy();
+    }
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Bot填写说明" }));
+    const botInfo = screen.getByRole("region", { name: "Bot填写说明" });
+    expect(within(botInfo).getByText(/只能从本项目的 Bot 成员里选/)).toBeTruthy();
+
+    // 必需分工是带 InfoTip 的 CheckField：点 ⓘ 只展开说明，不切勾选态。
+    const required = within(drawer).getByLabelText("必需分工") as HTMLInputElement;
+    expect(required.checked).toBe(true);
+    fireEvent.click(within(drawer).getByRole("button", { name: "必需分工填写说明" }));
+    expect(screen.queryByRole("region", { name: "Bot填写说明" })).toBeNull();
+    expect(screen.getByRole("region", { name: "必需分工填写说明" })).toBeTruthy();
+    expect(required.checked).toBe(true);
+
+    // Escape 只关浮层，抽屉仍在。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "必需分工填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "创建分工" })).toBeTruthy();
+    expect(required.checked).toBe(true);
+    // 点复选框本身仍然可以切换。
+    fireEvent.click(required);
+    expect(required.checked).toBe(false);
+  });
+
+  it("分工阶段 3/4：隔离原因与提交对象 ID 等说明可展开，示例可复制", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient();
+    await withNavigatorClipboard({ writeText }, async () => {
+      render(<TasksPage client={client} />);
+      await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+      await openWorkbench();
+      const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+      // 阶段 3：运行 ID 与隔离原因都有说明。
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
+      expect(within(assignmentPanel).getByRole("button", { name: "运行 ID填写说明" })).toBeTruthy();
+      const danger = within(assignmentPanel).getByLabelText("异常与风险处置");
+      fireEvent.click(within(danger).getByRole("button", { name: "隔离原因填写说明" }));
+      const isolateInfo = screen.getByRole("region", { name: "隔离原因填写说明" });
+      expect(within(isolateInfo).getByText(/不释放名额，也不清理现场/)).toBeTruthy();
+      expect(within(isolateInfo).getByText(/旧进程可能仍在远端运行并继续计费/)).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "隔离原因填写说明" })).toBeNull();
+      expect(within(danger).getByLabelText("隔离原因")).toBeTruthy();
+
+      // 阶段 4：交付登记各字段的说明。
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "交付与复核" }));
+      for (const label of ["逻辑仓库", "提交算法", "提交对象 ID", "摘要", "位置引用（可选）"]) {
+        expect(within(assignmentPanel).getByRole("button", { name: `${label}填写说明` })).toBeTruthy();
+      }
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "提交对象 ID填写说明" }));
+      const oidInfo = screen.getByRole("region", { name: "提交对象 ID填写说明" });
+      expect(within(oidInfo).getByText("3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d")).toBeTruthy();
+      fireEvent.click(
+        within(oidInfo).getByRole("button", { name: "复制示例 sha1 提交 3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d" }),
+      );
+      expect(writeText).toHaveBeenCalledWith("3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d");
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // 登记一条交付后打开复核表单：复核结论与复核理由都有说明。
+      fireEvent.change(within(assignmentPanel).getByLabelText("交付的逻辑仓库"), { target: { value: "repo-1" } });
+      fireEvent.change(within(assignmentPanel).getByLabelText("提交对象 ID"), { target: { value: "c".repeat(40) } });
+      fireEvent.change(within(assignmentPanel).getByLabelText("交付摘要"), { target: { value: "实现工作台" } });
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "登记交付" }));
+      await waitFor(() => expect(within(assignmentPanel).getByText("del-1")).toBeTruthy());
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "复核交付" }));
+      expect(within(assignmentPanel).getByRole("button", { name: "复核结论填写说明" })).toBeTruthy();
+      expect(within(assignmentPanel).getByRole("button", { name: "复核理由填写说明" })).toBeTruthy();
+      fireEvent.click(within(assignmentPanel).getByRole("button", { name: "复核结论填写说明" }));
+      const reviewInfo = screen.getByRole("region", { name: "复核结论填写说明" });
+      expect(within(reviewInfo).getByText(/通过：进入下一步/)).toBeTruthy();
+    });
+  });
+
+  it("人工验收：验收说明说明可展开且仍命中输入框，验收令牌与重开原因也有说明", async () => {
+    const client = makeClient({
+      getTask: vi.fn(async () => task({ state: "accepted", revision: 7 })),
+      acceptanceReview: vi.fn(async () => review({ task_state: "accepted", task_revision: 7 })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
+    const acceptance = await within(panel).findByLabelText("验收");
+    await waitFor(() => expect(within(acceptance).getByText(/验收条件已满足/)).toBeTruthy());
+
+    // 验收说明：ⓘ 可展开，getByLabelText("验收说明") 仍命中输入框。
+    const reasonInput = within(acceptance).getByLabelText("验收说明") as HTMLInputElement;
+    expect(reasonInput.tagName).toBe("INPUT");
+    fireEvent.click(within(acceptance).getByRole("button", { name: "验收说明填写说明" }));
+    const info = screen.getByRole("region", { name: "验收说明填写说明" });
+    expect(within(info).getByText(/打回时必填/)).toBeTruthy();
+    expect(within(info).getByText(/review_token/)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "验收说明填写说明" })).toBeNull();
+
+    // 验收令牌旁的 ⓘ 也说明令牌用途。
+    fireEvent.click(within(acceptance).getByRole("button", { name: "验收令牌填写说明" }));
+    expect(screen.getByRole("region", { name: "验收令牌填写说明" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // 重开原因：说明可展开，原输入框仍可命中。
+    fireEvent.click(within(acceptance).getByRole("button", { name: "重开原因填写说明" }));
+    const reopenInfo = screen.getByRole("region", { name: "重开原因填写说明" });
+    expect(within(reopenInfo).getByText(/历史验收快照会保留/)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(acceptance).getByLabelText("重开原因").tagName).toBe("INPUT");
   });
 });
