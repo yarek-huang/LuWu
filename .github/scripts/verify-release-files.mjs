@@ -10,7 +10,8 @@
 //   1. 文件头/尾的格式签名（gzip、zip、dmg 的 koly 尾、PE、ELF、ar）——确认不是空壳或错格式；
 //   2. 归档里的成员与权限：tar.gz 里必须有带可执行位的 luwu，zip 里要有 luwu.exe 或 LuWu.app，
 //      通用说明包必须收齐 docs/installation、docs/usage、docs/operations 三个目录且带入口
-//      docs/installation/README.md；
+//      docs/installation/README.md，节点工具归档里必须正好是平铺的 luwu-node（带可执行位）
+//      与 LICENSE；归档成员不许是绝对路径、不许带 .. ——解包不会写到目录外面去；
 //   3. SHA256SUMS 写完立刻按它自己再核一遍。
 
 import fs from 'node:fs';
@@ -20,7 +21,13 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { assertSemver } from './semver.mjs';
-import { CHECKSUM_FILE, isGuideArchive, releaseFileNames } from './release-manifest.mjs';
+import {
+  CHECKSUM_FILE,
+  NODE_BINARY_NAME,
+  isGuideArchive,
+  isNodeArchive,
+  releaseFileNames,
+} from './release-manifest.mjs';
 import { assertGuideArchive } from './pack-guide.mjs';
 
 // 每个后缀应有的格式签名（size 是小于这个字节数就算可疑的下限）。
@@ -89,18 +96,96 @@ export function assertFormat(dir, name) {
   return format.label;
 }
 
+// 归档成员名必须是「解包后就地落下」的相对名：不许绝对路径、不许 .. 往上跳、不许反斜杠，
+// 也不许出现重名（重名会让先后两份内容互相覆盖，谁留下说不清）。包是平铺的，所以任何层级
+// 的子目录都直接判失败——服务包与节点工具归档都只装两个顶层文件。
+export function assertFlatMemberNames(name, members) {
+  const seen = new Set();
+  for (const member of members) {
+    if (member.startsWith('/') || /^[A-Za-z]:/.test(member) || member.includes('\\')) {
+      throw new Error(`${name} 里有绝对路径或缺分隔符不对的成员：${member}`);
+    }
+    if (member.split('/').includes('..')) {
+      throw new Error(`${name} 里有往上跳的路径（路径穿越）：${member}`);
+    }
+    if (member.includes('/')) {
+      throw new Error(`${name} 里出现了子目录成员（应当平铺）：${member}`);
+    }
+    if (seen.has(member)) {
+      throw new Error(`${name} 里同名成员出现了不止一次：${member}`);
+    }
+    seen.add(member);
+  }
+}
+
+// tar 归档的成员清单（名字与权限行）。两行都来自同一个 tar -tvzf。
+function tarListing(file) {
+  const lines = run('tar', ['-tvzf', file])
+    .split('\n')
+    .filter((line) => line.trim() !== '');
+  const names = run('tar', ['-tzf', file])
+    .split('\n')
+    .filter((line) => line.trim() !== '');
+  return { lines, names };
+}
+
+// tar -tvzf 每一行的字段：权限、所有者/组、大小、日期、成员名。日期在 GNU tar 是
+// `2026-01-01`、在 bsdtar 是 `Jan  5`——用它当锚点，前一个字段就是大小。认不出就返回 null，
+// 由调用方决定还要不要比大小（权限位那一条才是硬要求）。
+function memberSize(verboseLine) {
+  const tokens = verboseLine.trim().split(/\s+/);
+  const date = tokens.findIndex((token) => /^(\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2})$/.test(token));
+  if (date <= 0) {
+    return null;
+  }
+  const size = Number.parseInt(tokens[date - 1], 10);
+  return Number.isFinite(size) ? size : null;
+}
+
+// 节点工具归档：成员必须**正好**是平铺的 luwu-node 与 LICENSE——多一件、少一件、子目录、
+// 绝对路径、路径穿越都失败；luwu-node 必须带可执行位（解包即用），两件都不能是空文件。
+export function assertNodeArchiveMembers(file, name) {
+  const { lines, names } = tarListing(file);
+  assertFlatMemberNames(name, names);
+  const expected = [NODE_BINARY_NAME, 'LICENSE'].sort();
+  const actual = [...names].sort();
+  if (actual.join('\n') !== expected.join('\n')) {
+    throw new Error(
+      `${name} 的成员不对：应有 [${expected.join('、')}]，实际 [${actual.join('、') || '（空包）'}]`,
+    );
+  }
+  const binaryLine = lines.find((line) => line.trimEnd().endsWith(` ${NODE_BINARY_NAME}`));
+  if (!binaryLine || !/^-rwx/.test(binaryLine)) {
+    throw new Error(`${name} 里的 ${NODE_BINARY_NAME} 没有可执行位：${binaryLine ?? '（没有这一行）'}`);
+  }
+  if (memberSize(binaryLine) === 0) {
+    throw new Error(`${name} 里的 ${NODE_BINARY_NAME} 是空文件：${binaryLine}`);
+  }
+  const licenseLine = lines.find((line) => line.trimEnd().endsWith(' LICENSE'));
+  if (!licenseLine || !/^-rw/.test(licenseLine)) {
+    throw new Error(`${name} 里的 LICENSE 不是普通文件：${licenseLine ?? '（没有这一行）'}`);
+  }
+  if (memberSize(licenseLine) === 0) {
+    throw new Error(`${name} 里的 LICENSE 是空文件：${licenseLine}`);
+  }
+}
+
 // 归档里的成员：服务包必须有可执行的 luwu（tar 要保住可执行位），桌面 zip 必须装得下 app，
-// 通用说明包必须收齐三个 docs 目录、只收 .md / .html、入口在位。
+// 通用说明包必须收齐三个 docs 目录、只收 .md / .html、入口在位，节点工具归档必须是平铺的
+// luwu-node + LICENSE。
 export function assertArchiveMembers(dir, name) {
   const file = path.join(dir, name);
   if (isGuideArchive(name)) {
     assertGuideArchive(fs.readFileSync(file), name);
     return;
   }
+  if (isNodeArchive(name)) {
+    assertNodeArchiveMembers(file, name);
+    return;
+  }
   if (name.endsWith('.tar.gz')) {
-    const verbose = run('tar', ['-tvzf', file]);
-    const lines = verbose.split('\n').filter((line) => line.trim() !== '');
-    const names = run('tar', ['-tzf', file]).split('\n').filter((line) => line.trim() !== '');
+    const { lines, names } = tarListing(file);
+    assertFlatMemberNames(name, names);
     if (!names.includes('luwu')) {
       throw new Error(`${name} 里没有 luwu：${names.join('、')}`);
     }

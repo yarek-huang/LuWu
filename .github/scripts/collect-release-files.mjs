@@ -7,8 +7,9 @@
 // 为什么不用 download-artifact 的 merge-multiple 一步到位：那样五个平台的同名说明包会在
 // 解包时互相覆盖——谁最后解出来就留谁，内容一致不一致没人看。这里先按平台分开下载，然后
 // 一个平台一个平台地核对：
-//   - 每个平台都必须带着自己那三件产物（服务包 + 两个安装器）和一份说明包；
-//   - 平台产物（服务包、安装器）名字撞了 → 失败，产物名必须唯一；
+//   - 每个平台都必须带着自己那几件产物（服务包 + 安装器；Linux 还多一件节点工具归档
+//     luwu-node-<版本>-linux-<架构>.tar.gz）和一份说明包；
+//   - 平台产物（服务包、安装器、节点工具归档）名字撞了 → 失败，产物名必须唯一；
 //   - 通用说明包同名 → 内容一致就只留一份（安全去重），内容不一致就失败，绝不悄悄挑一份。
 
 import fs from 'node:fs';
@@ -25,7 +26,8 @@ import {
 } from './release-manifest.mjs';
 import { sameGuideContent } from './pack-guide.mjs';
 
-// 每个平台 artifact 里应当有哪几件：三件平台产物 + 一份通用说明包。
+// 每个平台 artifact 里应当有哪几件：该平台的全部平台产物（Linux 多一件节点工具归档）
+// + 一份通用说明包。
 export function expectedPlatforms(version) {
   const guide = guideArchiveName(version);
   return RELEASE_TARGETS.map((target) => ({

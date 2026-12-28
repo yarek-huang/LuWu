@@ -241,7 +241,7 @@ test('汇总校验认得说明包：格式老实、内容不合契约就失败',
   }
 });
 
-// 按平台铺出「下载回来的 artifact 目录」：每个平台三件产物 + 一份同名说明包。
+// 按平台铺出「下载回来的 artifact 目录」：每个平台自己的那几件产物 + 一份同名说明包。
 function makePlatformDownloads(root, version, guideBuffer) {
   const write = (rel, content) => {
     const abs = path.join(root, ...rel.split('/'));
@@ -273,11 +273,52 @@ test('汇总并入：五份同名说明包只留一份，平台产物一件不�
 
     const report = collect.collectReleaseFiles({ from, dir: out, version: VERSION });
     assert.equal(report.platforms.length, 5);
-    assert.equal(report.files.length, 16, '15 件平台产物 + 1 件通用说明包');
+    assert.equal(report.files.length, 18, '17 件平台产物 + 1 件通用说明包');
     assert.deepEqual(report.files, manifest.releaseFileNames(VERSION));
     assert.equal(report.deduped.length, 4, '五份同名说明包去重掉四份');
     assert.deepEqual(fs.readdirSync(out).sort(), manifest.releaseFileNames(VERSION));
     assert.ok(fs.readFileSync(path.join(out, built.name)).equals(built.buffer), '留下的就是核对过的那一份');
+    // 两件节点工具归档各来自自己的 Linux 平台，说明包之外没有别的同名件。
+    for (const name of ['luwu-node-0.1.0-linux-amd64.tar.gz', 'luwu-node-0.1.0-linux-arm64.tar.gz']) {
+      assert.ok(fs.existsSync(path.join(out, name)), `${name} 必须被并入`);
+    }
+  } finally {
+    for (const dir of [docs, from, out]) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('汇总并入：Linux 平台少了节点工具归档就失败', () => {
+  const docs = makeDocsFixture(tempDir('luwu-guide-docs3-'));
+  const from = tempDir('luwu-guide-from3-');
+  const out = tempDir('luwu-guide-out3-');
+  try {
+    const built = guide.buildGuide(docs, VERSION);
+    makePlatformDownloads(from, VERSION, built.buffer);
+
+    const node = path.join(from, 'luwu-linux-arm64', 'luwu-node-0.1.0-linux-arm64.tar.gz');
+    const original = fs.readFileSync(node);
+    fs.rmSync(node);
+    assert.throws(
+      () => collect.collectReleaseFiles({ from, dir: out, version: VERSION }),
+      /平台 luwu-linux-arm64 的产物不对：缺少 \[luwu-node-0\.1\.0-linux-arm64\.tar\.gz\]/,
+    );
+
+    // 换错架构（把 amd64 的那件塞进 arm64 平台）也算不对：名字必须对得上。
+    fs.writeFileSync(path.join(from, 'luwu-linux-arm64', 'luwu-node-0.1.0-linux-amd64.tar.gz'), original);
+    assert.throws(
+      () => collect.collectReleaseFiles({ from, dir: out, version: VERSION }),
+      /缺少 \[luwu-node-0\.1\.0-linux-arm64\.tar\.gz\]，多出 \[luwu-node-0\.1\.0-linux-amd64\.tar\.gz\]/,
+    );
+
+    // 非 Linux 平台凭空多出节点工具归档：多一件就是不齐套。
+    fs.writeFileSync(path.join(from, 'luwu-mac-x64', 'luwu-node-0.1.0-linux-amd64.tar.gz'), original);
+    fs.writeFileSync(node, original);
+    assert.throws(
+      () => collect.collectReleaseFiles({ from, dir: out, version: VERSION }),
+      /平台 luwu-mac-x64 的产物不对：.*多出 \[luwu-node-0\.1\.0-linux-amd64\.tar\.gz\]/,
+    );
   } finally {
     for (const dir of [docs, from, out]) {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -341,8 +382,8 @@ test('汇总并入：说明包内容不一致、缺件、缺平台都拒绝', ()
 
 test('发布清单里说明包只有一份，名字只带版本号', () => {
   const names = manifest.releaseFileNames(VERSION);
-  assert.equal(names.length, 16);
-  assert.equal(new Set(names).size, 16);
+  assert.equal(names.length, 18);
+  assert.equal(new Set(names).size, 18);
   const guides = names.filter((name) => manifest.isGuideArchive(name));
   assert.deepEqual(guides, ['luwu-guide-0.1.0.tar.gz']);
   assert.equal(manifest.guideArchiveName('1.2.3-rc.1'), 'luwu-guide-1.2.3-rc.1.tar.gz');

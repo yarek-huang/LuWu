@@ -1,7 +1,7 @@
 name: Build
 
-# 跨平台构建与打包：先跑完整 CI，再按矩阵构建独立 Web 服务、桌面包与同版本离线说明，最后
-# 汇总校验（同名说明包安全去重）并生成 SHA256SUMS。三个入口：
+# 跨平台构建与打包：先跑完整 CI，再按矩阵构建独立 Web 服务、桌面包、Linux 上的独立节点工具
+# 归档与同版本离线说明，最后汇总校验（同名说明包安全去重）并生成 SHA256SUMS。三个入口：
 #   - workflow_call：由 release.yml 在版本标签校验之后调用；
 #   - workflow_dispatch：手动验证；
 #   - push 到 build/**：默认分支还没合入时也能先验证打包。
@@ -144,7 +144,11 @@ jobs:
 
       # 独立 Web 服务：-tags webui 把 web/dist 编进 Go 二进制，再打成 tar.gz（Windows 为 zip）。
       # 交叉构建只靠 GOOS/GOARCH（CGO_ENABLED=0），不需要 arm64 运行器。
-      - name: 构建并打包独立 Web 服务
+      # Linux 目标（x64 / arm64）这一步**同时**产出独立节点工具归档
+      # luwu-node-<版本>-linux-<架构>.tar.gz（cmd/luwu-node，CGO_ENABLED=0 GOOS=linux
+      # GOARCH=... go build -trimpath，成员平铺：可执行的 luwu-node 与 LICENSE），
+      # 好让托管节点的用户不用自己装 Go 编译节点工具。其他目标不产出这一件。
+      - name: 构建并打包独立 Web 服务（Linux 另出节点工具归档）
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           TARGET_OS: ${{ matrix.os }}
@@ -195,8 +199,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # 按平台分开下载（不 merge-multiple）：每个平台都必须带着自己那三件产物和一份
-      # 同版本离线说明，再由脚本并入 build/release 并对同名说明包做内容核对的安全去重。
+      # 按平台分开下载（不 merge-multiple）：每个平台都必须带着自己那几件产物（服务包 +
+      # 安装器，Linux 还带一件节点工具归档）和一份同版本离线说明，再由脚本并入
+      # build/release 并对同名说明包做内容核对的安全去重。
       # 用 merge-multiple 直接兜在一起的话，五份同名说明包会在解包时互相覆盖，谁最后解出来
       # 就留谁——内容对不对没人看。
       - uses: actions/download-artifact@v8.0.2
@@ -210,7 +215,8 @@ jobs:
         run: node .github/scripts/collect-release-files.mjs --from build/platforms --dir build/release
 
       # 精确齐套：少一件、多一件、名字不对、不是那个格式、归档里没有可执行的 luwu、
-      # 说明包里缺 docs/installation|usage|operations 或入口 docs/installation/README.md 都失败。
+      # 说明包里缺 docs/installation|usage|operations 或入口 docs/installation/README.md、
+      # 节点工具归档里不是平铺的 luwu-node（带可执行位）+ LICENSE、归档成员带绝对路径或 .. 都失败。
       - id: verify
         name: 校验齐套并生成 SHA256SUMS
         env:
@@ -297,7 +303,7 @@ jobs:
           retention-days: 7
 
   # 合并成单独一个镜像产物包 docker-luwu-<版本>：两架构归档 + compose.yaml + docker.md
-  # + DOCKER-SHA256SUMS。原生那 17 件产物一个字节都不动，镜像的东西只在这个包里。
+  # + DOCKER-SHA256SUMS。原生那 19 件（18 件产物 + SHA256SUMS）一个字节都不动，镜像的东西只在这个包里。
   docker_bundle:
     name: 合并镜像产物包
     needs:
@@ -350,7 +356,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: echo "bundle=docker-luwu-${VERSION}" >> "$GITHUB_OUTPUT"
 
-      # 单独一个 artifact，与原生 17 件的 bundle 分开：前者只在本仓库的构建与草稿 Release
+      # 单独一个 artifact，与原生 19 件的 bundle 分开：前者只在本仓库的构建与草稿 Release
       # 里流转，推 GHCR 是另一条工作流（publish-image.yml）的事。
       - uses: actions/upload-artifact@v7.0.2
         with:

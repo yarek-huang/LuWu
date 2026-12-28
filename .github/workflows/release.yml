@@ -72,7 +72,7 @@ jobs:
           path: release
 
       # 镜像产物包是单独一个 artifact：两架构归档 + compose.yaml + docker.md + 摘要。
-      # 原生那 17 件一个字节都不动，这里只是把额外的一包也一起挂上去。
+      # 原生那 19 件一个字节都不动，这里只是把额外的一包也一起挂上去。
       - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ needs.build.outputs.docker_bundle }}
@@ -109,6 +109,13 @@ jobs:
             macOS / Linux 归档保留可执行位，解包即用；服务仍由你自己启动，参数与账号照旧。
           - 桌面包：macOS 为 dmg + zip，Windows 为 nsis + zip，Linux 为 AppImage + deb，
             每个架构的文件名都带 -<架构>，不会互相覆盖。
+          - 托管节点的独立节点工具（仅 Linux amd64 / arm64）：
+            luwu-node-<版本>-linux-amd64.tar.gz 与 luwu-node-<版本>-linux-arm64.tar.gz，
+            由 cmd/luwu-node 交叉编译（CGO_ENABLED=0、go build -trimpath）而来，
+            归档里只有带可执行位的 luwu-node 与 LICENSE，路径平铺。在空目录里 tar -xzf 解开，
+            把 luwu-node 放到托管目录的 packages/linux-<架构>/ 下，再把它的 SHA-256 写进同名
+            .sha256 文件即可，不必自己装 Go 编译。这是独立的一件，与服务包
+            luwu-<版本>-linux-<架构>.tar.gz 不是同一个东西。
           - 同版本离线说明：luwu-guide-<版本>.tar.gz，收 docs/installation、docs/usage、
             docs/operations 三个目录下的全部 .md 与 .html（交互流程泳道图；保持相对路径，
             入口 docs/installation/README.md）。

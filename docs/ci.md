@@ -80,21 +80,35 @@ mock 替换 `electron`，不需要下载 Electron 二进制）。
 
 ## 5. 产物清单
 
-一次构建产出 16 件产物：15 件平台产物（5 个平台 × 3 件）+ 1 件通用离线说明包；加
-`SHA256SUMS` 共 17 件进草稿 Release。文件名由 `.github/scripts/release-manifest.mjs`
-一处决定：
+一次构建产出 18 件产物：17 件平台产物（3 个平台 × 3 件 + 2 个 Linux 平台 × 4 件，Linux 多
+一件节点工具归档）+ 1 件通用离线说明包；加 `SHA256SUMS` 共 19 件进草稿 Release。文件名由
+`.github/scripts/release-manifest.mjs` 一处决定：
 
-| 平台-架构 | 独立 Web 服务 | 桌面端安装器 |
-| --- | --- | --- |
-| mac-arm64 | `luwu-<版本>-darwin-arm64.tar.gz` | `LuWu-<版本>-mac-arm64.dmg`、`LuWu-<版本>-mac-arm64.zip` |
-| mac-x64 | `luwu-<版本>-darwin-amd64.tar.gz` | `LuWu-<版本>-mac-x64.dmg`、`LuWu-<版本>-mac-x64.zip` |
-| win-x64 | `luwu-<版本>-windows-amd64.zip` | `LuWu-<版本>-win-x64.exe`、`LuWu-<版本>-win-x64.zip` |
-| linux-x64 | `luwu-<版本>-linux-amd64.tar.gz` | `LuWu-<版本>-linux-x64.AppImage`、`LuWu-<版本>-linux-x64.deb` |
-| linux-arm64 | `luwu-<版本>-linux-arm64.tar.gz` | `LuWu-<版本>-linux-arm64.AppImage`、`LuWu-<版本>-linux-arm64.deb` |
+| 平台-架构 | 独立 Web 服务 | 桌面端安装器 | 节点工具（仅 Linux） |
+| --- | --- | --- | --- |
+| mac-arm64 | `luwu-<版本>-darwin-arm64.tar.gz` | `LuWu-<版本>-mac-arm64.dmg`、`LuWu-<版本>-mac-arm64.zip` | — |
+| mac-x64 | `luwu-<版本>-darwin-amd64.tar.gz` | `LuWu-<版本>-mac-x64.dmg`、`LuWu-<版本>-mac-x64.zip` | — |
+| win-x64 | `luwu-<版本>-windows-amd64.zip` | `LuWu-<版本>-win-x64.exe`、`LuWu-<版本>-win-x64.zip` | — |
+| linux-x64 | `luwu-<版本>-linux-amd64.tar.gz` | `LuWu-<版本>-linux-x64.AppImage`、`LuWu-<版本>-linux-x64.deb` | `luwu-node-<版本>-linux-amd64.tar.gz` |
+| linux-arm64 | `luwu-<版本>-linux-arm64.tar.gz` | `LuWu-<版本>-linux-arm64.AppImage`、`LuWu-<版本>-linux-arm64.deb` | `luwu-node-<版本>-linux-arm64.tar.gz` |
 
 服务包用 Go 的 `goos/goarch` 三元组命名，桌面包用 electron 的平台/架构叫法，两者一眼可分。
 
-镜像的东西**不在这 17 件里**：它们是单独一个产物包（见 §8），原生产物一个字节都不动。
+镜像的东西**不在这 19 件里**：它们是单独一个产物包（见 §8），原生产物一个字节都不动。
+
+### 节点工具归档（仅 Linux）
+
+托管节点要用 `luwu-node`（见 [docs/installation/managed-nodes.md](installation/managed-nodes.md)），
+以前得自己装 Go 编一份。现在 Linux 目标的发布产物里直接带一件
+`luwu-node-<版本>-linux-<amd64|arm64>.tar.gz`（`pack-server.mjs` 与同架构的服务包一起产出）：
+
+- **真实编译**：`CGO_ENABLED=0 GOOS=linux GOARCH=<arch> go build -trimpath -o luwu-node ./cmd/luwu-node`
+  ——纯 Go 静态二进制，不带 `-tags webui`（节点工具没有页面），与服务包共用一套交叉编译环境。
+- **成员平铺、只有两件**：带可执行位的 `luwu-node` 与 `LICENSE`，没有子目录、没有绝对路径。
+- **名字与服务包区分开**：前缀是 `luwu-node-`，不是 `luwu-`；托管节点只支持 Linux amd64 /
+  arm64，所以非 Linux 目标不产出这一件，`nodeArchiveName()` 对它们直接失败。
+- **每个架构一件、各归各的平台 artifact**：`luwu-linux-x64` 带 amd64 的归档，`luwu-linux-arm64`
+  带 arm64 的归档；并入汇总时按 `platformFileNames` 逐件核对，撞名即失败。
 
 ### 同版本离线说明包
 
@@ -178,22 +192,27 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 `.github/scripts/collect-release-files.mjs` 并入 `build/release` 并做安全去重，最后逐条核对：
 
 - **安全去重**：五个平台各带一份同名的 `luwu-guide-<版本>.tar.gz`。并入时先核对每个平台
-  目录都带着自己那三件产物和一份说明包（少一件、多一件都失败）；同名说明包逐份**比内容**
-  （解包后按条目名与字节比对），一致才只留一份（去重掉四份），**不一致直接失败**——
-  绝不会「谁最后解出来就留谁」。用 `merge-multiple` 一步兜在一起就没有这道核对了，
-  同名包会在解包时互相覆盖。压缩后的字节哈希不参与判断：zlib 版本不同可能压出不同字节，
-  但条目内容必须一致。
-- **精确齐套**：预期 16 件（15 件平台产物 + 1 件说明包），少一件、多一件、名字不符都失败。
-  预期清单来自 `release-manifest.mjs`，不是从产物反推出来的。
+  目录都带着自己的那几件产物（服务包 + 安装器，Linux 还带一件节点工具归档）和一份说明包
+  （少一件、多一件都失败）；同名说明包逐份**比内容**（解包后按条目名与字节比对），
+  一致才只留一份（去重掉四份），**不一致直接失败**——绝不会「谁最后解出来就留谁」。
+  用 `merge-multiple` 一步兜在一起就没有这道核对了，同名包会在解包时互相覆盖。压缩后的
+  字节哈希不参与判断：zlib 版本不同可能压出不同字节，但条目内容必须一致。
+- **精确齐套**：预期 18 件（17 件平台产物 + 1 件说明包；Linux 多两件节点工具归档），
+  少一件、多一件、名字不符都失败。预期清单来自 `release-manifest.mjs`，不是从产物反推出来的。
 - **格式签名**：gzip、zip、PE（`MZ`）、ELF、ar（deb）按文件头核对，dmg 核对文件尾的
   `koly` 签名——空壳或错格式过不去。
 - **归档内容**：`tar -tzf` / `tar -tvzf` 确认服务包里 `luwu` 带可执行位、`LICENSE` 在；
   `unzip -Z1` 确认 Windows 服务包里有 `luwu.exe`，桌面 zip 里有 `LuWu.app/` 或 `LuWu.exe`；
+  节点工具归档的成员必须**正好**是平铺的 `luwu-node`（带可执行位、非空）与 `LICENSE`
+  （非空）——多一件、少一件、子目录都失败；
   说明包按 tar 逐条解出来核对——只许有 `docs/installation`、`docs/usage`、`docs/operations`
   三个目录之下的 `.md` 与 `.html`，三个目录都要有内容，入口 `docs/installation/README.md` 必须在且非空。
   说明包只有几百字节到几 KB，所以不套二进制产物那 1024 字节的下限，它的门槛是内容本身。
-- **`SHA256SUMS`**：按文件名排序生成（16 行，说明包也在内），写完立刻按它自己再核一遍
-  （行数、文件名集合、每一条摘要重新算）。发布作业在上传前还会再跑一次
+- **成员路径**：服务包与节点工具归档逐个成员名核对——不许绝对路径（`/…`、`C:…`）、不许
+  `..` 往上跳（路径穿越）、不许反斜杠、不许子目录、不许重名。解包后只会在当前目录落下两个
+  文件，不会往目录外面写。
+- **`SHA256SUMS`**：按文件名排序生成（18 行，说明包与节点工具归档都在内），写完立刻按它
+  自己再核一遍（行数、文件名集合、每一条摘要重新算）。发布作业在上传前还会再跑一次
   `sha256sum -c --strict SHA256SUMS`。
 
 汇总产物传成 `luwu-<版本>-bundle`，**保留 7 天**（`retention-days: 7`）：正式产物只在
@@ -201,7 +220,7 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 
 ## 8. 镜像归档：同一个 bundle，四件平铺的上下文
 
-镜像**不在**原生产物那 17 件里，它跟着 `build.yml` 在汇总校验之后单独跑，最后合并成
+镜像**不在**原生产物那 19 件里，它跟着 `build.yml` 在汇总校验之后单独跑，最后合并成
 **单独一个** artifact `docker-luwu-<版本>`：
 
 | 文件 | 是什么 |
@@ -233,7 +252,7 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 - **本地标签** `luwu:<版本>-amd64` / `luwu:<版本>-arm64`，归档名
   `luwu-<版本>-docker-<架构>.tar.gz`；名字都在 `.github/scripts/docker-manifest.mjs` 一处定。
 - 每个架构的中间 artifact 叫 `docker-luwu-<版本>-<架构>`（前缀是 `docker-` 而不是
-  `luwu-`：汇总作业按 `luwu-*` 下载原生 17 件，两者绝不能撞在一起）。合并作业按架构分目录
+  `luwu-`：汇总作业按 `luwu-*` 下载原生 19 件，两者绝不能撞在一起）。合并作业按架构分目录
   下载（不用 `merge-multiple`），一件一件核对后再并入，最后生成 `DOCKER-SHA256SUMS` 并自核。
 - **合并完就核（`docker_bundle` 作业）**：`docker compose -f build/docker/bundle/compose.yaml
   config --quiet` 只解析那份 `compose.yaml`，确认它是 docker compose 认得的配置（不创建、

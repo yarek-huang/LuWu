@@ -8,6 +8,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 
 const DESKTOP_DIR = path.join(__dirname, '..');
 const REPO_DIR = path.join(DESKTOP_DIR, '..');
@@ -31,22 +33,45 @@ test('发布矩阵只有五个平台组合，全部是公开标准运行器', ()
   }
 });
 
-test('15 件平台产物名字互不重复，且每件都带架构；外加一份通用说明包', () => {
+test('17 件平台产物名字互不重复，且每件都带架构；外加一份通用说明包', () => {
   const names = manifest.releaseFileNames('0.1.0');
-  assert.equal(names.length, 16, '15 件平台产物 + 1 件同版本离线说明包');
-  assert.equal(new Set(names).size, 16, '产物名必须唯一，否则汇总时会互相覆盖');
+  assert.equal(names.length, 18, '17 件平台产物 + 1 件同版本离线说明包');
+  assert.equal(new Set(names).size, 18, '产物名必须唯一，否则汇总时会互相覆盖');
   const platformFiles = names.filter((name) => !manifest.isGuideArchive(name));
-  assert.equal(platformFiles.length, 15);
+  assert.equal(platformFiles.length, 17, '15 件 + 两件 Linux 节点工具归档');
   for (const name of platformFiles) {
     assert.match(name, /0\.1\.0/, `${name} 必须带版本号`);
     assert.match(name, /-(arm64|x64|amd64)\./, `${name} 必须带架构：electron-builder 默认会对 x64 省略它`);
   }
   // 说明包是通用的：只有版本号，不带平台与架构，五个平台同名同内容，汇总时只留一份。
   assert.deepEqual(names.filter((name) => manifest.isGuideArchive(name)), ['luwu-guide-0.1.0.tar.gz']);
+  // 节点工具归档只有两件：Linux amd64 与 arm64，前缀 luwu-node-，与服务包一眼可分。
+  assert.deepEqual(names.filter((name) => manifest.isNodeArchive(name)), [
+    'luwu-node-0.1.0-linux-amd64.tar.gz',
+    'luwu-node-0.1.0-linux-arm64.tar.gz',
+  ]);
   assert.deepEqual(manifest.platformFileNames(manifest.findTarget('mac', 'x64'), '0.1.0'), [
     'LuWu-0.1.0-mac-x64.dmg',
     'LuWu-0.1.0-mac-x64.zip',
     'luwu-0.1.0-darwin-amd64.tar.gz',
+  ]);
+  // Linux 平台多一件节点工具归档，名字跟架构走：x64 平台出 amd64、arm64 平台出 arm64。
+  assert.deepEqual(manifest.platformFileNames(manifest.findTarget('linux', 'x64'), '0.1.0'), [
+    'LuWu-0.1.0-linux-x64.AppImage',
+    'LuWu-0.1.0-linux-x64.deb',
+    'luwu-0.1.0-linux-amd64.tar.gz',
+    'luwu-node-0.1.0-linux-amd64.tar.gz',
+  ]);
+  assert.deepEqual(manifest.platformFileNames(manifest.findTarget('linux', 'arm64'), '0.1.0'), [
+    'LuWu-0.1.0-linux-arm64.AppImage',
+    'LuWu-0.1.0-linux-arm64.deb',
+    'luwu-0.1.0-linux-arm64.tar.gz',
+    'luwu-node-0.1.0-linux-arm64.tar.gz',
+  ]);
+  assert.deepEqual(manifest.platformFileNames(manifest.findTarget('win', 'x64'), '0.1.0'), [
+    'LuWu-0.1.0-win-x64.exe',
+    'LuWu-0.1.0-win-x64.zip',
+    'luwu-0.1.0-windows-amd64.zip',
   ]);
   // 桌面端安装器与独立服务各自齐套。
   assert.deepEqual(manifest.desktopArtifactNames(manifest.findTarget('mac', 'x64'), '1.0.0'), [
@@ -63,6 +88,39 @@ test('15 件平台产物名字互不重复，且每件都带架构；外加一�
   ]);
   assert.equal(manifest.serverArchiveName(manifest.findTarget('win', 'x64'), '1.0.0'), 'luwu-1.0.0-windows-amd64.zip');
   assert.equal(manifest.serverArchiveName(manifest.findTarget('linux', 'arm64'), '1.0.0'), 'luwu-1.0.0-linux-arm64.tar.gz');
+});
+
+test('节点工具归档只有 Linux 两个架构，名字用 goos/goarch 且与服务包分得开', () => {
+  const linux = manifest.RELEASE_TARGETS.filter((target) => manifest.hasNodeArchive(target));
+  assert.deepEqual(
+    linux.map((target) => manifest.nodeArchiveName(target, '0.2.0')),
+    ['luwu-node-0.2.0-linux-amd64.tar.gz', 'luwu-node-0.2.0-linux-arm64.tar.gz'],
+  );
+  assert.deepEqual(
+    linux.map((target) => `${target.os}-${target.arch}`),
+    ['linux-x64', 'linux-arm64'],
+    '只有 Linux 的 amd64 / arm64 有节点工具归档',
+  );
+  // 非 Linux 目标不产出节点工具归档：名字要不到，平台产物里也不许出现。
+  for (const target of manifest.RELEASE_TARGETS.filter((item) => !manifest.hasNodeArchive(item))) {
+    assert.throws(
+      () => manifest.nodeArchiveName(target, '0.2.0'),
+      /不发布节点工具归档/,
+      `${target.os}-${target.arch} 不该有节点工具归档`,
+    );
+    const names = manifest.platformFileNames(target, '0.2.0');
+    assert.equal(
+      names.some((name) => manifest.isNodeArchive(name)),
+      false,
+      `${target.os}-${target.arch} 的平台产物里不该出现 luwu-node-`,
+    );
+  }
+  // 两种前缀分得开：服务包是 luwu-<版本>-…，节点工具是 luwu-node-<版本>-…。
+  assert.equal(manifest.isNodeArchive('luwu-0.2.0-linux-amd64.tar.gz'), false);
+  assert.equal(manifest.isNodeArchive('luwu-guide-0.2.0.tar.gz'), false);
+  assert.equal(manifest.isGuideArchive('luwu-node-0.2.0-linux-amd64.tar.gz'), false);
+  assert.equal(manifest.isNodeArchive('luwu-node-0.2.0-linux-amd64.zip'), false, '节点工具只发 tar.gz');
+  assert.equal(manifest.nodeArchiveName(manifest.findTarget('linux', 'arm64'), '1.2.3-rc.1'), 'luwu-node-1.2.3-rc.1-linux-arm64.tar.gz');
 });
 
 test('不支持的平台组合直接拒绝', () => {
@@ -209,6 +267,128 @@ test('锁文件换源：只改 resolved 的主机名，不动摘要与条目', (
   const integrity = (JSON.parse(rewritten).packages['node_modules/react'] || {}).integrity;
   assert.match(integrity, /^sha512-/, '完整性摘要原样保留');
   assert.match(JSON.parse(rewritten).packages['node_modules/react'].resolved, /^https:\/\/registry\.npmjs\.org\//);
+});
+
+test('节点工具归档的成员校验：平铺的 luwu-node（可执行）+ LICENSE，出错就失败', () => {
+  const packServer = require(path.join(SCRIPTS_DIR, 'pack-server.mjs'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'luwu-node-verify-'));
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'luwu-node-stage-'));
+  try {
+    const binary = path.join(staging, 'luwu-node');
+    const license = path.join(staging, 'LICENSE');
+    // 节点工具是几 MB 的静态二进制；夹具按同样的形状造一份压不下去的内容（随机字节，
+    // gzip 之后仍在 1024 字节下限之上）。
+    const fakeBinary = () => Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), crypto.randomBytes(4096)]);
+    fs.writeFileSync(binary, fakeBinary());
+    fs.writeFileSync(license, 'MIT License\n');
+
+    // 和 pack-server.mjs 用的是同一个命令：CGO_ENABLED=0 交叉编译、-trimpath、不带 webui 标签。
+    const linux = manifest.findTarget('linux', 'arm64');
+    assert.deepEqual(packServer.nodeGoBuildArgs('/tmp/luwu-node'), [
+      'build',
+      '-trimpath',
+      '-o',
+      '/tmp/luwu-node',
+      './cmd/luwu-node',
+    ]);
+    assert.deepEqual(packServer.goBuildEnv(linux), { CGO_ENABLED: '0', GOOS: 'linux', GOARCH: 'arm64' });
+    assert.equal(packServer.nodeGoBuildArgs('/tmp/x').includes('webui'), false, '节点工具没有页面，不带 webui 标签');
+    assert.ok(packServer.goBuildArgs('/tmp/x').includes('webui'), '服务包仍然内嵌前端');
+
+    const name = 'luwu-node-0.1.0-linux-amd64.tar.gz';
+    const archive = path.join(dir, name);
+    const build = (members) => {
+      fs.rmSync(archive, { force: true });
+      const result = spawnSync('tar', ['-czf', archive, ...members], { encoding: 'utf8' });
+      assert.equal(result.status, 0, `tar 打包失败：${result.stderr}`);
+      return archive;
+    };
+    // 正常的一件：正好两件平铺成员，luwu-node 带可执行位。
+    fs.chmodSync(binary, 0o755);
+    build(['-C', staging, 'luwu-node', 'LICENSE']);
+    assert.equal(verify.assertFormat(dir, name), 'gzip');
+    assert.doesNotThrow(() => verify.assertArchiveMembers(dir, name));
+
+    // 少了 LICENSE。
+    build(['-C', staging, 'luwu-node']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /成员不对：应有 \[LICENSE、luwu-node\]/);
+
+    // 多出来路不明的一件。
+    fs.writeFileSync(path.join(staging, 'README.md'), '# 说明书\n');
+    build(['-C', staging, 'luwu-node', 'LICENSE', 'README.md']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /成员不对：应有 \[LICENSE、luwu-node\]/);
+    fs.rmSync(path.join(staging, 'README.md'));
+
+    // 丢了可执行位：解包即用就无从谈起。
+    fs.chmodSync(binary, 0o644);
+    build(['-C', staging, 'luwu-node', 'LICENSE']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /luwu-node 没有可执行位/);
+    fs.chmodSync(binary, 0o755);
+
+    // 空文件（哪怕有可执行位）。
+    fs.writeFileSync(binary, '');
+    build(['-C', staging, 'luwu-node', 'LICENSE']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /没有可执行位|luwu-node 是空文件/);
+    fs.writeFileSync(binary, fakeBinary());
+    fs.chmodSync(binary, 0o755);
+
+    // 成员名往上跳（路径穿越）：解包就会写到当前目录外面去。
+    build(['-P', '-C', staging, `../${path.basename(staging)}/luwu-node`, 'LICENSE']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /路径穿越/);
+
+    // 绝对路径成员。两个成员都给绝对路径：这个用例不依赖当前工作目录。
+    build(['-P', binary, license]);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /绝对路径/);
+
+    // 成员名逐个核：子目录、反斜杠、重名都过不去。
+    assert.doesNotThrow(() => verify.assertFlatMemberNames('x.tar.gz', ['luwu-node', 'LICENSE']));
+    assert.throws(() => verify.assertFlatMemberNames('x.tar.gz', ['bin/luwu-node', 'LICENSE']), /子目录成员/);
+    assert.throws(() => verify.assertFlatMemberNames('x.tar.gz', ['..\\luwu-node']), /绝对路径|路径穿越/);
+    assert.throws(() => verify.assertFlatMemberNames('x.tar.gz', ['luwu-node', 'luwu-node']), /同名成员/);
+    assert.throws(() => verify.assertFlatMemberNames('x.tar.gz', ['/etc/luwu-node']), /绝对路径/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+});
+
+test('服务包的成员校验同样不许路径穿越与子目录', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'luwu-server-verify-'));
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'luwu-server-stage-'));
+  try {
+    const name = 'luwu-0.1.0-linux-amd64.tar.gz';
+    const archive = path.join(dir, name);
+    const binary = path.join(staging, 'luwu');
+    fs.writeFileSync(binary, Buffer.alloc(4096, 1));
+    fs.chmodSync(binary, 0o755);
+    fs.writeFileSync(path.join(staging, 'LICENSE'), 'MIT License\n');
+
+    const build = (members) => {
+      fs.rmSync(archive, { force: true });
+      const result = spawnSync('tar', ['-czf', archive, ...members], { encoding: 'utf8' });
+      assert.equal(result.status, 0, `tar 打包失败：${result.stderr}`);
+    };
+
+    build(['-C', staging, 'luwu', 'LICENSE']);
+    assert.doesNotThrow(() => verify.assertArchiveMembers(dir, name));
+
+    // 少 LICENSE。
+    build(['-C', staging, 'luwu']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /里没有 LICENSE/);
+
+    // 路径穿越。
+    build(['-P', '-C', staging, `../${path.basename(staging)}/luwu`, 'LICENSE']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /路径穿越/);
+
+    // 塞进子目录（平铺契约被破坏）。
+    fs.mkdirSync(path.join(staging, 'nested'), { recursive: true });
+    fs.copyFileSync(path.join(staging, 'LICENSE'), path.join(staging, 'nested', 'LICENSE'));
+    build(['-C', staging, 'luwu', 'nested/LICENSE']);
+    assert.throws(() => verify.assertArchiveMembers(dir, name), /子目录成员/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 });
 
 test('CI 文档与验收记录在位', () => {

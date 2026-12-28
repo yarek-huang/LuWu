@@ -68,6 +68,29 @@ export function serverBinaryName(target) {
   return target.goos === 'windows' ? 'luwu.exe' : 'luwu';
 }
 
+// 托管节点的独立节点工具归档：只有 Linux（amd64 / arm64）有——托管节点只支持这两个平台，
+// 节点工具 cmd/luwu-node 也只按这两个目标发布。名字里的平台架构用 Go 的 os/arch 三元组，
+// 与服务包同一个叫法；前缀 luwu-node- 让它在清单里一眼可分（服务包是 luwu-<版本>-…）。
+export const NODE_ARCHIVE_PREFIX = 'luwu-node-';
+
+// 节点工具归档里的可执行文件名（与 DIR/packages/linux-<arch>/luwu-node 同名）。
+export const NODE_BINARY_NAME = 'luwu-node';
+
+export function hasNodeArchive(target) {
+  return target.goos === 'linux';
+}
+
+export function nodeArchiveName(target, version) {
+  if (!hasNodeArchive(target)) {
+    throw new Error(`${target.os}-${target.arch} 不发布节点工具归档：只有 Linux amd64 / arm64 有`);
+  }
+  return `${NODE_ARCHIVE_PREFIX}${version}-${target.goos}-${target.goarch}.tar.gz`;
+}
+
+export function isNodeArchive(name) {
+  return name.startsWith(NODE_ARCHIVE_PREFIX) && name.endsWith('.tar.gz');
+}
+
 // 离线说明文档包的名字。五个平台的内容完全相同（同版本、同提交的 docs/），所以名字里只有
 // 版本号，不带平台与架构：每个平台的 artifact 都带一份同名包，汇总时按内容核对后只留一份。
 export const GUIDE_PREFIX = 'luwu-guide-';
@@ -104,15 +127,20 @@ export function desktopArtifactNames(target, version) {
   });
 }
 
-// 单个平台应当产出的全部文件（服务包 + 安装器），按名字排序。
+// 单个平台应当产出的全部文件（服务包 + 桌面安装器 + Linux 上的节点工具归档），按名字排序。
 export function platformFileNames(target, version) {
-  return [serverArchiveName(target, version), ...desktopArtifactNames(target, version)].sort();
+  const names = [serverArchiveName(target, version), ...desktopArtifactNames(target, version)];
+  if (hasNodeArchive(target)) {
+    names.push(nodeArchiveName(target, version));
+  }
+  return names.sort();
 }
 
 // 一次发布应当齐套的全部产物（不含 SHA256SUMS），按名字排序。
 //
-// 15 件平台产物（5 个平台 × 3 件）+ 1 件通用离线说明包：说明包里只有 docs/，
-// 五个平台内容一致，所以只在汇总后的发布里留一份。
+// 17 件平台产物（mac 2 个平台 × 3 件、win 1 个平台 × 3 件、linux 2 个平台 × 4 件——Linux
+// 多一件节点工具归档）+ 1 件通用离线说明包：说明包里只有 docs/，五个平台内容一致，
+// 所以只在汇总后的发布里留一份。
 export function releaseFileNames(version) {
   const names = [];
   for (const target of RELEASE_TARGETS) {

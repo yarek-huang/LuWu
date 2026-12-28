@@ -28,7 +28,22 @@
     linux-arm64/                仅在有对应节点时准备
 ```
 
-从 LuWu 仓库根目录构建与当前控制服务配套的节点工具。下面以 amd64 为例，arm64 目标同时替换目录名与 `GOARCH`。
+节点工具直接用同版本发布产物里的独立归档，不用自己装 Go：`luwu-node-<版本>-linux-amd64.tar.gz` 与 `luwu-node-<版本>-linux-arm64.tar.gz` 各对应一个节点架构。归档里只有两件平铺的文件：可执行的 `luwu-node` 与 `LICENSE`。在空目录里解开，把 `luwu-node` 放进对应架构的 `packages/` 目录，再写入它的摘要。
+
+```sh
+ver=0.2.0
+arch=amd64                      # arm64 节点换成 arm64，目录名与归档名同时换
+tar -tzf "luwu-node-$ver-linux-$arch.tar.gz"   # 先看一眼成员，应当只有 luwu-node 与 LICENSE
+mkdir -p unpack && tar -xzf "luwu-node-$ver-linux-$arch.tar.gz" -C unpack
+pkg=/srv/luwu-managed/packages/linux-$arch
+mkdir -p "$pkg"
+install -m 0755 unpack/luwu-node "$pkg/luwu-node"
+sha256sum "$pkg/luwu-node" | cut -d ' ' -f 1 > "$pkg/luwu-node.sha256"
+```
+
+解包前先核对 `SHA256SUMS`，并确认归档成员只有这两件、名字是平铺的相对路径——出现子目录、绝对路径或 `..` 就不要解包，也不要把归档直接解到 `packages/` 之外的目录。
+
+也可以从 LuWu 仓库根目录自行构建与当前控制服务配套的节点工具（下面以 amd64 为例，arm64 目标同时替换目录名与 `GOARCH`）：这样得到的二进制与发布归档里的那一份同源，只是没有版本归档可查。
 
 ```sh
 pkg=/srv/luwu-managed/packages/linux-amd64
