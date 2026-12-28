@@ -36,6 +36,15 @@ function IconBase(props: IconProps & { children: ReactNode }): JSX.Element {
   );
 }
 
+export function IconInfo(props: IconProps): JSX.Element {
+  return (
+    <IconBase {...props}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 11v5M12 8h.01" />
+    </IconBase>
+  );
+}
+
 export function IconInbox(props: IconProps): JSX.Element {
   return (
     <IconBase {...props}>

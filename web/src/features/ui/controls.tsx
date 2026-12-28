@@ -6,14 +6,22 @@
 // 界面上要能看出是哪一条被拒了。
 
 import {
+  Children,
+  cloneElement,
+  isValidElement,
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type ReactElement,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 
-import { IconCheck, IconCopy, IconDesktop, IconMoon, IconSun, IconX } from "./icons";
+import { IconCheck, IconCopy, IconDesktop, IconInfo, IconMoon, IconSun, IconX } from "./icons";
 
 /** describeError 把服务端错误信封变成一行中文，保留错误码。 */
 export function describeError(err: unknown): string {
@@ -25,21 +33,306 @@ export function describeError(err: unknown): string {
   return String(err);
 }
 
-export function Field(props: { label: string; hint?: string; children: ReactNode }): JSX.Element {
+// ------------------------------------------------------------ 字段帮助（#56）
+
+export type InfoExample = { label?: string; value: string };
+
+export type InfoContent =
+  | string
+  | {
+      summary: string;
+      constraints?: string[];
+      examples?: InfoExample[];
+    };
+
+type NormalizedInfo = { summary: string; constraints: string[]; examples: InfoExample[] };
+
+function normalizeInfo(info: InfoContent): NormalizedInfo {
+  if (typeof info === "string") return { summary: info, constraints: [], examples: [] };
+  return { summary: info.summary, constraints: info.constraints ?? [], examples: info.examples ?? [] };
+}
+
+const INFO_TIP_EVENT = "luwu:infotip-open";
+const INFO_TIP_GAP = 6;
+const INFO_TIP_VIEWPORT_MARGIN = 12;
+const INFO_TIP_MAX_WIDTH = 328;
+const INFO_TIP_MAX_HEIGHT = 360;
+
+/**
+ * InfoTip 是字段标题旁的 ⓘ 帮助按钮：点击展开说明浮层。
+ *
+ *   * 浮层通过 createPortal 挂到 document.body，position: fixed，按触发按钮的
+ *     视口矩形定位——不受抽屉 / 模态框的 overflow 裁剪，也不撑动字段布局；
+ *   * 同一页面互斥单开（window 事件 `luwu:infotip-open` 广播自己的 popover id）；
+ *   * 浮层内可自由停留、选中文字与点击示例旁的复制按钮（WCAG 1.4.13）；
+ *   * Escape 在 document 捕获阶段截停：只收起浮层，不会连带关掉底下的抽屉 / 模态框。
+ */
+export function InfoTip(props: { label: string; info: InfoContent; className?: string }): JSX.Element {
+  const { label, info, className } = props;
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState<{ top: number; left: number } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const popoverId = `infotip-${useId().replace(/:/g, "")}`;
+  const content = useMemo(() => normalizeInfo(info), [info]);
+
+  // 收到别的 InfoTip 打开广播就收起自己：页面上同时最多只开一个帮助浮层。
+  useEffect(() => {
+    const onOtherOpen = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== popoverId) setOpen(false);
+    };
+    window.addEventListener(INFO_TIP_EVENT, onOtherOpen);
+    return () => window.removeEventListener(INFO_TIP_EVENT, onOtherOpen);
+  }, [popoverId]);
+
+  // 自己打开时广播，让其它已打开的浮层让位。
+  useEffect(() => {
+    if (!open) return;
+    window.dispatchEvent(new CustomEvent(INFO_TIP_EVENT, { detail: popoverId }));
+  }, [open, popoverId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && triggerRef.current?.contains(target)) return;
+      if (target && popoverRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const target = event.target as HTMLElement | null;
+      if (target && typeof target.closest === "function" && target.closest(".terminal--writable")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      setOpen(false);
+      triggerRef.current?.focus();
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    // 捕获阶段：抢在 ModalDialog / Drawer 的冒泡阶段 Escape 监听之前截停。
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPosition(null);
+      return;
+    }
+    const place = () => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const vw = window.innerWidth || 1024;
+      const vh = window.innerHeight || 768;
+      const width = Math.min(INFO_TIP_MAX_WIDTH, Math.max(0, vw - INFO_TIP_VIEWPORT_MARGIN * 2));
+      let left = rect.left + rect.width / 2 - width / 2;
+      if (left + width > vw - INFO_TIP_VIEWPORT_MARGIN) left = vw - INFO_TIP_VIEWPORT_MARGIN - width;
+      if (left < INFO_TIP_VIEWPORT_MARGIN) left = INFO_TIP_VIEWPORT_MARGIN;
+
+      const node = popoverRef.current;
+      const measured = node ? node.offsetHeight : 0;
+      const height = measured > 0 ? Math.min(measured, INFO_TIP_MAX_HEIGHT) : 0;
+      const below = rect.bottom + INFO_TIP_GAP;
+      const above = rect.top - INFO_TIP_GAP;
+      const spaceBelow = vh - below - INFO_TIP_VIEWPORT_MARGIN;
+      const spaceAbove = above - INFO_TIP_VIEWPORT_MARGIN;
+      let top = below;
+      // 下方放不下且上方更宽裕：翻到按钮上方弹出。
+      if (height > 0 && spaceBelow < height && spaceAbove > spaceBelow) {
+        top = above - height;
+      }
+      if (height > 0) {
+        const maxTop = Math.max(INFO_TIP_VIEWPORT_MARGIN, vh - INFO_TIP_VIEWPORT_MARGIN - height);
+        if (top < INFO_TIP_VIEWPORT_MARGIN) top = INFO_TIP_VIEWPORT_MARGIN;
+        if (top > maxTop) top = maxTop;
+      }
+      setPosition((prev) => (prev && prev.top === top && prev.left === left ? prev : { top, left }));
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open]);
+
   return (
-    <label className="field">
-      <span className="field__label">{props.label}</span>
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={["info-tip__trigger", open ? "info-tip__trigger--open" : "", className ?? ""]
+          .join(" ")
+          .trim()}
+        aria-label={`${label}填写说明`}
+        aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
+        title={`查看「${label}」填写说明`}
+        onClick={(ev) => {
+          ev.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        <IconInfo size={13} />
+      </button>
+      {open &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            className="info-tip__popover"
+            role="region"
+            aria-label={`${label}填写说明`}
+            style={position ? { top: position.top, left: position.left } : { top: 0, left: 0, visibility: "hidden" }}
+            onMouseDown={(ev) => ev.stopPropagation()}
+          >
+            <div className="info-tip__head">
+              <span className="info-tip__title">{label}</span>
+            </div>
+            <p className="info-tip__summary">{content.summary}</p>
+            {content.constraints.length > 0 && (
+              <ul className="info-tip__constraints">
+                {content.constraints.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            )}
+            {content.examples.length > 0 && (
+              <div className="info-tip__examples">
+                <span className="info-tip__sublabel">填写示例</span>
+                {content.examples.map((example, index) => (
+                  <div className="info-tip__example" key={`${example.value}-${index}`}>
+                    {example.label && <span className="info-tip__example-label">{example.label}</span>}
+                    <code className="info-tip__code">{example.value}</code>
+                    <CopyButton
+                      value={example.value}
+                      label={`复制示例 ${example.label ? `${example.label} ` : ""}${example.value}`}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+export function Field(props: {
+  label: string;
+  hint?: string;
+  info?: InfoContent;
+  children: ReactNode;
+}): JSX.Element {
+  const uid = useId().replace(/:/g, "");
+  const hintId = `field-hint-${uid}`;
+
+  if (props.info === undefined) {
+    return (
+      <label className="field">
+        <span className="field__label">{props.label}</span>
+        {props.children}
+        {props.hint && <span className="field__hint">{props.hint}</span>}
+      </label>
+    );
+  }
+
+  // 带 InfoTip 的字段：HTML5 的 <label> 会把第一个可标记子元素（<button>）当成关联
+  // 控件，所以不能在 <label> 里同时放 ⓘ 按钮和输入框。这里改用 htmlFor / id 绑定，
+  // 把 id 注入到唯一的子控件上，保持「点标签聚焦输入框」与 getByLabelText 精确命中。
+  const items = Children.toArray(props.children);
+  const only =
+    items.length === 1 && isValidElement(items[0]) ? (items[0] as ReactElement<Record<string, unknown>>) : null;
+
+  if (only) {
+    const ownId = typeof only.props.id === "string" && only.props.id !== "" ? only.props.id : undefined;
+    const controlId = ownId ?? `field-${uid}`;
+    const describedBy = only.props["aria-describedby"];
+    const extra = props.hint && describedBy === undefined ? { "aria-describedby": hintId } : {};
+    return (
+      <div className="field">
+        <div className="field__head">
+          <label className="field__label" htmlFor={controlId}>
+            {props.label}
+          </label>
+          <InfoTip label={props.label} info={props.info} />
+        </div>
+        {cloneElement(only, { id: controlId, ...extra })}
+        {props.hint && (
+          <span id={hintId} className="field__hint">
+            {props.hint}
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="field">
+      <div className="field__head">
+        <span className="field__label">{props.label}</span>
+        <InfoTip label={props.label} info={props.info} />
+      </div>
       {props.children}
-      {props.hint && <span className="field__hint">{props.hint}</span>}
-    </label>
+      {props.hint && (
+        <span id={hintId} className="field__hint">
+          {props.hint}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** CheckField 是带 InfoTip 的复选框行：点 ⓘ 只开说明，不会顺带切换勾选态。 */
+export function CheckField(props: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  info?: InfoContent;
+  disabled?: boolean;
+  ariaLabel?: string;
+}): JSX.Element {
+  const id = `check-${useId().replace(/:/g, "")}`;
+  return (
+    <div className="field field--check">
+      <input
+        id={id}
+        type="checkbox"
+        checked={props.checked}
+        disabled={props.disabled}
+        aria-label={props.ariaLabel}
+        onChange={(ev) => props.onChange(ev.target.checked)}
+      />
+      <label className="field__label" htmlFor={id}>
+        {props.label}
+      </label>
+      {props.info && <InfoTip label={props.label} info={props.info} />}
+    </div>
   );
 }
 
 export function TextInput(
   props: React.InputHTMLAttributes<HTMLInputElement> & { mono?: boolean },
 ): JSX.Element {
-  const { mono, className, ...rest } = props;
-  return <input {...rest} className={["input", mono ? "mono" : "", className ?? ""].join(" ").trim()} />;
+  const { mono, className, spellCheck, autoCorrect, autoCapitalize, ...rest } = props;
+  // 等宽输入框填的是 ID / 路径 / 口令这类机器值：未显式指定时关掉拼写纠错与自动大写。
+  return (
+    <input
+      {...rest}
+      spellCheck={spellCheck ?? (mono ? false : undefined)}
+      autoCorrect={autoCorrect ?? (mono ? "off" : undefined)}
+      autoCapitalize={autoCapitalize ?? (mono ? "none" : undefined)}
+      className={["input", mono ? "mono" : "", className ?? ""].join(" ").trim()}
+    />
+  );
 }
 
 export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>): JSX.Element {
@@ -623,8 +916,17 @@ export function BlockResolveDialog(props: {
               );
             })}
           </div>
-          <label className="field">
-            <span className="field__label">解除原因</span>
+          <Field
+            label="解除原因"
+            info={{
+              summary:
+                "说明人工完成了什么处置使该终端不再等待；解除后移出待处理，后续若再次阻塞会记为新一次发生。",
+              examples: [
+                { label: "权限放行", value: "已在终端里确认" },
+                { label: "配置补齐", value: "已补充权限并继续运行" },
+              ],
+            }}
+          >
             <TextInput
               aria-label="解除阻塞原因"
               className="input--block"
@@ -632,7 +934,7 @@ export function BlockResolveDialog(props: {
               placeholder="例如：已在终端里确认"
               onChange={(ev) => setReason(ev.target.value)}
             />
-          </label>
+          </Field>
           <Alert message={props.error} />
         </>
       )}

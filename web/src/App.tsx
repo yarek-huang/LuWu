@@ -26,6 +26,7 @@ import { TerminalsPage } from "./features/terminals/TerminalsPage";
 import {
   Alert,
   Field,
+  InfoTip,
   ModalDialog,
   TextInput,
   ThemeSwitcher,
@@ -676,9 +677,21 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
                 void loginWithPassword(password);
               }}
             >
-              <label className="label" htmlFor="admin-password">
-                管理员口令
-              </label>
+              <div className="auth-form__label-row">
+                <label className="label" htmlFor="admin-password">
+                  管理员口令
+                </label>
+                <InfoTip
+                  label="管理员口令"
+                  info={{
+                    summary: "控制服务启用口令登录后的本机管理员密码，换取本端独立的 HttpOnly 会话。",
+                    constraints: [
+                      "口令只在本次表单提交中发送，不写入页面存储。",
+                      "连续尝试过多会被暂时限流，此时可改用下方一次性凭据登录。",
+                    ],
+                  }}
+                />
+              </div>
               <div className="auth-form__row">
                 <input
                   id="admin-password"
@@ -714,9 +727,22 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
               void bootstrap(credential.trim());
             }}
           >
-            <label className="label" htmlFor="bootstrap">
-              一次性引导凭据
-            </label>
+            <div className="auth-form__label-row">
+              <label className="label" htmlFor="bootstrap">
+                一次性引导凭据
+              </label>
+              <InfoTip
+                label="一次性引导凭据"
+                info={{
+                  summary:
+                    "在控制服务主机签发的一次性引导凭据，或从已登录的另一端「生成配对凭据」取得；单次兑换即作废，不会写入本地存储。",
+                  constraints: [
+                    "每串凭据只能兑换一次，重复使用会被拒绝。",
+                    "凭据只随本次请求正文提交，不进地址栏、链接或本地存储。",
+                  ],
+                }}
+              />
+            </div>
             <div className="auth-form__row">
               <input
                 id="bootstrap"
@@ -1141,7 +1167,17 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             void submitQuickCreate();
           }}
         >
-          <Field label="项目名">
+          <Field
+            label="项目名"
+            info={{
+              summary: "项目在控制服务里的显示名称，用于侧栏项目切换器、命令面板搜索与所有项目内页面。",
+              constraints: ["名称不能为空；创建成功后会自动切为当前项目。"],
+              examples: [
+                { label: "英文示例", value: "UAV Platform" },
+                { label: "中文示例", value: "LuWu 控制面" },
+              ],
+            }}
+          >
             <TextInput
               aria-label="项目名"
               value={quickProjectName}

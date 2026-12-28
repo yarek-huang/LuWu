@@ -551,6 +551,18 @@ svg {
   color: var(--text-secondary);
 }
 
+/* 登录表单的字段标题行：标签 + ⓘ 帮助按钮水平对齐，保持原有 label 关联。 */
+.auth-form__label-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.auth-form__label-row .label {
+  margin-bottom: 0;
+}
+
 .auth-form__row {
   display: flex;
   align-items: stretch;
@@ -650,6 +662,7 @@ svg {
   gap: 12px;
   padding: 16px 18px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   font-size: 13px;
 }
 
@@ -979,6 +992,7 @@ svg {
 
 .button:active:not([disabled]) {
   background: var(--surface-card);
+  box-shadow: inset 0 1px 2px rgba(8, 12, 22, 0.16);
 }
 
 .button--primary {
@@ -993,8 +1007,9 @@ svg {
 }
 
 .button--primary:active:not([disabled]) {
-  background: var(--fact-action);
-  border-color: var(--fact-action);
+  background: var(--fact-action-hover);
+  border-color: var(--fact-action-hover);
+  box-shadow: inset 0 1px 3px rgba(8, 12, 22, 0.24);
 }
 
 .button--quiet {
@@ -1018,6 +1033,12 @@ svg {
 .button--danger:hover:not([disabled]) {
   background: var(--fact-blocked-hover);
   border-color: var(--fact-blocked-hover);
+}
+
+.button--danger:active:not([disabled]) {
+  background: var(--fact-blocked-hover);
+  border-color: var(--fact-blocked-hover);
+  box-shadow: inset 0 1px 3px rgba(8, 12, 22, 0.24);
 }
 
 .button--sm {
@@ -1118,9 +1139,144 @@ select.input {
   color: var(--text-muted);
 }
 
+.field__head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .field__hint {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+/* ---------------------------------------------- 字段帮助（InfoTip，Issue #56） */
+
+/* 触发按钮：常驻透明边框，hover / 展开只换颜色、不改盒模型，零尺寸抖动。 */
+.info-tip__trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: color 120ms linear, background-color 120ms linear, border-color 120ms linear;
+}
+
+.info-tip__trigger:hover,
+.info-tip__trigger:focus-visible,
+.info-tip__trigger--open,
+.info-tip__trigger[aria-expanded="true"] {
+  color: var(--fact-action);
+  background: var(--fact-action-soft);
+  border-color: var(--fact-action);
+}
+
+/* 浮层：挂在 document.body 的 fixed 定位层，脱离抽屉 / 模态框的 overflow 裁剪。 */
+.info-tip__popover {
+  position: fixed;
+  z-index: 140;
+  width: min(328px, calc(100vw - 24px));
+  max-height: min(360px, calc(100vh - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 12px 32px rgba(8, 12, 22, 0.24);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+[data-theme="dark"] .info-tip__popover {
+  border-color: var(--border-strong);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(148, 163, 184, 0.14);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .info-tip__popover {
+    border-color: var(--border-strong);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(148, 163, 184, 0.14);
+  }
+}
+
+.info-tip__head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.info-tip__title {
+  font-weight: 650;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.info-tip__summary {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+}
+
+.info-tip__constraints {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.info-tip__constraints li + li {
+  margin-top: 2px;
+}
+
+.info-tip__examples {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.info-tip__sublabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.info-tip__example {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--surface-muted);
+}
+
+.info-tip__example-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex: none;
+}
+
+.info-tip__code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  flex: 1 1 auto;
 }
 
 /* --------------------------------------------------------------- 状态刻度 */
@@ -2151,6 +2307,7 @@ select.input {
   gap: 2px;
   padding: 6px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
 }
 
@@ -2365,6 +2522,7 @@ select.input {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .triage-panel__resolve {
@@ -2614,6 +2772,11 @@ select.input {
     min-height: 44px;
   }
 
+  .info-tip__trigger {
+    width: 28px;
+    height: 28px;
+  }
+
   .modal-backdrop {
     padding: 12px;
   }
@@ -2647,6 +2810,7 @@ select.input {
   .terminal__button,
   .row--selectable,
   .copy-btn,
+  .info-tip__trigger,
   .breadcrumbs__back,
   .cmdk-trigger,
   .entity-chip--interactive {

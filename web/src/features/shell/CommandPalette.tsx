@@ -338,6 +338,8 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
   });
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    // 中文输入法合成期间的 Enter / 方向键属于候选词选择，不能误触发命令跳转。
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (filtered.length === 0) return;

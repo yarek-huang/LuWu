@@ -8,26 +8,42 @@ import { useState } from "react";
 
 import {
   BlockResolveDialog,
+  CheckField,
   ConfirmDialog,
   CopyButton,
   Drawer,
   EntityChip,
+  Field,
+  InfoTip,
   ModalDialog,
   RESOLVE_REASON_CHIPS,
   SegmentedTabs,
+  TextInput,
   ThemeSwitcher,
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
   useTheme,
   type ThemeMode,
 } from "./controls";
-import { IconInbox, IconX } from "./icons";
+import { IconInbox, IconInfo, IconX } from "./icons";
 
 afterEach(() => {
   delete document.documentElement.dataset.theme;
   window.localStorage.clear();
   vi.restoreAllMocks();
 });
+
+/** withNavigatorClipboard 临时替换 navigator.clipboard，结束后还原。 */
+function withNavigatorClipboard<T>(value: unknown, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    return run();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  }
+}
 
 function ModalHarness(props: { onClose?: () => void }): JSX.Element {
   const [open, setOpen] = useState(false);
@@ -608,5 +624,271 @@ describe("整行可点列表原语", () => {
 
     fireEvent.keyDown(rowC, { key: "ArrowUp" });
     expect(document.activeElement).toBe(rowB);
+  });
+});
+
+describe("InfoTip 全局帮助浮层（#56）", () => {
+  it("点击 ⓘ 展开浮层并展示摘要、约束与示例；示例旁复制按钮写入剪贴板", () => {
+    const writeText = vi.fn(async () => undefined);
+    withNavigatorClipboard({ writeText }, () => {
+      render(
+        <InfoTip
+          label="项目名"
+          info={{
+            summary: "项目的显示名称。",
+            constraints: ["不能为空", "最长 64 个字符"],
+            examples: [
+              { label: "英文", value: "UAV Platform" },
+              { label: "中文", value: "LuWu 控制面" },
+            ],
+          }}
+        />,
+      );
+      const trigger = screen.getByRole("button", { name: "项目名填写说明" });
+      expect(trigger.className).toContain("info-tip__trigger");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(trigger.getAttribute("title")).toBe("查看「项目名」填写说明");
+      expect(trigger.getAttribute("aria-controls")).toBeNull();
+      expect(screen.queryByRole("region", { name: "项目名填写说明" })).toBeNull();
+      // 浮层挂在 document.body 的 Portal 里，不嵌在字段标签中。
+      expect(document.querySelector(".info-tip__popover")).toBeNull();
+
+      fireEvent.click(trigger);
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      const popover = screen.getByRole("region", { name: "项目名填写说明" });
+      expect(popover.className).toContain("info-tip__popover");
+      expect(popover.parentElement).toBe(document.body);
+      expect(trigger.getAttribute("aria-controls")).toBe(popover.id);
+      expect(within(popover).getByText("项目的显示名称。")).toBeTruthy();
+      expect(within(popover).getByText("不能为空")).toBeTruthy();
+      expect(within(popover).getByText("最长 64 个字符")).toBeTruthy();
+      expect(within(popover).getByText("UAV Platform")).toBeTruthy();
+      expect(within(popover).getByText("LuWu 控制面")).toBeTruthy();
+
+      fireEvent.click(within(popover).getByRole("button", { name: "复制示例 英文 UAV Platform" }));
+      expect(writeText).toHaveBeenCalledWith("UAV Platform");
+      // 复制按钮的点击不会冒泡成「点外部关闭」，浮层仍在。
+      expect(screen.getByRole("region", { name: "项目名填写说明" })).toBeTruthy();
+
+      // 再点触发按钮收起。
+      fireEvent.click(trigger);
+      expect(screen.queryByRole("region", { name: "项目名填写说明" })).toBeNull();
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    });
+  });
+
+  it("互斥单开：打开第二个 InfoTip 自动收起第一个；点外部区域关闭", () => {
+    render(
+      <div>
+        <span data-testid="outside">外部区域</span>
+        <InfoTip label="甲" info="甲说明" />
+        <InfoTip label="乙" info={{ summary: "乙说明" }} />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "甲填写说明" }));
+    expect(screen.getByRole("region", { name: "甲填写说明" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "乙填写说明" }));
+    expect(screen.queryByRole("region", { name: "甲填写说明" })).toBeNull();
+    expect(screen.getByRole("region", { name: "乙填写说明" })).toBeTruthy();
+
+    // 在浮层内部按下鼠标不关闭。
+    fireEvent.mouseDown(screen.getByRole("region", { name: "乙填写说明" }));
+    expect(screen.getByRole("region", { name: "乙填写说明" })).toBeTruthy();
+
+    fireEvent.mouseDown(screen.getByTestId("outside"));
+    expect(screen.queryByRole("region", { name: "乙填写说明" })).toBeNull();
+    expect(screen.getByRole("button", { name: "乙填写说明" }).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("在 Drawer 内打开 InfoTip：第一次 Escape 只关浮层并把焦点还给 ⓘ，第二次才关抽屉", () => {
+    const onClose = vi.fn();
+    render(
+      <Drawer open title="节点详情" onClose={onClose}>
+        <Field label="节点名" info="节点在列表里的显示名。">
+          <TextInput />
+        </Field>
+      </Drawer>,
+    );
+    const trigger = screen.getByRole("button", { name: "节点名填写说明" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("region", { name: "节点名填写说明" })).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "节点名填写说明" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "节点详情" })).toBeTruthy();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("在 ModalDialog 内打开 InfoTip：第一次 Escape 只关浮层，第二次才关模态框", () => {
+    const onClose = vi.fn();
+    render(
+      <ModalDialog open title="解除阻塞" onClose={onClose}>
+        <Field label="原因" info={{ summary: "说明这件事为什么不阻塞了。" }}>
+          <TextInput />
+        </Field>
+      </ModalDialog>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "原因填写说明" }));
+    expect(screen.getByRole("region", { name: "原因填写说明" })).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "原因填写说明" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "解除阻塞" })).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("可写终端里的 Escape 仍归终端程序：不关浮层也不拦截按键", () => {
+    render(
+      <div>
+        <InfoTip label="命令" info="说明文字" />
+        <div className="terminal terminal--writable" tabIndex={-1} data-testid="term" />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "命令填写说明" }));
+    expect(screen.getByRole("region", { name: "命令填写说明" })).toBeTruthy();
+    const term = screen.getByTestId("term");
+    expect(fireEvent.keyDown(term, { key: "Escape" })).toBe(true);
+    expect(screen.getByRole("region", { name: "命令填写说明" })).toBeTruthy();
+  });
+});
+
+describe("Field / CheckField / TextInput（#56）", () => {
+  it("带 info 的 Field：getByLabelText 命中输入框而非 ⓘ 按钮，hint 通过 aria-describedby 关联", () => {
+    render(
+      <Field label="项目名" hint="最多 64 个字符" info={{ summary: "项目显示名" }}>
+        <TextInput defaultValue="LuWu" />
+      </Field>,
+    );
+    const input = screen.getByLabelText("项目名") as HTMLInputElement;
+    expect(input.tagName).toBe("INPUT");
+    expect(input.value).toBe("LuWu");
+
+    const hint = screen.getByText("最多 64 个字符");
+    expect(input.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(hint.className).toBe("field__hint");
+
+    // label 用 htmlFor 指向输入框 id，且标签内不再嵌套 ⓘ 按钮。
+    const label = screen.getByText("项目名", { selector: "label" });
+    expect(label.getAttribute("for")).toBe(input.id);
+    expect(label.querySelector("button")).toBeNull();
+    expect(label.closest(".field__head")).toBeTruthy();
+
+    const trigger = screen.getByRole("button", { name: "项目名填写说明" });
+    expect(trigger.closest("label")).toBeNull();
+    fireEvent.click(trigger);
+    expect(screen.getByRole("region", { name: "项目名填写说明" }).textContent).toContain("项目显示名");
+  });
+
+  it("保留子控件已有的 id 与 aria-describedby，不覆盖", () => {
+    render(
+      <Field label="项目名" hint="提示文字" info="说明文字">
+        <TextInput id="custom-id" aria-describedby="other-desc" />
+      </Field>,
+    );
+    const input = screen.getByLabelText("项目名");
+    expect(input.id).toBe("custom-id");
+    expect(input.getAttribute("aria-describedby")).toBe("other-desc");
+    expect(screen.getByText("提示文字").className).toBe("field__hint");
+  });
+
+  it("children 不是单一元素时也能安全渲染字段头与帮助按钮", () => {
+    render(
+      <Field label="组合字段" info="组合说明">
+        <TextInput aria-label="甲输入" />
+        <TextInput aria-label="乙输入" />
+      </Field>,
+    );
+    expect(screen.getByText("组合字段", { selector: "span.field__label" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "组合字段填写说明" }));
+    expect(screen.getByRole("region", { name: "组合字段填写说明" }).textContent).toContain("组合说明");
+  });
+
+  it("CheckField：点 ⓘ 打开说明但不切换勾选态；点复选框本身切换并回调", () => {
+    const onChange = vi.fn();
+    function Harness(): JSX.Element {
+      const [checked, setChecked] = useState(false);
+      return (
+        <CheckField
+          label="仅在当前工作区生效"
+          checked={checked}
+          onChange={(next) => {
+            setChecked(next);
+            onChange(next);
+          }}
+          info={{ summary: "勾选后只影响当前工作区。", constraints: ["可随时取消"] }}
+        />
+      );
+    }
+    render(<Harness />);
+    const box = screen.getByRole("checkbox") as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(screen.getByLabelText("仅在当前工作区生效")).toBe(box);
+
+    fireEvent.click(screen.getByRole("button", { name: "仅在当前工作区生效填写说明" }));
+    const popover = screen.getByRole("region", { name: "仅在当前工作区生效填写说明" });
+    expect(within(popover).getByText("勾选后只影响当前工作区。")).toBeTruthy();
+    expect(box.checked).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.click(box);
+    expect(box.checked).toBe(true);
+    expect(onChange).toHaveBeenCalledWith(true);
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("TextInput 在 mono 下默认关闭拼写纠错、自动更正与自动大写；显式传参与非 mono 不受影响", () => {
+    const { rerender } = render(<TextInput mono aria-label="仓库 ID" defaultValue="repo-1" />);
+    const monoInput = screen.getByLabelText("仓库 ID");
+    expect(monoInput.className).toContain("mono");
+    expect(monoInput.getAttribute("spellcheck")).toBe("false");
+    expect(monoInput.getAttribute("autocorrect")).toBe("off");
+    expect(monoInput.getAttribute("autocapitalize")).toBe("none");
+
+    rerender(<TextInput mono aria-label="仓库 ID" spellCheck autoCapitalize="sentences" />);
+    const overridden = screen.getByLabelText("仓库 ID");
+    expect(overridden.getAttribute("spellcheck")).toBe("true");
+    expect(overridden.getAttribute("autocapitalize")).toBe("sentences");
+    expect(overridden.getAttribute("autocorrect")).toBe("off");
+
+    rerender(<TextInput aria-label="仓库 ID" />);
+    const plain = screen.getByLabelText("仓库 ID");
+    expect(plain.getAttribute("spellcheck")).toBeNull();
+    expect(plain.getAttribute("autocorrect")).toBeNull();
+    expect(plain.getAttribute("autocapitalize")).toBeNull();
+  });
+});
+
+describe("IconInfo（#56）", () => {
+  it("是 1.5px 统一描边的内联 SVG，默认对读屏隐藏", () => {
+    const { container } = render(<IconInfo data-testid="info" />);
+    const icon = screen.getByTestId("info");
+    expect(icon.tagName.toLowerCase()).toBe("svg");
+    expect(icon.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(icon.getAttribute("stroke-width")).toBe("1.5");
+    expect(icon.getAttribute("aria-hidden")).toBe("true");
+    expect(container.querySelectorAll("circle").length).toBe(1);
+    expect(container.querySelectorAll("path").length).toBe(1);
+  });
+});
+
+describe("BlockResolveDialog 的解除原因说明（#56）", () => {
+  it("解除原因挂了 InfoTip，原有 aria-label 仍精确命中输入框", () => {
+    render(<BlockResolveDialog open onClose={() => undefined} onConfirm={() => undefined} />);
+    const reason = screen.getByLabelText("解除阻塞原因") as HTMLInputElement;
+    expect(reason.tagName).toBe("INPUT");
+
+    fireEvent.click(screen.getByRole("button", { name: "解除原因填写说明" }));
+    const popover = screen.getByRole("region", { name: "解除原因填写说明" });
+    expect(within(popover).getByText("说明人工完成了什么处置使该终端不再等待；解除后移出待处理，后续若再次阻塞会记为新一次发生。")).toBeTruthy();
+    expect(within(popover).getByText("已在终端里确认")).toBeTruthy();
+    expect(within(popover).getByText("已补充权限并继续运行")).toBeTruthy();
   });
 });

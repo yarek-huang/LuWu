@@ -686,4 +686,44 @@ describe("⌘K 命令面板（#52）", () => {
       term.remove();
     }
   });
+
+  it("输入法合成期间按 Enter / ArrowDown 不误触发命令跳转与高亮切换（#56）", async () => {
+    const client = paletteClient();
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "打开命令面板" })).toBeTruthy());
+
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = within(dialog).getByLabelText("搜索与命令");
+    fireEvent.change(input, { target: { value: "节点" } });
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /去节点/ })).toBeTruthy());
+
+    // 拼音合成中敲回车：不跳转、面板保持打开，也不写入地址栏。
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+    expect(window.location.search).not.toContain("view=nodes");
+
+    // 旧浏览器 / 部分输入法只上报 keyCode 229。
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+    expect(window.location.search).not.toContain("view=nodes");
+
+    // 合成期间方向键也不移动高亮。
+    fireEvent.change(input, { target: { value: "切换主题" } });
+    await waitFor(() => expect(within(dialog).getAllByRole("option").length).toBeGreaterThan(1));
+    const options = () => within(dialog).getAllByRole("option");
+    const firstOption = options()[0] as HTMLElement;
+    expect(firstOption.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(input, { key: "ArrowDown", isComposing: true });
+    expect(firstOption.getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect((options()[1] as HTMLElement).getAttribute("aria-selected")).toBe("true");
+
+    // 合成结束后 Enter 正常执行。
+    fireEvent.change(input, { target: { value: "节点" } });
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /去节点/ })).toBeTruthy());
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+  });
 });

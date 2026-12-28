@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import type { LuWuClient, PairingCredential } from "../../api/client";
-import { Alert, ModalDialog, TextInput } from "../ui/controls";
+import { Alert, Field, InfoTip, ModalDialog, TextInput, type InfoContent } from "../ui/controls";
 import { IconCopy, IconKey, IconLock, IconSignOut } from "../ui/icons";
 
 type PairingState =
@@ -23,6 +23,26 @@ type PairingState =
   | { name: "failed"; message: string };
 
 const MIN_PASSWORD_LENGTH = 10;
+
+const CURRENT_PASSWORD_INFO: InfoContent = {
+  summary: "本端当前正在使用的管理员口令；修改或清除口令前先由服务端核对它来确认身份。",
+  constraints: ["只随本次请求正文提交，不写入页面存储。"],
+};
+
+const NEW_PASSWORD_INFO: InfoContent = {
+  summary: "设置为本端管理员登录的新口令；保存成功后输入框立即清空。",
+  constraints: ["至少 10 个字符", "仅在提交前停留于当前表单，不写入 localStorage"],
+};
+
+const CONFIRM_PASSWORD_INFO: InfoContent = {
+  summary: "再输入一次新口令，必须与上方输入完全一致，避免输错后无法登录。",
+};
+
+const PAIRING_CREDENTIAL_INFO: InfoContent = {
+  summary:
+    "签发给另一端换取会话的一次性配对凭据：单次兑换即作废，超时自动失效；退出签发端会立即联动废止未使用的配对凭据。",
+  constraints: ["服务端只存摘要、不保存明文，关闭本弹窗后无法再次查看。"],
+};
 
 function errorMessageOf(err: unknown, fallback: string): string {
   const failure = err as { error?: { message?: string } };
@@ -334,8 +354,7 @@ export function SessionControls(props: {
       >
         {enabled ? (
           <>
-            <label className="field">
-              <span className="field__label">当前口令</span>
+            <Field label="当前口令" info={CURRENT_PASSWORD_INFO}>
               <TextInput
                 id="password-current"
                 type="password"
@@ -343,9 +362,8 @@ export function SessionControls(props: {
                 value={currentPassword}
                 onChange={(ev) => setCurrentPassword(ev.target.value)}
               />
-            </label>
-            <label className="field">
-              <span className="field__label">新口令</span>
+            </Field>
+            <Field label="新口令" info={NEW_PASSWORD_INFO}>
               <TextInput
                 id="password-new"
                 type="password"
@@ -354,9 +372,8 @@ export function SessionControls(props: {
                 value={newPassword}
                 onChange={(ev) => setNewPassword(ev.target.value)}
               />
-            </label>
-            <label className="field">
-              <span className="field__label">确认新口令</span>
+            </Field>
+            <Field label="确认新口令" info={CONFIRM_PASSWORD_INFO}>
               <TextInput
                 id="password-confirm"
                 type="password"
@@ -364,12 +381,11 @@ export function SessionControls(props: {
                 value={confirmPassword}
                 onChange={(ev) => setConfirmPassword(ev.target.value)}
               />
-            </label>
+            </Field>
           </>
         ) : (
           <>
-            <label className="field">
-              <span className="field__label">新口令</span>
+            <Field label="新口令" info={NEW_PASSWORD_INFO}>
               <TextInput
                 id="password-new"
                 type="password"
@@ -378,9 +394,8 @@ export function SessionControls(props: {
                 value={newPassword}
                 onChange={(ev) => setNewPassword(ev.target.value)}
               />
-            </label>
-            <label className="field">
-              <span className="field__label">确认新口令</span>
+            </Field>
+            <Field label="确认新口令" info={CONFIRM_PASSWORD_INFO}>
               <TextInput
                 id="password-confirm"
                 type="password"
@@ -388,7 +403,7 @@ export function SessionControls(props: {
                 value={confirmPassword}
                 onChange={(ev) => setConfirmPassword(ev.target.value)}
               />
-            </label>
+            </Field>
           </>
         )}
         {passwordError && <Alert message={passwordError} />}
@@ -421,13 +436,19 @@ export function SessionControls(props: {
               把下面这串凭据交给你要接入的另一端（粘贴到它的引导框里）。它只能用一次，
               {new Date(pairing.credential.expires_at).toLocaleTimeString("zh-CN")} 失效；退出本端会让它立即作废。
             </p>
-            <input
-              className="input input--block mono"
-              aria-label="一次性配对凭据"
-              readOnly
-              value={pairing.credential.credential}
-              onFocus={(ev) => ev.currentTarget.select()}
-            />
+            <div className="field">
+              <div className="field__head">
+                <span className="field__label">一次性配对凭据</span>
+                <InfoTip label="一次性配对凭据" info={PAIRING_CREDENTIAL_INFO} />
+              </div>
+              <input
+                className="input input--block mono"
+                aria-label="一次性配对凭据"
+                readOnly
+                value={pairing.credential.credential}
+                onFocus={(ev) => ev.currentTarget.select()}
+              />
+            </div>
             {copied && <p className="modal__hint">已复制到剪贴板。</p>}
           </>
         )}

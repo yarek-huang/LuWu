@@ -104,6 +104,23 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
   块级铺满用 `.input--block`。
 - 键盘焦点：全局 `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }`。
 - 动效：`@media (prefers-reduced-motion: reduce)` 下禁用非必要过渡。
+- `.button:active:not(:disabled)` 只加内阴影（不改变宽高与边框厚度），`prefers-reduced-motion` 下无过渡。
+- 等宽输入控件（`<TextInput mono>`）默认 `spellCheck={false}`、`autoCorrect="off"`、`autoCapitalize="none"`（调用方显式传值优先），避免 ID / 路径 / 口令被拼写纠错或自动大写改写。
+
+### 5.1 字段说明原语 `<InfoTip>` / `<Field info>` / `<CheckField>`（#56）
+
+| 组件 / 类 | 约定 |
+| --- | --- |
+| `IconInfo` | 1.5px 描边内联 SVG（圆环 + `i`），复用于所有字段帮助入口；无外链、无 Emoji。 |
+| `InfoTip` | 字段标题旁的 ⓘ 按钮（`aria-label="<字段>填写说明"`、`aria-expanded`、`aria-controls`）。点击展开 `.info-tip__popover`：通过 `createPortal` 挂到 `document.body`，`position: fixed`、`z-index: 140`，按触发按钮的视口矩形定位并留 12px 边距，底部空间不足且上方宽裕时翻到按钮上方——不被抽屉 / 模态框的 `overflow` 裁剪，也不撑动字段布局。 |
+| `InfoContent` | `string`（仅摘要）或 `{ summary; constraints?: string[]; examples?: InfoExample[] }`；浮层内依次渲染 `.info-tip__title` / `.info-tip__summary` / `.info-tip__constraints` / `.info-tip__examples`，每个示例旁带 `CopyButton` 一键复制。 |
+| 互斥单开 | 打开时派发 `window` 事件 `luwu:infotip-open`（detail 为浮层 id），其它已打开的 `InfoTip` 收到后自动收起——页面上同时最多一个帮助浮层。 |
+| 关闭与非裁剪 | 点触发按钮或浮层以外的区域（`mousedown`）关闭；鼠标移入浮层不关闭、可选中文字与点击复制（WCAG 1.4.13）；`Escape` 在 `document` **捕获阶段** 截停（`preventDefault` + `stopPropagation` + `stopImmediatePropagation`）并只收起浮层、把焦点还给 ⓘ——底下的 `Drawer` / `ModalDialog` 不会被误关；`.terminal--writable` 内的 `Escape` 永远属于终端程序。 |
+| `<Field label info>` | **严禁在 `<label>` 内同时放 `<button>`（ⓘ）和 `<input>`**（HTML5 `<label>` 会把首个可标记子元素当成关联控件，破坏点击标签聚焦与 `getByLabelText`）。带 `info` 时改用 `<div class="field">` + `.field__head`（`<label htmlFor={controlId}>` + `InfoTip`），用 `useId()` 或子控件已有 `id` 生成 `controlId` 并通过 `cloneElement` 注入，`hint` 经 `aria-describedby` 指向 `.field__hint`；未传 `info` 时保持原有 `<label class="field">` 结构零变化。 |
+| `<CheckField>` | 带 `InfoTip` 的复选框行：`<input type="checkbox" id>` 与 `<label class="field__label" htmlFor>` 绑定，ⓘ 并列渲染在旁——点 ⓘ 只开说明，不切换勾选态。 |
+| 浮层对比度 | 亮色：`--surface-elevated` `#FFFFFF` 上 `--text-primary` / `--text-secondary`；暗色：`--surface-elevated` `#27344D` 上 `#F8FAFC` / `#CBD5E1`，文本对比度均 ≥ 4.5:1；暗色下阴影更深并补一圈细描边。 |
+| `.field__head` | `display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;`，让字段标题与 ⓘ 紧凑水平对齐。 |
+| `.info-tip__trigger` | `18×18` 圆形透明按钮、边框常驻（透明）——hover / `:focus-visible` / 展开态只换 `color` / `background` / `border-color`，零尺寸抖动；`<= 768px` 热区扩至 `28×28`。 |
 
 ## 6. 布局与通用类（供全局与 #50 / #51 复用）
 
@@ -111,8 +128,9 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | --- | --- |
 | `.app-shell` | 左侧固定 220px 侧边栏 + 右侧主工作区（`.topbar` + `.workspace-content`，最大 1440px）。`<= 860px` 折叠为顶部横向导航。 |
 | `.auth-shell` / `.auth-card` | 未登录的居中登录工作台卡片（管理员口令主表单 + 分隔线 + 一次性引导/配对凭据）。 |
-| `.modal-backdrop` / `.modal` | 居中模态框：`.modal__head`、`.modal__body`、`.modal__foot`。`ModalDialog` 组件封装。 |
+| `.modal-backdrop` / `.modal` | 居中模态框：`.modal__head`、`.modal__body`、`.modal__foot`。`ModalDialog` 组件封装；`.modal__body` / `.drawer__body` / `.cmdk__list` / `.triage-panel__body` 带 `overscroll-behavior: contain`，内部滚到底不链式滚动背后主页面。 |
 | `.drawer-backdrop` / `.drawer` / `.drawer--lg` | 右侧滑出抽屉：`.drawer__head`、`.drawer__body`、`.drawer__foot`。`Drawer` 组件封装。 |
+| `.field__head` / `.info-tip__trigger` / `.info-tip__popover` | 字段帮助原语（#56，详见 5.1）：标题行、ⓘ 触发按钮与视口浮层。 |
 | `.master-detail` | 左列表栏（`340px`）+ 右详情区（`minmax(0, 1fr)`）；`<= 960px` 单列。 |
 | `.stepper` | 水平步骤条（`.stepper__item`、`.stepper__index`、`.stepper__label`）。 |
 | `.segmented-tabs` | 分段页签（`.segmented-tabs__tab`、`.segmented-tabs__count`）。`SegmentedTabs` 组件封装。 |
@@ -152,7 +170,7 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 - `event.target` 位于 `input / textarea / select / [contenteditable="true"]` 内时，不拦截 `Ctrl+K` 与 `Ctrl+B`（输入控件自身的删行 / 光标移动）；
 - `Escape` 只在命令面板内关闭面板；可写终端里的 `Escape` 永远属于终端程序。
 
-新增内联图标（1.5px 统一描边）：`IconSearch`、`IconSidebar`、`IconArrowLeft`、`IconBot`、`IconGitBranch`、`IconDockBottom`、`IconDockRight`、`IconMinimize`。
+新增内联图标（1.5px 统一描边）：`IconSearch`、`IconSidebar`、`IconArrowLeft`、`IconBot`、`IconGitBranch`、`IconDockBottom`、`IconDockRight`、`IconMinimize`、`IconInfo`（#56）。
 
 ## 8. 无障碍约定
 

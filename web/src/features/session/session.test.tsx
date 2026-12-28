@@ -613,3 +613,101 @@ describe("会话模态框（#48）", () => {
     expect(screen.getByRole("dialog", { name: "设置登录口令" })).toBeTruthy();
   });
 });
+
+describe("登录页与口令管理的 InfoTip（#56）", () => {
+  const unauthorized = vi.fn(async () => {
+    throw Object.assign(new Error("unauthenticated"), {
+      status: 401,
+      error: { code: "UNAUTHENTICATED", message: "缺少会话 Cookie", retryable: false },
+    });
+  });
+
+  it("未登录卡片：管理员口令与一次性引导凭据旁的 ⓘ 可展开，原有 label 关联不变", async () => {
+    const client = shellClient({
+      session: unauthorized,
+      sessionMethods: vi.fn(async () => ({ password_enabled: true, mode: "active", read_only: false })),
+    });
+    render(<App client={client} autoRestore />);
+
+    const passwordInput = (await waitFor(() => screen.getByLabelText("管理员口令"))) as HTMLInputElement;
+    const bootstrapInput = screen.getByLabelText("一次性引导凭据") as HTMLInputElement;
+    expect(passwordInput.id).toBe("admin-password");
+    expect(bootstrapInput.id).toBe("bootstrap");
+    // 原有 <label htmlFor> 与输入框的关联保持精确。
+    expect(document.querySelector('label[for="admin-password"]')?.textContent).toBe("管理员口令");
+    expect(document.querySelector('label[for="bootstrap"]')?.textContent).toBe("一次性引导凭据");
+
+    fireEvent.click(screen.getByRole("button", { name: "管理员口令填写说明" }));
+    const passwordPopover = screen.getByRole("region", { name: "管理员口令填写说明" });
+    expect(passwordPopover.textContent).toContain("本机管理员密码");
+    expect(passwordPopover.textContent).toContain("HttpOnly");
+
+    // 打开另一个帮助浮层时自动收起前一个。
+    fireEvent.click(screen.getByRole("button", { name: "一次性引导凭据填写说明" }));
+    expect(screen.queryByRole("region", { name: "管理员口令填写说明" })).toBeNull();
+    const credentialPopover = screen.getByRole("region", { name: "一次性引导凭据填写说明" });
+    expect(credentialPopover.textContent).toContain("单次兑换即作废");
+    expect(credentialPopover.textContent).toContain("不会写入本地存储");
+  });
+
+  it("设置口令弹窗：新口令 / 确认新口令的 ⓘ 可展开，Escape 只关浮层不关弹窗", () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "设置登录口令" }));
+    const dialog = screen.getByRole("dialog", { name: "设置登录口令" });
+    expect((within(dialog).getByLabelText("新口令") as HTMLInputElement).id).toBe("password-new");
+    expect((within(dialog).getByLabelText("确认新口令") as HTMLInputElement).id).toBe("password-confirm");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "新口令填写说明" }));
+    const popover = screen.getByRole("region", { name: "新口令填写说明" });
+    expect(popover.textContent).toContain("至少 10 个字符");
+    expect(popover.textContent).toContain("不写入 localStorage");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "新口令填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "设置登录口令" })).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认新口令填写说明" }));
+    expect(screen.getByRole("region", { name: "确认新口令填写说明" })).toBeTruthy();
+  });
+
+  it("管理口令弹窗：当前口令 / 新口令 / 确认新口令的 ⓘ 可展开且互斥单开", () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} passwordEnabled />);
+    fireEvent.click(screen.getByRole("button", { name: "管理口令（已启用）" }));
+    const dialog = screen.getByRole("dialog", { name: "管理登录口令" });
+    expect((within(dialog).getByLabelText("当前口令") as HTMLInputElement).id).toBe("password-current");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "当前口令填写说明" }));
+    expect(screen.getByRole("region", { name: "当前口令填写说明" })).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "新口令填写说明" }));
+    expect(screen.queryByRole("region", { name: "当前口令填写说明" })).toBeNull();
+    expect(screen.getByRole("region", { name: "新口令填写说明" })).toBeTruthy();
+  });
+
+  it("配对凭据弹窗：一次性配对凭据旁的 ⓘ 说明单次有效与退出签发端联动废止", async () => {
+    const client = shellClient();
+    render(<SessionControls client={client} onLogout={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "生成配对凭据" }));
+    const dialog = await waitFor(() => screen.getByRole("dialog", { name: "配对凭据已签发" }));
+    const field = within(dialog).getByLabelText("一次性配对凭据") as HTMLInputElement;
+    expect(field.value).toBe("paire-credential-1");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "一次性配对凭据填写说明" }));
+    const popover = screen.getByRole("region", { name: "一次性配对凭据填写说明" });
+    expect(popover.textContent).toContain("单次兑换即作废");
+    expect(popover.textContent).toContain("超时自动失效");
+    expect(popover.textContent).toContain("退出签发端会立即联动废止未使用的配对凭据");
+
+    // 第一次 Escape 只关浮层，凭据仍在弹窗里；第二次才关弹窗。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "一次性配对凭据填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "配对凭据已签发" })).toBeTruthy();
+    expect((screen.getByLabelText("一次性配对凭据") as HTMLInputElement).value).toBe("paire-credential-1");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByLabelText("一次性配对凭据")).toBeNull();
+  });
+});
