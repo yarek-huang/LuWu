@@ -20,6 +20,18 @@ import (
 // node endpoints answer 503 instead of pretending to work.
 var ErrUnavailable = errors.New("provision: 本构建没有接入受管节点连接层")
 
+// SourceValidationError tags a refusal of a repository source with the request
+// field it belongs to ("remote" or "credential_ref"), so the HTTP layer can
+// report a 422 against the right field.
+type SourceValidationError struct {
+	Field string
+	Err   error
+}
+
+func (e *SourceValidationError) Error() string { return e.Err.Error() }
+
+func (e *SourceValidationError) Unwrap() error { return e.Err }
+
 // Audit action names for the managed node flow. They follow the
 // `<object>.<verb>` shape of internal/audit and belong there; they are declared
 // here because this change owns no file in that package. No summary ever
@@ -63,8 +75,12 @@ type Options struct {
 	// WorkRoot holds the bundle files and the git mirrors. Defaults to
 	// <data dir>/provision when empty.
 	WorkRoot string
-	Now      func() time.Time
-	Logger   *slog.Logger
+	// GitHTTPAllowHosts is the operator's plaintext HTTP allow list: exact
+	// host:port entries already validated by ParseHTTPAllowHosts. Empty refuses
+	// every http:// source.
+	GitHTTPAllowHosts []string
+	Now               func() time.Time
+	Logger            *slog.Logger
 }
 
 // Service runs the managed node jobs. It owns no transport: every remote call
@@ -77,6 +93,10 @@ type Service struct {
 	workRoot string
 	now      func() time.Time
 	log      *slog.Logger
+
+	// gitHTTPAllowHosts is the plaintext HTTP allow list this service validates
+	// sources against; the default fetcher gets the same list.
+	gitHTTPAllowHosts []string
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -91,13 +111,14 @@ func New(o Options) *Service {
 		return nil
 	}
 	s := &Service{
-		store:    o.Store,
-		conn:     o.Connector,
-		probe:    o.Probe,
-		workRoot: strings.TrimSpace(o.WorkRoot),
-		now:      o.Now,
-		log:      o.Logger,
-		running:  map[string]context.CancelFunc{},
+		store:             o.Store,
+		conn:              o.Connector,
+		probe:             o.Probe,
+		workRoot:          strings.TrimSpace(o.WorkRoot),
+		now:               o.Now,
+		log:               o.Logger,
+		gitHTTPAllowHosts: append([]string(nil), o.GitHTTPAllowHosts...),
+		running:           map[string]context.CancelFunc{},
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -113,10 +134,11 @@ func New(o Options) *Service {
 		// The default source keeps one bare mirror per trusted remote and one
 		// bundle per distribution under the data directory.
 		s.git = &GitFetcher{
-			CacheDir:    filepath.Join(s.workRoot, "git"),
-			WorkDir:     filepath.Join(s.workRoot, "bundles"),
-			Credentials: DirCredentialSource{Dir: s.connDir()},
-			Now:         s.now,
+			CacheDir:       filepath.Join(s.workRoot, "git"),
+			WorkDir:        filepath.Join(s.workRoot, "bundles"),
+			Credentials:    DirCredentialSource{Dir: s.connDir()},
+			HTTPAllowHosts: s.gitHTTPAllowHosts,
+			Now:            s.now,
 		}
 	}
 	return s
@@ -140,6 +162,57 @@ func (s *Service) connDir() string {
 		return ""
 	}
 	return s.conn.Dir()
+}
+
+// ValidateRemote checks one repository source against this service's policy,
+// including the plaintext HTTP allow list configured at startup.
+func (s *Service) ValidateRemote(remote string) (string, error) {
+	return ValidateRemoteWithHTTPAllowHosts(remote, s.gitHTTPAllowHosts)
+}
+
+// CheckDistributionSource validates a distribution's source as a whole: the
+// remote shape and protocol (including the plaintext HTTP allow list), the
+// credential reference rule of that kind of source, and that a referenced
+// file really exists in the managed directory with safe permissions and, for
+// a token, the two-line format. The returned error is a
+// *SourceValidationError naming the field it belongs to.
+func (s *Service) CheckDistributionSource(remote, credentialRef string) (string, error) {
+	dir := s.connDir()
+	src, err := parseRemoteWithAllowHosts(remote, s.gitHTTPAllowHosts)
+	if err != nil {
+		return "", &SourceValidationError{Field: "remote", Err: err}
+	}
+	ref := strings.TrimSpace(credentialRef)
+	switch src.Kind {
+	case remoteLocal:
+		if ref != "" {
+			return "", &SourceValidationError{Field: "credential_ref",
+				Err: fmt.Errorf("%w: 离线本地来源不接受凭据引用", GitError)}
+		}
+	case remoteSSH:
+		if ref == "" {
+			return "", &SourceValidationError{Field: "credential_ref",
+				Err: fmt.Errorf("%w: SSH 来源必须给出凭据引用（agent 或 %s/ 下的密钥文件名）", GitError, KeysDir)}
+		}
+		if ref != agentCredential {
+			if _, kerr := managedKeyFile(dir, ref); kerr != nil {
+				return "", &SourceValidationError{Field: "credential_ref",
+					Err: fmt.Errorf("%w: %v", GitError, kerr)}
+			}
+		}
+	case remoteHTTPS, remoteHTTP:
+		if ref != "" {
+			if ref == agentCredential {
+				return "", &SourceValidationError{Field: "credential_ref",
+					Err: fmt.Errorf("%w: agent 只能用于 SSH 凭据；%s 来源请填写 %s/ 下的令牌文件名或留空", GitError, src.Kind, TokensDir)}
+			}
+			if _, _, terr := managedTokenFile(dir, ref); terr != nil {
+				return "", &SourceValidationError{Field: "credential_ref",
+					Err: fmt.Errorf("%w: %v", GitError, terr)}
+			}
+		}
+	}
+	return src.Value, nil
 }
 
 // Packages lists the staged packages with cheap metadata checks only: a poll

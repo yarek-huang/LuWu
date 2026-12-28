@@ -503,7 +503,15 @@ func (s *Server) handleProjectDistribution(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	if _, apiErr := s.requireProvision(); apiErr != nil {
+	svc, apiErr := s.requireProvision()
+	if apiErr != nil {
+		writeError(w, r, apiErr)
+		return
+	}
+	// The request envelope is checked before the body and its source are
+	// validated: a state changing call without an Idempotency-Key is refused as
+	// such, never as a bad field.
+	if apiErr := preflightWrite(r); apiErr != nil {
 		writeError(w, r, apiErr)
 		return
 	}
@@ -526,22 +534,26 @@ func (s *Server) handleProjectDistribution(w http.ResponseWriter, r *http.Reques
 			with("field", "path").with("reason", err.Error()))
 		return
 	}
-	remote, err := provision.ValidateRemote(req.Remote)
+	credentialRef := strings.TrimSpace(req.CredentialRef)
+	remote, err := svc.CheckDistributionSource(req.Remote, credentialRef)
 	if err != nil {
+		field := "remote"
+		var sourceErr *provision.SourceValidationError
+		if errors.As(err, &sourceErr) && sourceErr.Field != "" {
+			field = sourceErr.Field
+		}
+		message := "remote 不是受支持的仓库来源"
+		if field == "credential_ref" {
+			message = "credential_ref 不可用：" + err.Error()
+		}
 		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
-			"remote 不是受支持的仓库来源").with("field", "remote"))
+			message).with("field", field).with("reason", err.Error()))
 		return
 	}
 	ref, isOID, err := provision.ValidateRef(req.Ref)
 	if err != nil {
 		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
 			"ref 必须是完整提交或分支 / 标签名").with("field", "ref"))
-		return
-	}
-	credentialRef := strings.TrimSpace(req.CredentialRef)
-	if credentialRef != "" && credentialRef != "agent" && !managedKeyPattern.MatchString(credentialRef) {
-		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
-			"credential_ref 只能是名称或 agent，不能是路径或密钥内容").with("field", "credential_ref"))
 		return
 	}
 	// A full object id is pinned at submission: what reaches the node is
@@ -596,11 +608,15 @@ func (s *Server) handleProjectDistribution(w http.ResponseWriter, r *http.Reques
 			if err := s.deps.Store.InsertProvisionSteps(ctx, tx, steps); err != nil {
 				return result{}, err
 			}
+			sourceNote := remote
+			if provision.IsPlaintextHTTP(remote) {
+				sourceNote += "，" + provision.PlaintextHTTPNote
+			}
 			if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
 				RequestID: requestID(r), ActorID: sc.actorID, ObjectID: job.ID,
 				Action: provision.AuditDistRequest, Result: audit.ResultOK,
 				Summary: "分发仓库 " + repo.LogicalKey + " 到节点 " + node.DisplayName + " 的 " +
-					canonical + "（ref " + ref + "，来源 " + remote + "，来源已记录为受信别名）",
+					canonical + "（ref " + ref + "，来源 " + sourceNote + "，来源已记录为受信别名）",
 			}, now); err != nil {
 				return result{}, err
 			}

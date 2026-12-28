@@ -321,3 +321,83 @@ func TestSessionAndPasswordSubcommandsRejectUnknownOnes(t *testing.T) {
 		}
 	}
 }
+
+// TestServeRejectsInvalidGitHTTPAllowHost: --git-http-allow-host takes exact
+// host:port entries; anything else stops the service with the usage exit code
+// before it opens a data directory.
+func TestServeRejectsInvalidGitHTTPAllowHost(t *testing.T) {
+	bad := []string{
+		"*", "*:80", "*.example.com:443", "http://example.com:80",
+		"example.com", "example.com:0", "example.com:65536",
+		"example.com:80/path", "user@example.com:80", " example.com:80",
+	}
+	for _, value := range bad {
+		var stdout, stderr strings.Builder
+		code := run([]string{"serve", "--data-dir", t.TempDir(), "--git-http-allow-host", value},
+			&stdout, &stderr)
+		if code != 2 {
+			t.Errorf("--git-http-allow-host %q: exit code = %d, want 2 (stderr=%q)",
+				value, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "git-http-allow-host") {
+			t.Errorf("--git-http-allow-host %q: stderr = %q", value, stderr.String())
+		}
+	}
+}
+
+// TestServeAcceptsGitHTTPAllowHost: valid exact host:port values pass flag
+// validation (including repeated flags and IPv6 literals); the run then stops
+// at the missing runtime configuration, which proves the flags were accepted.
+func TestServeAcceptsGitHTTPAllowHost(t *testing.T) {
+	var stdout, stderr strings.Builder
+	code := run([]string{
+		"serve", "--data-dir", t.TempDir(),
+		"--git-http-allow-host", "127.0.0.1:8080",
+		"--git-http-allow-host", "[::1]:9090",
+		"--runtime-config", filepath.Join(t.TempDir(), "absent.json"),
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "运行时配置") {
+		t.Fatalf("serve stopped before the runtime config check: stderr=%q", stderr.String())
+	}
+}
+
+// TestGitAskpassSubcommand: the hidden __git-askpass subcommand answers git's
+// username/password prompts from the token file and is not advertised in the
+// user-visible usage.
+func TestGitAskpassSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "github_ro")
+	if err := os.WriteFile(tokenFile, []byte("luwu-bot\ntoken-value-123\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	t.Setenv("LUWU_GIT_ASKPASS_TOKEN_FILE", tokenFile)
+
+	var stdout, stderr strings.Builder
+	if code := run([]string{"__git-askpass", "Username for 'https://example.com': "},
+		&stdout, &stderr); code != 0 || stdout.String() != "luwu-bot\n" {
+		t.Fatalf("username prompt: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"__git-askpass", "Password for 'https://example.com': "},
+		&stdout, &stderr); code != 0 || stdout.String() != "token-value-123\n" {
+		t.Fatalf("password prompt: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"__git-askpass", "Enter PIN: "}, &stdout, &stderr); code == 0 || stdout.String() != "" {
+		t.Fatalf("unknown prompt: code=%d stdout=%q", code, stdout.String())
+	}
+
+	var usageText strings.Builder
+	usage(&usageText)
+	if strings.Contains(usageText.String(), "__git-askpass") {
+		t.Fatalf("usage advertises the hidden askpass subcommand: %q", usageText.String())
+	}
+	if !strings.Contains(usageText.String(), "--git-http-allow-host") {
+		t.Fatalf("usage does not mention --git-http-allow-host: %q", usageText.String())
+	}
+}

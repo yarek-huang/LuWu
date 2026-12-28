@@ -114,7 +114,7 @@ function fillConnect(
     target: { value: values.user ?? "ubuntu" },
   });
   fireEvent.change(within(drawer).getByLabelText("凭据引用"), {
-    target: { value: values.credential ?? "agent:default" },
+    target: { value: values.credential ?? "agent" },
   });
 }
 
@@ -188,7 +188,7 @@ describe("节点页：托管接入（显式启用）", () => {
         host: "10.0.0.2",
         port: 2222,
         user: "ubuntu",
-        credential_ref: "agent:default",
+        credential_ref: "agent",
       }),
     );
 
@@ -225,7 +225,7 @@ describe("节点页：托管接入（显式启用）", () => {
         host: "10.0.0.2",
         port: 2222,
         user: "ubuntu",
-        credential_ref: "agent:default",
+        credential_ref: "agent",
         host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
         packages: ["hc", "git", "codex"],
       }),
@@ -284,7 +284,7 @@ describe("节点页：托管接入（显式启用）", () => {
         host: "10.0.0.2",
         port: 22,
         user: "ubuntu",
-        credential_ref: "agent:default",
+        credential_ref: "agent",
         host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
         packages: ["hc", "git", "codex"],
       }),
@@ -338,17 +338,23 @@ describe("节点页：托管接入（显式启用）", () => {
     fireEvent.click(within(drawer).getByRole("button", { name: "凭据引用填写说明" }));
     const tip = await screen.findByRole("region", { name: "凭据引用填写说明" });
     expect(tip.textContent).toContain("绝不粘贴私钥正文");
-    expect(tip.textContent).toContain("agent:default");
+    expect(tip.textContent).toContain("agent");
+    expect(tip.textContent).toContain("deploy_key");
+    expect(tip.textContent).not.toContain("agent:default");
+    expect(tip.textContent).not.toContain("key:deploy");
+    expect(
+      (within(drawer).getByLabelText("凭据引用") as HTMLInputElement).placeholder,
+    ).toContain("deploy_key");
 
     // 扫描请求里只有连接信息与凭据引用，没有任何其它字段。
-    fillConnect(drawer, { credential: "agent:default" });
+    fillConnect(drawer, { credential: "agent" });
     fireEvent.click(within(drawer).getByRole("button", { name: /扫描主机公钥/ }));
     await waitFor(() =>
       expect(client.scanManagedNode).toHaveBeenCalledWith({
         host: "10.0.0.2",
         port: 22,
         user: "ubuntu",
-        credential_ref: "agent:default",
+        credential_ref: "agent",
       }),
     );
   });
@@ -450,7 +456,7 @@ describe("节点页：托管接入（显式启用）", () => {
             host: "10.0.0.2",
             port: 22,
             user: "ubuntu",
-            credential_ref: "agent:default",
+            credential_ref: "agent",
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
           },
         ],
@@ -465,7 +471,7 @@ describe("节点页：托管接入（显式启用）", () => {
     const row = within(managed).getByText("已托管").closest("li")!;
     expect(row.textContent).toContain("10.0.0.2:22");
     expect(row.textContent).toContain("ubuntu");
-    expect(row.textContent).toContain("agent:default");
+    expect(row.textContent).toContain("agent");
     expect(within(managed).getByText("远端装配失败")).toBeTruthy();
 
     fireEvent.click(within(managed).getByRole("button", { name: /重试装配/ }));

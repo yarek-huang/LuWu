@@ -160,11 +160,11 @@ const MANAGED_USER_INFO: InfoContent = {
 
 const MANAGED_CREDENTIAL_INFO: InfoContent = {
   summary:
-    "凭据引用指向服务端已配置好的外部密钥或 SSH agent。界面只把这段引用原样发给中央服务，不读取、不保存、也不发送任何私钥内容。",
+    "凭据引用指向服务端已配置好的外部密钥或 SSH agent：填 agent，或填托管目录 keys/ 下的密钥文件名。界面只把这段引用原样发给中央服务，不读取、不保存、也不发送任何私钥内容。",
   constraints: ["只填引用名，绝不粘贴私钥正文", "写法以中央服务实际配置的引用名为准"],
   examples: [
-    { label: "SSH agent", value: "agent:default" },
-    { label: "外部密钥引用", value: "key:deploy" },
+    { label: "SSH agent", value: "agent" },
+    { label: "外部密钥引用", value: "deploy_key" },
   ],
 };
 
@@ -1483,7 +1483,7 @@ function ManagedNodeDrawer(props: {
           <TextInput
             aria-label="凭据引用"
             mono
-            placeholder="例如：agent:default"
+            placeholder="例如：agent 或 deploy_key"
             value={form.credentialRef}
             onChange={(ev) => updateForm({ credentialRef: ev.target.value })}
           />

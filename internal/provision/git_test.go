@@ -1,14 +1,21 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1643,5 +1650,929 @@ func mustNotContain(t *testing.T, haystack string, unwanted ...string) {
 		if strings.Contains(haystack, bad) {
 			t.Errorf("%q 里不该出现 %q", haystack, bad)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Private HTTPS / allow-listed HTTP sources (#62)
+// ---------------------------------------------------------------------------
+
+// TestMain doubles as the askpass helper for the real-git tests: the generated
+// wrapper script execs this test binary with the hidden __git-askpass argument.
+func TestMain(m *testing.M) {
+	if len(os.Args) >= 2 && os.Args[1] == "__git-askpass" {
+		os.Exit(RunGitAskpass(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+// writeManagedToken stages DIR/tokens/<name> the way an operator would.
+func writeManagedToken(t *testing.T, dir, name, username, token string, mode os.FileMode) string {
+	t.Helper()
+	tokenDir := filepath.Join(dir, TokensDir)
+	if err := os.MkdirAll(tokenDir, 0o700); err != nil {
+		t.Fatalf("建不了令牌目录 %s: %v", tokenDir, err)
+	}
+	path := filepath.Join(tokenDir, name)
+	if err := os.WriteFile(path, []byte(username+"\n"+token+"\n"), mode); err != nil {
+		t.Fatalf("写不了令牌文件 %s: %v", path, err)
+	}
+	return path
+}
+
+// TestRunGitAskpass covers every branch of the hidden askpass helper: the two
+// prompts it answers, the prompts it refuses, and the re-validation it does on
+// the token file at the moment git runs it.
+func TestRunGitAskpass(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "github_ro")
+	if err := os.WriteFile(valid, []byte("luwu-bot\r\nsecret-token-value\r\n"), 0o600); err != nil {
+		t.Fatalf("写不了令牌文件: %v", err)
+	}
+	envFor := func(path string) func(string) string {
+		return func(key string) string {
+			if key == askpassTokenEnv {
+				return path
+			}
+			return ""
+		}
+	}
+	run := func(getenv func(string) string, args ...string) (int, string) {
+		var stdout, stderr strings.Builder
+		code := RunGitAskpass(args, getenv, &stdout, &stderr)
+		return code, stdout.String()
+	}
+
+	if code, out := run(envFor(valid), "Username for 'https://example.com': "); code != 0 || out != "luwu-bot\n" {
+		t.Fatalf("username prompt: code=%d out=%q", code, out)
+	}
+	if code, out := run(envFor(valid), "Password for 'https://luwu-bot@example.com': "); code != 0 || out != "secret-token-value\n" {
+		t.Fatalf("password prompt: code=%d out=%q", code, out)
+	}
+	// Matching is case-insensitive on the prefix.
+	if code, out := run(envFor(valid), "PASSWORD for example: "); code != 0 || out != "secret-token-value\n" {
+		t.Fatalf("uppercase prompt: code=%d out=%q", code, out)
+	}
+	// Any other prompt or no prompt at all: no output, non-zero.
+	if code, out := run(envFor(valid), "Enter PIN: "); code == 0 || out != "" {
+		t.Fatalf("unknown prompt: code=%d out=%q", code, out)
+	}
+	if code, out := run(envFor(valid)); code == 0 || out != "" {
+		t.Fatalf("no prompt: code=%d out=%q", code, out)
+	}
+	if code, out := run(envFor(""), "Username: "); code == 0 || out != "" {
+		t.Fatalf("missing env: code=%d out=%q", code, out)
+	}
+	if code, out := run(envFor("relative/token"), "Username: "); code == 0 || out != "" {
+		t.Fatalf("relative token path: code=%d out=%q", code, out)
+	}
+
+	// A symlink is refused: the helper is the last line of defence against a
+	// TOCTOU swap of the token file between validation and use.
+	link := filepath.Join(dir, "link-token")
+	if err := os.Symlink(valid, link); err != nil {
+		t.Fatalf("建不了软链: %v", err)
+	}
+	if code, out := run(envFor(link), "Username: "); code == 0 || out != "" {
+		t.Fatalf("symlink token file: code=%d out=%q", code, out)
+	}
+	// A directory is not a token file.
+	if code, out := run(envFor(dir), "Username: "); code == 0 || out != "" {
+		t.Fatalf("directory token path: code=%d out=%q", code, out)
+	}
+
+	badCases := []struct {
+		name string
+		body string
+		mode os.FileMode
+	}{
+		{"loose permissions", "u\nt\n", 0o644},
+		{"one line", "only-user\n", 0o600},
+		{"empty username", "\ntoken\n", 0o600},
+		{"empty token", "user\n\n", 0o600},
+		{"three lines", "u\nt\nextra\n", 0o600},
+		{"control char", "user\ntok\x01en\n", 0o600},
+		{"NUL", "user\nto\x00ken\n", 0o600},
+		{"oversize", "u\n" + strings.Repeat("x", 9000) + "\n", 0o600},
+		{"only newline", "\n", 0o600},
+		{"empty file", "", 0o600},
+	}
+	for _, tc := range badCases {
+		path := filepath.Join(dir, "bad-"+strings.ReplaceAll(tc.name, " ", "-"))
+		if err := os.WriteFile(path, []byte(tc.body), tc.mode); err != nil {
+			t.Fatalf("写不了 %s: %v", path, err)
+		}
+		if code, out := run(envFor(path), "Username: "); code == 0 || out != "" {
+			t.Errorf("%s: code=%d out=%q, want non-zero and empty stdout", tc.name, code, out)
+		}
+	}
+
+	// A missing file is the same refusal.
+	if code, out := run(envFor(filepath.Join(dir, "absent")), "Username: "); code == 0 || out != "" {
+		t.Fatalf("missing token file: code=%d out=%q", code, out)
+	}
+}
+
+func TestParseTokenText(t *testing.T) {
+	good := []struct {
+		name, raw, user, token string
+	}{
+		{"lf with trailing newline", "alice\nsecret\n", "alice", "secret"},
+		{"lf without trailing newline", "alice\nsecret", "alice", "secret"},
+		{"crlf", "alice\r\nsecret\r\n", "alice", "secret"},
+		{"spaces are ordinary", "user name\npass word\n", "user name", "pass word"},
+	}
+	for _, tc := range good {
+		cred, err := parseTokenText([]byte(tc.raw))
+		if err != nil {
+			t.Errorf("%s: 被拒绝: %v", tc.name, err)
+			continue
+		}
+		if cred.Username != tc.user || cred.Token != tc.token {
+			t.Errorf("%s: 解析为 %+v", tc.name, cred)
+		}
+	}
+	bad := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"one line", "alice\n"},
+		{"one line without newline", "alice"},
+		{"three lines", "alice\nsecret\nextra\n"},
+		{"two trailing newlines", "alice\nsecret\n\n"},
+		{"empty username", "\nsecret\n"},
+		{"empty token", "alice\n\n"},
+		{"NUL", "alice\nsec\x00ret\n"},
+		{"control char", "alice\nsec\x07ret\n"},
+		{"bare CR", "ali\rce\nsecret\n"},
+		{"over limit", "alice\n" + strings.Repeat("x", maxTokenFileBytes) + "\n"},
+	}
+	for _, tc := range bad {
+		if cred, err := parseTokenText([]byte(tc.raw)); err == nil {
+			t.Errorf("%s: 应当被拒绝，得到 %+v", tc.name, cred)
+		}
+	}
+}
+
+func TestHTTPSPrivateSourceTokenRules(t *testing.T) {
+	dirs := newManagedDirs(t)
+	f := dirs.fetcher(t)
+	ctx := context.Background()
+	const remote = "https://git.example.invalid/org/app.git"
+
+	// No reference: anonymous fetch, no askpass.
+	src, anonEnv, detail, err := f.resolveSource(ctx, FetchInput{Remote: remote})
+	if err != nil {
+		t.Fatalf("匿名 HTTPS 应当通过: %v", err)
+	}
+	if src.Kind != remoteHTTPS || detail != "" || len(anonEnv) != 1 || anonEnv[0] != "GIT_ALLOW_PROTOCOL=https" {
+		t.Fatalf("匿名 HTTPS 来源 = %+v env=%v detail=%q", src, anonEnv, detail)
+	}
+	if envValue(anonEnv, "GIT_ASKPASS") != "" || envValue(anonEnv, askpassTokenEnv) != "" {
+		t.Fatalf("匿名 HTTPS 不该带 askpass 环境: %v", anonEnv)
+	}
+
+	// agent is SSH only; bad names and missing files are refused.
+	for _, ref := range []string{"agent", "missing_token", "../tokens/x", "bad name"} {
+		if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: ref}); !errors.Is(err, GitError) {
+			t.Errorf("HTTPS 凭据引用 %q 应当被拒绝: %v", ref, err)
+		}
+	}
+
+	tokenPath := writeManagedToken(t, dirs.dir, "github_ro", "alice", "secret-token-value", 0o600)
+	resolvedToken, err := filepath.EvalSymlinks(tokenPath)
+	if err != nil {
+		t.Fatalf("解析令牌路径失败: %v", err)
+	}
+
+	src, env, detail, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "github_ro"})
+	if err != nil {
+		t.Fatalf("令牌引用应当通过: %v", err)
+	}
+	if src.Kind != remoteHTTPS || detail != "managed token github_ro" {
+		t.Fatalf("来源=%+v 凭据说明=%q", src, detail)
+	}
+	if got := envValue(env, askpassTokenEnv); got != resolvedToken {
+		t.Fatalf("令牌文件环境 = %q, 期望 %q", got, resolvedToken)
+	}
+	script := envValue(env, "GIT_ASKPASS")
+	if script == "" {
+		t.Fatalf("没有注入 GIT_ASKPASS: %v", env)
+	}
+	info, err := os.Stat(script)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("askpass 包装脚本不存在或权限不是 0700: %v %+v", err, info)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(script))
+	if err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("askpass 目录权限不是 0700: %v %+v", err, dirInfo)
+	}
+	raw, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatalf("读不了包装脚本: %v", err)
+	}
+	mustContain(t, string(raw), "#!/bin/sh", "exec ", "__git-askpass", `"$@"`)
+	mustNotContain(t, string(raw), "secret-token-value", "alice")
+
+	// A link escaping DIR is refused; a broken link too; a directory is not a
+	// token file; a directory or file with wider permissions is refused.
+	outside := filepath.Join(t.TempDir(), "outside-token")
+	if err := os.WriteFile(outside, []byte("alice\nsecret-token-value\n"), 0o600); err != nil {
+		t.Fatalf("写不了外部令牌: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dirs.dir, TokensDir, "escaping")); err != nil {
+		t.Fatalf("建不了符号链接: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "escaping"}); !errors.Is(err, GitError) {
+		t.Fatalf("指向托管目录之外的令牌链接应当被拒绝: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dirs.dir, "no-such-target"), filepath.Join(dirs.dir, TokensDir, "broken")); err != nil {
+		t.Fatalf("建不了断链: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "broken"}); !errors.Is(err, GitError) {
+		t.Fatalf("断开的令牌链接应当被拒绝: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dirs.dir, TokensDir, "as_dir"), 0o700); err != nil {
+		t.Fatalf("建不了目录令牌: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "as_dir"}); !errors.Is(err, GitError) {
+		t.Fatalf("目录不该被当成令牌文件: %v", err)
+	}
+	loose := writeManagedToken(t, dirs.dir, "loose", "alice", "secret-token-value", 0o644)
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "loose"}); !errors.Is(err, GitError) {
+		t.Fatalf("权限过宽的令牌应当被拒绝: %v", err)
+	}
+	_ = loose
+	big := writeManagedToken(t, dirs.dir, "too_big", "alice", strings.Repeat("x", 9000), 0o600)
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "too_big"}); !errors.Is(err, GitError) {
+		t.Fatalf("超大令牌应当被拒绝: %v", err)
+	}
+	_ = big
+	// A bad format is refused, and the error echoes the reference name and the
+	// reason only — never the file content.
+	if err := os.WriteFile(filepath.Join(dirs.dir, TokensDir, "bad_format"),
+		[]byte("alice\nSECRET-CONTENT-value\nextra\n"), 0o600); err != nil {
+		t.Fatalf("写不了 bad_format: %v", err)
+	}
+	_, _, _, err = f.resolveSource(ctx, FetchInput{Remote: remote, CredentialRef: "bad_format"})
+	if !errors.Is(err, GitError) {
+		t.Fatalf("三行令牌应当被拒绝: %v", err)
+	}
+	mustNotContain(t, err.Error(), "SECRET-CONTENT-value", "alice")
+	mustContain(t, err.Error(), "bad_format")
+
+	// HTTP keeps the same credential rule: agent is refused there too.
+	httpDirs := newManagedDirs(t)
+	writeManagedToken(t, httpDirs.dir, "github_ro", "alice", "secret-token-value", 0o600)
+	hf := httpDirs.fetcher(t)
+	hf.HTTPAllowHosts = []string{"git.internal:8080"}
+	if _, _, _, err := hf.resolveSource(ctx, FetchInput{
+		Remote: "http://git.internal:8080/org/app.git", CredentialRef: "agent",
+	}); !errors.Is(err, GitError) {
+		t.Fatalf("HTTP 用 agent 应当被拒绝: %v", err)
+	}
+	if _, _, _, err := hf.resolveSource(ctx, FetchInput{
+		Remote: "http://git.internal:8080/org/app.git", CredentialRef: "github_ro",
+	}); err != nil {
+		t.Fatalf("白名单 HTTP 令牌引用应当通过: %v", err)
+	}
+}
+
+// TestCredentialEnvFiltersHTTPSVariables checks that an HTTP(S) credential
+// source may only set the askpass variables, and that a refusal names the
+// variable without echoing its value.
+func TestCredentialEnvFiltersHTTPSVariables(t *testing.T) {
+	dirs := newManagedDirs(t)
+	ctx := context.Background()
+	in := FetchInput{Remote: "https://git.example.invalid/org/app.git", CredentialRef: "github_ro"}
+	cases := []struct {
+		name string
+		env  []string
+	}{
+		{"ssh command", []string{"GIT_SSH_COMMAND=ssh -o ProxyCommand=secret-token-value"}},
+		{"config", []string{"GIT_CONFIG_GLOBAL=/home/someone/.gitconfig"}},
+		{"transport", []string{"GIT_ALLOW_PROTOCOL=file:https:ssh"}},
+		{"not a pair", []string{askpassTokenEnv}},
+		{"empty key", []string{"=value"}},
+	}
+	for _, tc := range cases {
+		f := dirs.fetcherWith(t, fakeTokenSource{cred: GitCredential{Env: tc.env, Detail: "test"}})
+		_, _, _, err := f.resolveSource(ctx, in)
+		if !errors.Is(err, GitError) {
+			t.Errorf("%s: 应当被拒绝，得到 %v", tc.name, err)
+			continue
+		}
+		mustNotContain(t, err.Error(), "secret-token-value")
+	}
+
+	// The allowed askpass variables pass through; the wrapper script itself is
+	// always this service's own, never one a credential source pointed at.
+	ok := fakeTokenSource{cred: GitCredential{
+		Env:    []string{askpassTokenEnv + "=/tmp/resolved-token-file", "GIT_ASKPASS=/tmp/not-trusted"},
+		Detail: "test",
+	}}
+	f := dirs.fetcherWith(t, ok)
+	_, env, _, err := f.resolveSource(ctx, in)
+	if err != nil {
+		t.Fatalf("允许的 askpass 变量应当通过: %v", err)
+	}
+	if got := envValue(env, askpassTokenEnv); got != "/tmp/resolved-token-file" {
+		t.Fatalf("%s = %q", askpassTokenEnv, got)
+	}
+	if got := envValue(env, "GIT_ASKPASS"); got == "/tmp/not-trusted" || got == "" {
+		t.Fatalf("GIT_ASKPASS 应该被服务自己的包装脚本替换，得到 %q", got)
+	}
+
+	// A source that implements only the SSH half cannot serve a private HTTPS
+	// fetch.
+	blind := dirs.fetcherWith(t, staticCredentialSource{})
+	if _, _, _, err := blind.resolveSource(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("只支持 SSH 的凭据来源不该用于 HTTPS: %v", err)
+	}
+	// Without a credential source at all the private fetch is refused too.
+	none := dirs.fetcherWith(t, nil)
+	if _, _, _, err := none.resolveSource(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("没有凭据来源时 HTTPS 凭据引用应当被拒绝: %v", err)
+	}
+}
+
+type fakeTokenSource struct {
+	cred GitCredential
+	err  error
+}
+
+func (s fakeTokenSource) GitCredential(context.Context, string) (GitCredential, error) {
+	return GitCredential{}, errors.New("SSH 不应被调用")
+}
+
+func (s fakeTokenSource) GitTokenCredential(context.Context, string) (GitCredential, error) {
+	return s.cred, s.err
+}
+
+func TestCachePathIsolatesEveryCredentialReference(t *testing.T) {
+	f := &GitFetcher{CacheDir: "/tmp/cache"}
+	base := gitSource{Value: "https://git.example.invalid/org/app.git", Kind: remoteHTTPS}
+	anon := f.cachePath(base)
+	refA := base
+	refA.CredentialRef = "github_ro"
+	refB := base
+	refB.CredentialRef = "other_ro"
+	pa, pb := f.cachePath(refA), f.cachePath(refB)
+	if anon == pa || anon == pb || pa == pb {
+		t.Fatalf("不同凭据引用或匿名请求共用了镜像: anon=%s a=%s b=%s", anon, pa, pb)
+	}
+	want := filepath.Join("/tmp/cache",
+		sha256Hex([]byte("https:https://git.example.invalid/org/app.git:github_ro"))+".git")
+	if pa != want {
+		t.Fatalf("cachePath = %q, want %q", pa, want)
+	}
+	for _, p := range []string{anon, pa, pb} {
+		mustNotContain(t, p, "github_ro", "other_ro", "git.example.invalid")
+	}
+}
+
+func TestGitCABundleInjectionAndFailClosed(t *testing.T) {
+	dirs := newManagedDirs(t)
+	f := dirs.fetcher(t)
+	ctx := context.Background()
+	const remote = "https://git.example.invalid/org/app.git"
+
+	// No CA file: the system trust store is used as is.
+	_, env, _, err := f.resolveSource(ctx, FetchInput{Remote: remote})
+	if err != nil {
+		t.Fatalf("HTTPS 匿名来源应当通过: %v", err)
+	}
+	if envValue(env, "GIT_SSL_CAINFO") != "" {
+		t.Fatalf("没有 CA 文件却设置了 GIT_SSL_CAINFO: %v", env)
+	}
+
+	// A regular file under DIR is injected with its resolved path.
+	caPath := filepath.Join(dirs.dir, GitCABundle)
+	if err := os.WriteFile(caPath, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatalf("写不了 CA 包: %v", err)
+	}
+	resolvedCA, err := filepath.EvalSymlinks(caPath)
+	if err != nil {
+		t.Fatalf("解析 CA 路径失败: %v", err)
+	}
+	_, env, _, err = f.resolveSource(ctx, FetchInput{Remote: remote})
+	if err != nil {
+		t.Fatalf("有 CA 包时 HTTPS 来源应当通过: %v", err)
+	}
+	if got := envValue(env, "GIT_SSL_CAINFO"); got != resolvedCA {
+		t.Fatalf("GIT_SSL_CAINFO = %q, 期望 %q", got, resolvedCA)
+	}
+
+	// An escaping symlink is fail-closed: never a silent fallback to the
+	// system trust store.
+	if err := os.Remove(caPath); err != nil {
+		t.Fatalf("移除 CA 包: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside-ca.pem")
+	if err := os.WriteFile(outside, []byte("-----BEGIN CERTIFICATE-----\n"), 0o600); err != nil {
+		t.Fatalf("写不了外部 CA 包: %v", err)
+	}
+	if err := os.Symlink(outside, caPath); err != nil {
+		t.Fatalf("建不了 CA 软链: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote}); !errors.Is(err, GitError) {
+		t.Fatalf("越界 CA 软链应当被拒绝: %v", err)
+	}
+
+	// A broken symlink is refused as well.
+	if err := os.Remove(caPath); err != nil {
+		t.Fatalf("移除 CA 软链: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dirs.dir, "absent-ca.pem"), caPath); err != nil {
+		t.Fatalf("建不了断开的 CA 软链: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote}); !errors.Is(err, GitError) {
+		t.Fatalf("断开的 CA 软链应当被拒绝: %v", err)
+	}
+
+	// A directory where the CA file should be is not a regular file.
+	if err := os.Remove(caPath); err != nil {
+		t.Fatalf("移除断链: %v", err)
+	}
+	if err := os.Mkdir(caPath, 0o700); err != nil {
+		t.Fatalf("建不了 CA 目录: %v", err)
+	}
+	if _, _, _, err := f.resolveSource(ctx, FetchInput{Remote: remote}); !errors.Is(err, GitError) {
+		t.Fatalf("非普通文件的 CA 包应当被拒绝: %v", err)
+	}
+}
+
+func TestParseHTTPAllowHosts(t *testing.T) {
+	got, err := ParseHTTPAllowHosts([]string{
+		"Example.COM:443", "127.0.0.1:8080", "[::1]:8080", "git.internal:80", "Example.COM:443",
+	})
+	if err != nil {
+		t.Fatalf("合法白名单被拒绝: %v", err)
+	}
+	want := []string{"example.com:443", "127.0.0.1:8080", "[::1]:8080", "git.internal:80"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ParseHTTPAllowHosts = %v, want %v", got, want)
+	}
+	bad := []string{
+		"", " ", "example.com", "example.com:0", "example.com:65536", "example.com:-1",
+		"example.com:abc", "example.com:80 ", " example.com:80", "example.com:80/path",
+		"http://example.com:80", "https://example.com:443", "user@example.com:80",
+		"*:80", "*.example.com:443", "example.com:*", "example.com:80?x=1",
+		"example.com:80#x", "[::1]", "::1:8080", ":80",
+	}
+	for _, raw := range bad {
+		if hosts, err := ParseHTTPAllowHosts([]string{raw}); err == nil {
+			t.Errorf("ParseHTTPAllowHosts(%q) 应当被拒绝，得到 %v", raw, hosts)
+		}
+	}
+}
+
+func TestHTTPAllowHostIPv6Equivalence(t *testing.T) {
+	// Equivalent IPv6 spellings normalize to the same host:port, so an
+	// allow-listed [::1]:8080 matches any URL spelling of loopback.
+	hosts, err := ParseHTTPAllowHosts([]string{"[0:0:0:0:0:0:0:1]:8080", "[::1]:8080"})
+	if err != nil {
+		t.Fatalf("等价 IPv6 白名单应当被接受: %v", err)
+	}
+	if len(hosts) != 1 || hosts[0] != "[::1]:8080" {
+		t.Fatalf("等价 IPv6 白名单去重归一化 = %v, 期望 [[::1]:8080]", hosts)
+	}
+	canonical, err := ValidateRemoteWithHTTPAllowHosts(
+		"http://[0:0:0:0:0:0:0:1]:8080/org/app.git", hosts)
+	if err != nil {
+		t.Fatalf("等价 IPv6 URL 应当命中白名单: %v", err)
+	}
+	if canonical != "http://[0:0:0:0:0:0:0:1]:8080/org/app.git" {
+		t.Fatalf("放行的地址被改写: %q", canonical)
+	}
+	// A differently spelled URL host still matches the normalized allow entry.
+	if _, err := ValidateRemoteWithHTTPAllowHosts("http://[::1]:8080/org/app.git", hosts); err != nil {
+		t.Fatalf("规范化 IPv6 URL 应当命中白名单: %v", err)
+	}
+	// Another loopback address with the same port does not match.
+	if _, err := ValidateRemoteWithHTTPAllowHosts("http://[0:0:0:0:0:0:0:2]:8080/org/app.git", hosts); err == nil {
+		t.Fatal("不同的 IPv6 地址不该命中白名单")
+	}
+}
+
+func TestValidateRemoteWithHTTPAllowHosts(t *testing.T) {
+	// Default (no allow list) refuses every http:// source.
+	if _, err := ValidateRemote("http://git.internal:8080/org/app.git"); !errors.Is(err, GitError) {
+		t.Fatalf("默认应当拒绝 http://: %v", err)
+	}
+	allow, err := ParseHTTPAllowHosts([]string{"git.internal:8080", "git.internal:80", "[::1]:8080", "10.0.0.5:8080"})
+	if err != nil {
+		t.Fatalf("ParseHTTPAllowHosts: %v", err)
+	}
+	allowed := []string{
+		"http://git.internal:8080/org/app.git",
+		"http://git.internal/org/app.git",
+		"http://git.internal:80/org/app.git",
+		"http://GIT.INTERNAL:8080/org/app.git",
+		"http://10.0.0.5:8080/org/app.git",
+		"http://[::1]:8080/org/app.git",
+	}
+	for _, remote := range allowed {
+		got, err := ValidateRemoteWithHTTPAllowHosts(remote, allow)
+		if err != nil {
+			t.Errorf("放行的 http 来源 %q 被拒绝: %v", remote, err)
+			continue
+		}
+		if got != remote {
+			t.Errorf("放行的 http 来源被改写: %q -> %q", remote, got)
+		}
+	}
+	refused := []string{
+		"http://git.internal:8081/org/app.git",
+		"http://sub.git.internal:8080/org/app.git",
+		"http://git.internal.evil:8080/org/app.git",
+		"http://user@git.internal:8080/org/app.git",
+		"http://user:pass@git.internal:8080/org/app.git",
+		"http://git.internal:8080/org/app.git?token=x",
+		"http://git.internal:8080/org/app.git#main",
+		"http://git.internal:8080/",
+		"http://git.internal:8080",
+		"http://[::2]:8080/org/app.git",
+		"http://git.internal:0/org/app.git",
+	}
+	for _, remote := range refused {
+		if got, err := ValidateRemoteWithHTTPAllowHosts(remote, allow); err == nil {
+			t.Errorf("未放行的 http 来源 %q 应当被拒绝，却得到 %q", remote, got)
+		} else if !errors.Is(err, GitError) {
+			t.Errorf("错误不是 GitError: %v", err)
+		}
+	}
+}
+
+// recordingGitRunner wraps the real runner and records every argv/env it was
+// given, so a test can assert what git actually saw.
+type recordingGitRunner struct {
+	inner GitRunner
+	mu    sync.Mutex
+	runs  []recordedGitRun
+}
+
+type recordedGitRun struct {
+	dir  string
+	argv []string
+	env  []string
+}
+
+func (r *recordingGitRunner) Run(ctx context.Context, dir string, argv []string, env []string) (gitops.Result, error) {
+	r.mu.Lock()
+	r.runs = append(r.runs, recordedGitRun{
+		dir: dir, argv: append([]string(nil), argv...), env: append([]string(nil), env...),
+	})
+	r.mu.Unlock()
+	return r.inner.Run(ctx, dir, argv, env)
+}
+
+func (r *recordingGitRunner) snapshot() []recordedGitRun {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedGitRun(nil), r.runs...)
+}
+
+// smartHTTPGit is the smallest git smart HTTP server real git will talk to: it
+// shells out to `git upload-pack` for one bare repository and optionally
+// requires Basic Auth with a fixed username and password.
+type smartHTTPGit struct {
+	git      string
+	repo     string
+	env      []string
+	username string
+	password string
+
+	mu       sync.Mutex
+	authHits int
+	denied   int
+}
+
+func (s *smartHTTPGit) counters() (int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authHits, s.denied
+}
+
+func (s *smartHTTPGit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.username != "" {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != s.username || pass != s.password {
+			s.mu.Lock()
+			s.denied++
+			s.mu.Unlock()
+			w.Header().Set("WWW-Authenticate", `Basic realm="luwu-test"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		s.mu.Lock()
+		s.authHits++
+		s.mu.Unlock()
+	}
+	const prefix = "/repo.git"
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == prefix+"/info/refs":
+		if r.URL.Query().Get("service") != "git-upload-pack" {
+			http.Error(w, "unsupported service", http.StatusForbidden)
+			return
+		}
+		out, err := s.uploadPack(r, "--stateless-rpc", "--advertise-refs")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write([]byte("001e# service=git-upload-pack\n0000"))
+		_, _ = w.Write(out)
+	case r.Method == http.MethodPost && r.URL.Path == prefix+"/git-upload-pack":
+		out, err := s.uploadPack(r, "--stateless-rpc")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		_, _ = w.Write(out)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *smartHTTPGit) uploadPack(r *http.Request, args ...string) ([]byte, error) {
+	argv := append([]string{"upload-pack"}, args...)
+	argv = append(argv, s.repo)
+	cmd := exec.Command(s.git, argv...)
+	env := append([]string(nil), s.env...)
+	if proto := r.Header.Get("Git-Protocol"); proto != "" {
+		env = append(env, "GIT_PROTOCOL="+proto)
+	}
+	cmd.Env = env
+	cmd.Stdin = r.Body
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("upload-pack %v: %w: %s", args, err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
+// newSmartHTTPRepo prepares a bare repository served by smartHTTPGit and
+// returns its path and main commit.
+func newSmartHTTPRepo(t *testing.T, git string) (bare, head string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "src")
+	head = initRepo(t, git, src)
+	bare = filepath.Join(t.TempDir(), "repo.git")
+	gitAt(t, git, t.TempDir(), "clone", "--bare", "--quiet", src, bare)
+	return bare, head
+}
+
+// TestPrivateHTTPSFetchEndToEnd is the whole private HTTPS path against real
+// git: a TLS server requiring Basic Auth, a token file under DIR/tokens, the
+// generated askpass wrapper, and DIR/git_ca_bundle.pem. It checks that the
+// token and username never reach argv, errors or the bundle detail.
+func TestPrivateHTTPSFetchEndToEnd(t *testing.T) {
+	git := testGit(t)
+	dirs := newManagedDirs(t)
+	bare, head := newSmartHTTPRepo(t, git)
+
+	const username = "luwu-bot"
+	const token = "secret-token-value-0123456789"
+	writeManagedToken(t, dirs.dir, "github_ro", username, token, 0o600)
+
+	handler := &smartHTTPGit{git: git, repo: bare, env: testGitEnv(t), username: username, password: token}
+	srv := httptest.NewTLSServer(handler)
+	defer srv.Close()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	caPath := filepath.Join(dirs.dir, GitCABundle)
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("写不了 CA 包: %v", err)
+	}
+
+	f := dirs.fetcher(t)
+	rec := &recordingGitRunner{inner: f.Runner}
+	f.Runner = rec
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("找不到测试可执行文件: %v", err)
+	}
+	f.AskpassCommand = []string{exe, "__git-askpass"}
+
+	ctx := context.Background()
+	in := FetchInput{Remote: srv.URL + "/repo.git", Ref: "main", CredentialRef: "github_ro"}
+	oid, err := f.Resolve(ctx, in)
+	if err != nil {
+		t.Fatalf("Resolve 失败: %v", err)
+	}
+	if oid != head {
+		t.Fatalf("Resolve = %s, 期望 %s", oid, head)
+	}
+	bundle, err := f.Bundle(ctx, in, oid)
+	if err != nil {
+		t.Fatalf("Bundle 失败: %v", err)
+	}
+	defer os.Remove(bundle.Path)
+	if bundle.OID != head || bundle.Size <= 0 {
+		t.Fatalf("bundle = %+v", bundle)
+	}
+	mustContain(t, bundle.Detail, "managed token github_ro", redactRemote(srv.URL))
+	mustNotContain(t, bundle.Detail, token, username)
+
+	hits, denied := handler.counters()
+	if hits == 0 || denied == 0 {
+		t.Fatalf("服务器没有经历 401 → 认证流程: authHits=%d denied=%d", hits, denied)
+	}
+
+	seenLS, seenFetch := false, false
+	for _, run := range rec.snapshot() {
+		joined := strings.Join(run.argv, " ")
+		mustNotContain(t, joined, token, username)
+		for _, arg := range run.argv {
+			if strings.Contains(arg, token) || strings.Contains(arg, username) {
+				t.Errorf("argv 里出现凭据明文: %v", run.argv)
+			}
+		}
+		if got := envValue(run.env, "GIT_SSL_CAINFO"); got != caPath {
+			t.Errorf("GIT_SSL_CAINFO = %q, 期望 %q (%v)", got, caPath, run.argv)
+		}
+		if got := envValue(run.env, askpassTokenEnv); got == "" {
+			t.Errorf("没有注入 %s: %v", askpassTokenEnv, run.argv)
+		}
+		if got := envValue(run.env, "GIT_ASKPASS"); got == "" {
+			t.Errorf("没有注入 GIT_ASKPASS: %v", run.argv)
+		}
+		if len(run.argv) >= 5 && run.argv[0] == "-c" && run.argv[1] == "http.followRedirects=false" {
+			if run.argv[2] != "-c" || run.argv[3] != "credential.helper=" {
+				t.Errorf("凭据 HTTP 命令没有清空 credential helper: %v", run.argv)
+			}
+			switch run.argv[4] {
+			case "ls-remote":
+				seenLS = true
+			case "fetch":
+				seenFetch = true
+			}
+		}
+	}
+	if !seenLS || !seenFetch {
+		t.Fatalf("ls-remote 或 fetch 缺少 -c http.followRedirects=false: seenLS=%v seenFetch=%v", seenLS, seenFetch)
+	}
+}
+
+// TestPlaintextHTTPFetchAndRevocation covers the allow-listed plaintext HTTP
+// path against a real HTTP server: default refusal, exact host:port match,
+// authenticated fetch with the askpass wrapper, the 明文 HTTP markers, and that
+// deleting the token file immediately breaks both Resolve and Bundle while the
+// old mirror is never reused by another reference or anonymous access.
+func TestPlaintextHTTPFetchAndRevocation(t *testing.T) {
+	git := testGit(t)
+	dirs := newManagedDirs(t)
+	bare, head := newSmartHTTPRepo(t, git)
+
+	const username = "luwu-bot"
+	const token = "plain-http-token-value"
+	writeManagedToken(t, dirs.dir, "github_ro", username, token, 0o600)
+
+	handler := &smartHTTPGit{git: git, repo: bare, env: testGitEnv(t), username: username, password: token}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatalf("解析测试服务器地址失败: %v", err)
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+		t.Fatalf("解析测试服务器端口失败: %v", err)
+	}
+	otherPort := port + 1
+	if otherPort > 65535 {
+		otherPort = port - 1
+	}
+
+	ctx := context.Background()
+	in := FetchInput{Remote: srv.URL + "/repo.git", Ref: "main", CredentialRef: "github_ro"}
+
+	// Default: refused before anything is dialled.
+	denied := dirs.fetcher(t)
+	if _, _, _, err := denied.resolveSource(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("默认应当拒绝明文 HTTP: %v", err)
+	}
+
+	allow, err := ParseHTTPAllowHosts([]string{hostPort})
+	if err != nil {
+		t.Fatalf("ParseHTTPAllowHosts: %v", err)
+	}
+	// A different port does not match: the whitelist is exact host:port.
+	mismatch := dirs.fetcher(t)
+	mismatch.HTTPAllowHosts = []string{net.JoinHostPort(host, fmt.Sprint(otherPort))}
+	if _, _, _, err := mismatch.resolveSource(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("不同端口的白名单不该放行: %v", err)
+	}
+
+	f := dirs.fetcher(t)
+	f.HTTPAllowHosts = allow
+	rec := &recordingGitRunner{inner: f.Runner}
+	f.Runner = rec
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("找不到测试可执行文件: %v", err)
+	}
+	f.AskpassCommand = []string{exe, "__git-askpass"}
+
+	oid, err := f.Resolve(ctx, in)
+	if err != nil {
+		t.Fatalf("Resolve 失败: %v", err)
+	}
+	if oid != head {
+		t.Fatalf("Resolve = %s, 期望 %s", oid, head)
+	}
+	bundle, err := f.Bundle(ctx, in, oid)
+	if err != nil {
+		t.Fatalf("Bundle 失败: %v", err)
+	}
+	defer os.Remove(bundle.Path)
+	mustContain(t, bundle.Detail, "明文 HTTP", "managed token github_ro")
+	mustNotContain(t, bundle.Detail, token, username)
+
+	seenLS, seenFetch := false, false
+	for _, run := range rec.snapshot() {
+		joined := strings.Join(run.argv, " ")
+		mustNotContain(t, joined, token, username)
+		if len(run.argv) >= 5 && run.argv[0] == "-c" && run.argv[1] == "http.followRedirects=false" {
+			if run.argv[2] != "-c" || run.argv[3] != "credential.helper=" {
+				t.Errorf("凭据 HTTP 命令没有清空 credential helper: %v", run.argv)
+			}
+			switch run.argv[4] {
+			case "ls-remote":
+				seenLS = true
+			case "fetch":
+				seenFetch = true
+			}
+		}
+		if got := envValue(run.env, "GIT_ALLOW_PROTOCOL"); got != "http" {
+			t.Errorf("GIT_ALLOW_PROTOCOL = %q, want http", got)
+		}
+	}
+	if !seenLS || !seenFetch {
+		t.Fatalf("ls-remote 或 fetch 缺少 -c http.followRedirects=false: seenLS=%v seenFetch=%v", seenLS, seenFetch)
+	}
+
+	// The mirror exists under the reference's own cache path, and anonymous
+	// access never shares it.
+	oldCache := f.cachePath(gitSource{Value: srv.URL + "/repo.git", Kind: remoteHTTP, CredentialRef: "github_ro"})
+	if info, err := os.Stat(oldCache); err != nil || !info.IsDir() {
+		t.Fatalf("带引用的镜像没有建在它自己的缓存路径上: %v", err)
+	}
+	anonCache := f.cachePath(gitSource{Value: srv.URL + "/repo.git", Kind: remoteHTTP})
+	otherCache := f.cachePath(gitSource{Value: srv.URL + "/repo.git", Kind: remoteHTTP, CredentialRef: "other_ro"})
+	if anonCache == oldCache || otherCache == oldCache || anonCache == otherCache {
+		t.Fatalf("缓存没有按凭据引用隔离: old=%s anon=%s other=%s", oldCache, anonCache, otherCache)
+	}
+
+	// Revoke: deleting the token file breaks both Resolve and Bundle at once,
+	// even though the old mirror is still on disk.
+	if err := os.Remove(filepath.Join(dirs.dir, TokensDir, "github_ro")); err != nil {
+		t.Fatalf("删除令牌文件: %v", err)
+	}
+	if _, err := f.Resolve(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("撤销后 Resolve 应当失败: %v", err)
+	}
+	if _, err := f.Bundle(ctx, in, oid); !errors.Is(err, GitError) {
+		t.Fatalf("撤销后 Bundle 应当失败: %v", err)
+	}
+	// Renaming is the same revocation.
+	writeManagedToken(t, dirs.dir, "renamed_ro", username, token, 0o600)
+	if _, err := f.Resolve(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("改名后旧引用 Resolve 应当失败: %v", err)
+	}
+
+	// A wrong token fails, and the error carries neither the token nor the
+	// username.
+	writeManagedToken(t, dirs.dir, "wrong_ro", username, "wrong-token-value", 0o600)
+	wrong := FetchInput{Remote: srv.URL + "/repo.git", Ref: "main", CredentialRef: "wrong_ro"}
+	_, err = f.Resolve(ctx, wrong)
+	if err == nil {
+		t.Fatal("错误令牌不该成功")
+	}
+	if !errors.Is(err, GitError) {
+		t.Fatalf("错误令牌的错误不是 GitError: %v", err)
+	}
+	mustNotContain(t, err.Error(), "wrong-token-value", username, token)
+}
+
+// TestDirCredentialSourceLeavesAnEmptyTokenReferenceEmpty checks the token
+// half behaves like the SSH half for an empty reference.
+func TestDirCredentialSourceLeavesAnEmptyTokenReferenceEmpty(t *testing.T) {
+	src := DirCredentialSource{Dir: t.TempDir()}
+	got, err := src.GitTokenCredential(context.Background(), "  ")
+	if err != nil {
+		t.Fatalf("空凭据引用不该报错: %v", err)
+	}
+	if len(got.Env) != 0 || got.Detail != "" {
+		t.Fatalf("空凭据引用应当什么都不返回: %+v", got)
+	}
+	if _, err := src.GitTokenCredential(context.Background(), "agent"); !errors.Is(err, GitError) {
+		t.Fatalf("agent 用于 HTTPS 凭据应当被拒绝: %v", err)
 	}
 }

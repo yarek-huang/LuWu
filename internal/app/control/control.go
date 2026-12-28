@@ -125,6 +125,11 @@ type Config struct {
 	// turning it on hands this service the right to install software on the
 	// nodes a person registered.
 	ManagedNodes *managedssh.Manager
+
+	// GitHTTPAllowHosts is the operator's plaintext HTTP allow list: exact
+	// host:port entries already validated by provision.ParseHTTPAllowHosts.
+	// Empty (the default) refuses every http:// repository source.
+	GitHTTPAllowHosts []string
 }
 
 func (c Config) normalize() Config {
@@ -519,11 +524,12 @@ func (c *Control) openProvision(ctx context.Context) error {
 		return nil
 	}
 	svc := provision.New(provision.Options{
-		Store:     c.store,
-		Connector: c.cfg.ManagedNodes,
-		Probe:     c.cfg.NodeProbe,
-		Now:       c.cfg.Now,
-		Logger:    c.cfg.Logger,
+		Store:             c.store,
+		Connector:         c.cfg.ManagedNodes,
+		Probe:             c.cfg.NodeProbe,
+		GitHTTPAllowHosts: c.cfg.GitHTTPAllowHosts,
+		Now:               c.cfg.Now,
+		Logger:            c.cfg.Logger,
 	})
 	if svc == nil || !svc.Enabled() {
 		return nil
