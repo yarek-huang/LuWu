@@ -2349,6 +2349,10 @@ func TestPrivateHTTPSFetchEndToEnd(t *testing.T) {
 	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
 		t.Fatalf("写不了 CA 包: %v", err)
 	}
+	resolvedCA, err := filepath.EvalSymlinks(caPath)
+	if err != nil {
+		t.Fatalf("解析 CA 路径失败: %v", err)
+	}
 
 	f := dirs.fetcher(t)
 	rec := &recordingGitRunner{inner: f.Runner}
@@ -2393,8 +2397,8 @@ func TestPrivateHTTPSFetchEndToEnd(t *testing.T) {
 				t.Errorf("argv 里出现凭据明文: %v", run.argv)
 			}
 		}
-		if got := envValue(run.env, "GIT_SSL_CAINFO"); got != caPath {
-			t.Errorf("GIT_SSL_CAINFO = %q, 期望 %q (%v)", got, caPath, run.argv)
+		if got := envValue(run.env, "GIT_SSL_CAINFO"); got != resolvedCA {
+			t.Errorf("GIT_SSL_CAINFO = %q, 期望 %q (%v)", got, resolvedCA, run.argv)
 		}
 		if got := envValue(run.env, askpassTokenEnv); got == "" {
 			t.Errorf("没有注入 %s: %v", askpassTokenEnv, run.argv)
