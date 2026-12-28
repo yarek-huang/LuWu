@@ -32,6 +32,7 @@ import {
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
   useAction,
+  type InfoContent,
 } from "../ui/controls";
 import {
   IconAlertTriangle,
@@ -50,6 +51,69 @@ const OS_OPTIONS: { value: string; label: string }[] = [
   { value: "windows", label: "Windows" },
   { value: "unknown", label: "未知" },
 ];
+
+// 表单字段的填写说明（Issue #57）：登记节点与追加端点共用同一份连接地址约束。
+const DISPLAY_NAME_INFO: InfoContent = {
+  summary: "给人看的节点名称，只用于界面显示，不参与节点身份识别。",
+  examples: [
+    { label: "Mac mini", value: "mac-mini" },
+    { label: "Ubuntu 构建机", value: "ubuntu-build" },
+  ],
+};
+
+const ALLOWED_ROOT_INFO: InfoContent = {
+  summary: "节点上允许仓库副本存在的绝对路径；不能包含 . 或 .. 路径段。",
+  constraints: ["必须是绝对路径", "不能包含 . 或 .. 路径段"],
+  examples: [
+    { label: "Linux", value: "/srv/luwu" },
+    { label: "macOS", value: "/Users/you/work" },
+    { label: "Windows", value: "D:/luwu" },
+  ],
+};
+
+const NODE_OS_INFO: InfoContent = {
+  summary: "节点上报与工作树路径规则参考的系统类型，只接受 Linux / macOS / Windows / 未知。",
+  constraints: ["只接受 Linux、macOS、Windows、未知四种取值"],
+};
+
+const CONNECTION_REF_INFO: InfoContent = {
+  summary:
+    "这是你自己起的连接引用（例如 SSH 别名或本机端点名），需与服务端 --runtime-config 里 connections 的键一致。",
+  constraints: ["不能为空，不超过 200 字符", "不能含空白或控制字符", "同一地址不能共享给两个节点"],
+  examples: [
+    { label: "SSH 别名", value: "mac-mini" },
+    { label: "本机端点", value: "local-1" },
+  ],
+};
+
+const CHECK_MODE_INFO: InfoContent = {
+  summary:
+    "观测（probe）是唯一可信来源，需要服务启动时带 --runtime-config；客户端自报只是人工记录，永远标为不可信、不能当证据。",
+};
+
+const CHECK_ENDPOINT_INFO: InfoContent = {
+  summary: "指定这次检查走哪个端点；留空使用该节点的第一个端点。",
+};
+
+const CHECK_NOTE_INFO: InfoContent = {
+  summary: "只作记录说明，不参与可信判定。",
+};
+
+const SELF_REPORT_VERSION_INFO: InfoContent = {
+  summary: "客户端自报的版本号，只作记录，永远标为不可信。",
+  examples: [{ value: "0.4.0" }],
+};
+
+const SELF_REPORT_GENERATION_INFO: InfoContent = {
+  summary: "客户端自报的整数代号，只作记录，永远标为不可信。",
+  examples: [{ value: "7" }],
+};
+
+const SELF_REPORT_TOOLS_INFO: InfoContent = {
+  summary: "客户端自报的工具清单，只作记录，永远标为不可信。",
+  constraints: ["每行一个工具，格式：名字:版本:可用(y/n)"],
+  examples: [{ value: "codex:1.2.0:y" }],
+};
 
 // 版式只用既有设计系统的类，个别排布（工具栏、检查卡栅格、琥珀提示框）就近内联，不改 styles.css。
 const TOOLBAR: CSSProperties = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
@@ -319,22 +383,24 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
             void submitRegister();
           }}
         >
-          <Field label="显示名">
+          <Field label="显示名" info={DISPLAY_NAME_INFO}>
             <TextInput
               aria-label="节点显示名"
+              placeholder="例如：mac-mini"
               value={form.displayName}
               onChange={(ev) => setForm({ ...form, displayName: ev.target.value })}
             />
           </Field>
-          <Field label="允许的根目录" hint="绝对路径，不含 . 或 .. 段">
+          <Field label="允许的根目录" hint="绝对路径，不含 . 或 .. 段" info={ALLOWED_ROOT_INFO}>
             <TextInput
               aria-label="允许的根目录"
               mono
+              placeholder="例如：/srv/luwu"
               value={form.allowedRoot}
               onChange={(ev) => setForm({ ...form, allowedRoot: ev.target.value })}
             />
           </Field>
-          <Field label="操作系统">
+          <Field label="操作系统" info={NODE_OS_INFO}>
             <Select
               aria-label="操作系统"
               value={form.os}
@@ -347,10 +413,11 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
               ))}
             </Select>
           </Field>
-          <Field label="连接地址" hint="不含空白或控制字符">
+          <Field label="连接地址" hint="不含空白或控制字符" info={CONNECTION_REF_INFO}>
             <TextInput
               aria-label="连接地址"
               mono
+              placeholder="例如：mac-mini"
               value={form.connectionRef}
               onChange={(ev) => setForm({ ...form, connectionRef: ev.target.value })}
             />
@@ -576,10 +643,11 @@ function EndpointSection(props: {
             void submit();
           }}
         >
-          <Field label="新的连接地址">
+          <Field label="新的连接地址" info={CONNECTION_REF_INFO}>
             <TextInput
               aria-label="新的连接地址"
               mono
+              placeholder="例如：mac-mini"
               value={endpointRef}
               onChange={(ev) => setEndpointRef(ev.target.value)}
             />
@@ -645,7 +713,7 @@ function CheckSection(props: {
             void submit();
           }}
         >
-          <Field label="检查方式">
+          <Field label="检查方式" info={CHECK_MODE_INFO}>
             <Select
               aria-label="检查方式"
               value={mode}
@@ -655,7 +723,7 @@ function CheckSection(props: {
               <option value="self_report">客户端自报（不可信）</option>
             </Select>
           </Field>
-          <Field label="指定端点（可选）" hint="留空则用这个节点的第一个端点">
+          <Field label="指定端点（可选）" hint="留空则用这个节点的第一个端点" info={CHECK_ENDPOINT_INFO}>
             <Select
               aria-label="检查的端点"
               value={endpointId}
@@ -669,8 +737,13 @@ function CheckSection(props: {
               ))}
             </Select>
           </Field>
-          <Field label="备注（可选）">
-            <TextInput aria-label="检查备注" value={note} onChange={(ev) => setNote(ev.target.value)} />
+          <Field label="备注（可选）" info={CHECK_NOTE_INFO}>
+            <TextInput
+              aria-label="检查备注"
+              placeholder="例如：升级后复查"
+              value={note}
+              onChange={(ev) => setNote(ev.target.value)}
+            />
           </Field>
           {mode === "self_report" && (
             <div style={PENDING_BOX} role="note">
@@ -683,26 +756,29 @@ function CheckSection(props: {
           )}
           {mode === "self_report" && (
             <>
-              <Field label="自报的版本">
+              <Field label="自报的版本" info={SELF_REPORT_VERSION_INFO}>
                 <TextInput
                   aria-label="自报的版本"
                   mono
+                  placeholder="例如：0.4.0"
                   value={selfReport.version}
                   onChange={(ev) => setSelfReport({ ...selfReport, version: ev.target.value })}
                 />
               </Field>
-              <Field label="自报的代号">
+              <Field label="自报的代号" info={SELF_REPORT_GENERATION_INFO}>
                 <TextInput
                   aria-label="自报的代号"
                   mono
+                  placeholder="例如：7"
                   value={selfReport.generation}
                   onChange={(ev) => setSelfReport({ ...selfReport, generation: ev.target.value })}
                 />
               </Field>
-              <Field label="自报的工具" hint="每行一个：名字:版本:可用(y/n)">
+              <Field label="自报的工具" hint="每行一个：名字:版本:可用(y/n)" info={SELF_REPORT_TOOLS_INFO}>
                 <TextArea
                   aria-label="自报的工具"
                   rows={2}
+                  placeholder="codex:1.2.0:y"
                   value={selfReport.tools}
                   onChange={(ev) => setSelfReport({ ...selfReport, tools: ev.target.value })}
                 />

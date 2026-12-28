@@ -11,17 +11,23 @@
 // 未绑定任务的终端一样能看只读画面并接管输入。快处栏解除成功后自动推进到下一条
 // 待处理阻塞，连续解阻不用回到列表。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import type { InboxItem, LuWuClient } from "../../api/client";
 import { FactsSummary } from "../facts/FactsSummary";
 import {
   BlockResolveDialog,
+  InfoTip,
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
+  type InfoContent,
 } from "../ui/controls";
 import { IconCheck, IconEye, IconTerminal } from "../ui/icons";
 import { TriageDrawer } from "./TriageDrawer";
+
+const TASK_FILTER_INFO: InfoContent = {
+  summary: "按任务筛选待处理的阻塞；选「全部任务」时也包含未绑定任务的终端。",
+};
 
 export type InboxPageProps = {
   client: LuWuClient;
@@ -39,6 +45,7 @@ export type InboxPageProps = {
 
 export function InboxPage(props: InboxPageProps): JSX.Element {
   const { client, onPendingCount, onBlocksChanged } = props;
+  const filterId = `inbox-task-filter-${useId().replace(/:/g, "")}`;
   const [items, setItems] = useState<InboxItem[] | null>(null);
   // 按真实 task_id 过滤：只看某个任务的阻塞，或看全部未绑定任务之外的所有项。
   const [taskFilter, setTaskFilter] = useState<string>("");
@@ -269,9 +276,13 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
       {items === null && <p className="ledger__session">正在读取待处理……</p>}
 
       {items !== null && taskOptions.length > 0 && (
-        <label className="ledger__filter">
-          只看任务
+        <div className="ledger__filter">
+          <span className="field__head">
+            <label htmlFor={filterId}>只看任务</label>
+            <InfoTip label="只看任务" info={TASK_FILTER_INFO} />
+          </span>
           <select
+            id={filterId}
             className="input input--sm"
             value={taskFilter}
             onChange={(event) => setTaskFilter(event.target.value)}
@@ -286,7 +297,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
               );
             })}
           </select>
-        </label>
+        </div>
       )}
 
       {items !== null && visible.length === 0 && (

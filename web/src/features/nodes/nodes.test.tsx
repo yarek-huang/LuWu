@@ -410,4 +410,78 @@ describe("节点页", () => {
     await waitFor(() => expect(screen.getByText("还没有节点")).toBeTruthy());
     expect(screen.getByText(/先登记一个节点和它的第一个入口/)).toBeTruthy();
   });
+
+  it("登记节点抽屉的字段 ⓘ 展示约束与示例，示例可复制；Escape 只关浮层不关抽屉", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const client = makeClient();
+    await withClipboard({ writeText }, async () => {
+      render(<NodesPage client={client} />);
+      await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "登记节点" }));
+      const drawer = screen.getByRole("dialog", { name: "登记节点" });
+
+      // 允许的根目录：说明里给出绝对路径约束与三个平台的示例，示例旁可复制。
+      fireEvent.click(within(drawer).getByRole("button", { name: "允许的根目录填写说明" }));
+      let popover = screen.getByRole("region", { name: "允许的根目录填写说明" });
+      expect(within(popover).getByText("节点上允许仓库副本存在的绝对路径；不能包含 . 或 .. 路径段。")).toBeTruthy();
+      expect(within(popover).getByText("必须是绝对路径")).toBeTruthy();
+      expect(within(popover).getByText("不能包含 . 或 .. 路径段")).toBeTruthy();
+      expect(within(popover).getByText("/srv/luwu")).toBeTruthy();
+      expect(within(popover).getByText("/Users/you/work")).toBeTruthy();
+      expect(within(popover).getByText("D:/luwu")).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*\/srv\/luwu/ }));
+      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu");
+
+      // 第一次 Escape 只收起浮层并把焦点还给 ⓘ，抽屉还在。
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("region", { name: "允许的根目录填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "登记节点" })).toBeTruthy();
+      expect(document.activeElement).toBe(
+        within(drawer).getByRole("button", { name: "允许的根目录填写说明" }),
+      );
+
+      // 连接地址：说明里给出 --runtime-config 约束、字符限制与示例。
+      fireEvent.click(within(drawer).getByRole("button", { name: "连接地址填写说明" }));
+      popover = screen.getByRole("region", { name: "连接地址填写说明" });
+      expect(within(popover).getByText(/--runtime-config/)).toBeTruthy();
+      expect(within(popover).getByText("不能为空，不超过 200 字符")).toBeTruthy();
+      expect(within(popover).getByText("不能含空白或控制字符")).toBeTruthy();
+      expect(within(popover).getByText("mac-mini")).toBeTruthy();
+      expect(within(popover).getByText("local-1")).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*mac-mini/ }));
+      expect(writeText).toHaveBeenLastCalledWith("mac-mini");
+
+      // 字段本身仍有合理 placeholder，且原有输入框仍能按标签命中。
+      expect((within(drawer).getByLabelText("允许的根目录") as HTMLInputElement).placeholder).toContain(
+        "/srv/luwu",
+      );
+      expect((within(drawer).getByLabelText("连接地址") as HTMLInputElement).placeholder).toContain(
+        "mac-mini",
+      );
+      expect(client.createNode).not.toHaveBeenCalled();
+    });
+  });
+
+  it("发起检查分区的字段 ⓘ 说明观测与自报的可信差别，自报字段给出格式示例", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "检查方式填写说明" }));
+    const modePopover = screen.getByRole("region", { name: "检查方式填写说明" });
+    expect(within(modePopover).getByText(/唯一可信来源/)).toBeTruthy();
+    expect(within(modePopover).getByText(/永远标为不可信/)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "检查方式填写说明" })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("检查方式"), { target: { value: "self_report" } });
+    fireEvent.click(screen.getByRole("button", { name: "自报的工具填写说明" }));
+    const toolsPopover = screen.getByRole("region", { name: "自报的工具填写说明" });
+    expect(within(toolsPopover).getByText("每行一个工具，格式：名字:版本:可用(y/n)")).toBeTruthy();
+    expect(within(toolsPopover).getByText("codex:1.2.0:y")).toBeTruthy();
+    expect((screen.getByLabelText("自报的工具") as HTMLTextAreaElement).placeholder).toBe(
+      "codex:1.2.0:y",
+    );
+  });
 });

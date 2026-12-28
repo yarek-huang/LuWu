@@ -15,12 +15,20 @@ import { FactsBlock } from "../facts/FactsSummary";
 import {
   Alert,
   EntityChip,
+  Field,
   RESOLVE_REASON_CHIPS,
   TextInput,
+  type InfoContent,
 } from "../ui/controls";
 import { IconArrowRight, IconCheck, IconX } from "../ui/icons";
 
 const DEFAULT_TRIAGE_REASON: string = RESOLVE_REASON_CHIPS[0];
+
+const TRIAGE_REASON_INFO: InfoContent = {
+  summary:
+    "已读不会把阻塞移出待处理；只有确认它不再阻塞才在这里解除。解除会关闭本次发生，复发会记为新一次。",
+  examples: [{ value: "已在终端里确认" }],
+};
 
 export type TriageDrawerProps = {
   client: LuWuClient;
@@ -127,13 +135,15 @@ export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
             );
           })}
         </div>
-        <TextInput
-          aria-label="快处解除原因"
-          className="input--block"
-          value={reason}
-          placeholder="例如：已在终端里确认"
-          onChange={(event) => setReason(event.target.value)}
-        />
+        <Field label="快处解除原因" info={TRIAGE_REASON_INFO}>
+          <TextInput
+            aria-label="快处解除原因"
+            className="input--block"
+            value={reason}
+            placeholder="例如：已在终端里确认"
+            onChange={(event) => setReason(event.target.value)}
+          />
+        </Field>
         <Alert message={error} />
         <div className="chip-row">
           {!read && (

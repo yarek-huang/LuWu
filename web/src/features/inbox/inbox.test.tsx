@@ -125,6 +125,18 @@ function inboxClient(initial: InboxItem[]) {
   return { client, store, inbox, resolveBlock, markBlockRead, terminalTicket, eventsAfter };
 }
 
+/** withClipboard 临时挂一个剪贴板替身，结束后原样还原。 */
+async function withClipboard<T>(value: unknown, run: () => Promise<T>): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value, configurable: true });
+  try {
+    return await run();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  }
+}
+
 function panel(): HTMLElement {
   return screen.getByRole("complementary", { name: "现场终端快处" });
 }
@@ -435,5 +447,60 @@ describe("收件箱任务过滤下拉的可读标题", () => {
     await waitFor(() => expect(getTask).toHaveBeenCalled());
     expect(optionAt(select, 1).textContent).toBe("task-9");
     expect(optionAt(select, 1).value).toBe("task-9");
+  });
+
+  it("只看任务下拉旁的 ⓘ 展开说明，select 的可访问名与过滤行为不变", async () => {
+    const bound = inboxItem("blk-a", "task-9");
+    const unbound = inboxItem("blk-b");
+    const { client } = inboxClient([bound, unbound]);
+
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-a")).toBeTruthy());
+    const select = screen.getByLabelText("只看任务") as HTMLSelectElement;
+    expect(select.tagName).toBe("SELECT");
+
+    const trigger = screen.getByRole("button", { name: "只看任务填写说明" });
+    fireEvent.click(trigger);
+    const popover = screen.getByRole("region", { name: "只看任务填写说明" });
+    expect(within(popover).getByText(/未绑定任务的终端/)).toBeTruthy();
+
+    // 再点 ⓘ 收起浮层，下拉仍能按任务过滤。
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("region", { name: "只看任务填写说明" })).toBeNull();
+    fireEvent.change(select, { target: { value: "task-9" } });
+    await waitFor(() => expect(screen.queryByText("终端 blk-b")).toBeNull());
+    expect(screen.getByText("终端 blk-a")).toBeTruthy();
+  });
+});
+
+describe("收件箱快处解除原因的填写说明", () => {
+  it("快处解除原因的 ⓘ 说明已读与解除的区别，示例可复制且不改输入框内容", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const item = inboxItem("blk-1", "task-1");
+    const { client } = inboxClient([item]);
+
+    await withClipboard({ writeText }, async () => {
+      render(<InboxPage client={client} />);
+      await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "就地处理" }));
+      await waitFor(() => expect(panel()).toBeTruthy());
+
+      const aside = panel();
+      const input = within(aside).getByLabelText("快处解除原因") as HTMLInputElement;
+      expect(input.value).toBe("已在终端里确认");
+
+      fireEvent.click(within(aside).getByRole("button", { name: "快处解除原因填写说明" }));
+      const popover = screen.getByRole("region", { name: "快处解除原因填写说明" });
+      expect(within(popover).getByText(/已读不会把阻塞移出待处理/)).toBeTruthy();
+      expect(within(popover).getByText(/复发会记为新一次/)).toBeTruthy();
+      expect(within(popover).getByText("已在终端里确认")).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*已在终端里确认/ }));
+      expect(writeText).toHaveBeenLastCalledWith("已在终端里确认");
+
+      // 浮层打开时输入框内容与可访问名都不受影响。
+      expect(input.value).toBe("已在终端里确认");
+      fireEvent.change(input, { target: { value: "人工确认解除" } });
+      expect(input.value).toBe("人工确认解除");
+    });
   });
 });
