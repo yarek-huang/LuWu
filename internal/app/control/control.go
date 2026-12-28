@@ -40,7 +40,7 @@ import (
 type DispatchFactory func(store *sqlite.Store, blobs *blob.Store) *dispatch.Service
 
 // Version identifies this build in health reports and backup manifests.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // Names of the files that live in a control data directory.
 const (
