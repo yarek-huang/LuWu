@@ -4,7 +4,7 @@
 
 ## 离线阅读
 
-若外层 ZIP 中有 `luwu-guide-0.1.3.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.1.3.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转。旧构建没有手册时可直接阅读仓库在线版。
+若外层 ZIP 中有 `luwu-guide-0.1.3.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.1.3.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转；交互流程泳道图是 HTML 页面，用浏览器打开 `docs/usage/interaction-swimlane.html`（无外链，离线可用）。旧构建没有手册时可直接阅读仓库在线版。
 
 ## 选包
 
@@ -37,5 +37,6 @@
 
 ## 使用与维护
 
-- [首次使用](../usage/quick-start.md) · [项目与仓库](../usage/project.md) · [Bot 与编码程序](../usage/bot.md) · [任务与验收](../usage/task.md)
+- [使用手册目录](../usage/README.md) · [首次使用](../usage/quick-start.md) · [项目与仓库](../usage/project.md) · [Bot 与编码程序](../usage/bot.md) · [任务与验收](../usage/task.md)
+- [交互流程总览](../usage/interaction.md) · [交互流程泳道图（HTML）](../usage/interaction-swimlane.html)
 - [备份与只读恢复](../operations/backup.md) · [升级与回退](../operations/upgrade.md) · [安全配置](../operations/security.md) · [故障排查](../operations/troubleshooting.md)

@@ -30,7 +30,7 @@ function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-// 临时夹具：三个说明目录 + 若干 .md，另外塞进一个非 .md 文件和一个嵌套子目录。
+// 临时夹具：三个说明目录 + 若干 .md 与一张 .html 页面，另外塞进一个非 .md/.html 文件和一个嵌套子目录。
 function makeDocsFixture(root) {
   const write = (rel, text) => {
     const abs = path.join(root, ...rel.split('/'));
@@ -41,8 +41,9 @@ function makeDocsFixture(root) {
   write('docs/installation/mac.md', '# macOS\n');
   write('docs/usage/README.md', '# 用法\n');
   write('docs/usage/nested/deep.md', '# 嵌套\n');
+  write('docs/usage/swimlane.html', '<!doctype html><title>泳道图</title>\n');
   write('docs/operations/README.md', '# 运维\n');
-  write('docs/usage/notes.txt', '不是 markdown，不该进包\n');
+  write('docs/usage/notes.txt', '不是 markdown 或 html，不该进包\n');
   write('docs/usage/.gitkeep', '');
   write('docs/other/README.md', '# 不在三个目录里，不该进包\n');
   return root;
@@ -71,7 +72,7 @@ function tarFieldNames(tar) {
   return names;
 }
 
-test('说明包收齐三个目录的全部 .md，保持相对路径，入口在 docs/installation/README.md', () => {
+test('说明包收齐三个目录的全部 .md 与 .html，保持相对路径，入口在 docs/installation/README.md', () => {
   const root = makeDocsFixture(tempDir('luwu-guide-'));
   try {
     const built = guide.buildGuide(root, VERSION);
@@ -82,13 +83,14 @@ test('说明包收齐三个目录的全部 .md，保持相对路径，入口在 
       'docs/operations/README.md',
       'docs/usage/README.md',
       'docs/usage/nested/deep.md',
+      'docs/usage/swimlane.html',
     ]);
 
     const tarball = zlib.gunzipSync(built.buffer);
     for (const name of built.files) {
       assert.ok(tarball.includes(Buffer.from(name)), `${name} 必须按仓库相对路径出现在 tar 里`);
     }
-    assert.equal(tarball.includes(Buffer.from('notes.txt')), false, '非 .md 不进包');
+    assert.equal(tarball.includes(Buffer.from('notes.txt')), false, '非 .md / .html 不进包');
     assert.equal(tarball.includes(Buffer.from('.gitkeep')), false, '隐藏文件不进包');
     assert.equal(tarball.includes(Buffer.from('docs/other')), false, '三个目录之外的不进包');
 
@@ -139,7 +141,7 @@ test('缺目录、缺入口、空目录都直接失败', () => {
     assert.throws(() => guide.collectGuideFiles(missing), /缺少离线说明目录 docs\/operations/);
 
     fs.mkdirSync(path.join(missing, 'docs', 'operations'), { recursive: true });
-    assert.throws(() => guide.collectGuideFiles(missing), /docs\/operations 里没有任何 \.md/);
+    assert.throws(() => guide.collectGuideFiles(missing), /docs\/operations 里没有任何 \.md 或 \.html/);
 
     fs.writeFileSync(path.join(missing, 'docs', 'operations', 'runbook.md'), '# 运维\n');
     fs.rmSync(path.join(missing, 'docs', 'installation', 'README.md'));
@@ -149,7 +151,7 @@ test('缺目录、缺入口、空目录都直接失败', () => {
   }
 });
 
-test('说明包内容契约：只认三个目录下的 .md，且入口必须非空', () => {
+test('说明包内容契约：只认三个目录下的 .md 与 .html，且入口必须非空', () => {
   const entries = (overrides) => [
     { path: 'docs/installation/README.md', content: '# 安装\n' },
     { path: 'docs/usage/README.md', content: '# 用法\n' },
@@ -157,6 +159,14 @@ test('说明包内容契约：只认三个目录下的 .md，且入口必须非�
     ...overrides,
   ];
   assert.doesNotThrow(() => guide.assertGuideArchive(guide.createGuideArchive(entries([])), 'ok'));
+  assert.doesNotThrow(
+    () =>
+      guide.assertGuideArchive(
+        guide.createGuideArchive(entries([{ path: 'docs/usage/swimlane.html', content: '<html></html>\n' }])),
+        'ok',
+      ),
+    '.html 页面（泳道图）属于说明包',
+  );
 
   assert.throws(
     () => guide.assertGuideArchive(guide.createGuideArchive(entries([{ path: 'src/main.go', content: 'x' }])), 'bad'),
@@ -164,7 +174,7 @@ test('说明包内容契约：只认三个目录下的 .md，且入口必须非�
   );
   assert.throws(
     () => guide.assertGuideArchive(guide.createGuideArchive(entries([{ path: 'docs/usage/notes.txt', content: 'x' }])), 'bad'),
-    /非 \.md 条目：docs\/usage\/notes\.txt/,
+    /非 \.md \/ \.html 条目：docs\/usage\/notes\.txt/,
   );
   assert.throws(
     () =>

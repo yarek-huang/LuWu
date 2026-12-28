@@ -1,0 +1,1092 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LuWu 交互流程泳道图 · v0.1.3</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Segoe UI", sans-serif;
+    color: #172033;
+    background: #f4f5f8;
+    overflow: hidden;
+  }
+  .topbar {
+    height: 72px; padding: 0 20px;
+    display: flex; align-items: center; gap: 18px;
+    background: #ffffff; border-bottom: 1px solid #e2e6ee;
+    position: relative; z-index: 30;
+  }
+  .brand { min-width: 0; }
+  .brand h1 { margin: 0; font-size: 17px; letter-spacing: .2px; }
+  .brand p { margin: 3px 0 0; font-size: 11.5px; color: #6a7489; }
+  .tabs { display: flex; gap: 4px; background: #eef1f6; border-radius: 9px; padding: 3px; }
+  .tabs button {
+    border: 0; background: transparent; border-radius: 7px;
+    padding: 7px 14px; font-size: 12.5px; color: #4a5366; cursor: pointer;
+    font-family: inherit; white-space: nowrap;
+  }
+  .tabs button.is-active { background: #fff; color: #172033; box-shadow: 0 1px 3px rgba(16,24,40,.12); font-weight: 600; }
+  .spacer { flex: 1; }
+  .tools { display: flex; align-items: center; gap: 8px; }
+  .search {
+    width: 190px; height: 34px; border: 1px solid #d6dbe6; border-radius: 8px;
+    padding: 0 10px; font-size: 12.5px; font-family: inherit; outline: none; background: #fff; color: #172033;
+  }
+  .search:focus { border-color: #7ba7ff; box-shadow: 0 0 0 3px rgba(59,130,246,.14); }
+  .zoom-group { display: flex; align-items: center; gap: 2px; background: #f1f3f8; border-radius: 8px; padding: 2px; }
+  .icon-btn {
+    width: 28px; height: 28px; border: 0; border-radius: 6px; background: transparent;
+    font-size: 15px; line-height: 1; color: #334; cursor: pointer; font-family: inherit;
+  }
+  .icon-btn:hover { background: #e2e7f1; }
+  .zoom-label { min-width: 44px; text-align: center; font-size: 11.5px; color: #55607a; font-variant-numeric: tabular-nums; }
+  .btn {
+    height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid #d6dbe6; background: #fff;
+    font-size: 12px; color: #334; cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .btn:hover { background: #f4f7ff; border-color: #b9c8e6; }
+  .btn.is-on { background: #172033; color: #fff; border-color: #172033; }
+  .phasebar {
+    height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 16px;
+    background: #fbfcfe; border-bottom: 1px solid #e6eaf2; overflow-x: auto; white-space: nowrap;
+    position: relative; z-index: 25;
+  }
+  .phasebar .p {
+    border: 1px solid #e1e6f0; background: #fff; border-radius: 999px; padding: 4px 11px;
+    font-size: 11.5px; color: #44506a; cursor: pointer; font-family: inherit; flex: none;
+  }
+  .phasebar .p b { font-weight: 700; color: #172033; margin-right: 4px; font-variant-numeric: tabular-nums; }
+  .phasebar .p:hover { border-color: #a9bce4; background: #f5f8ff; }
+  .legend {
+    position: absolute; left: 16px; bottom: 14px; z-index: 20;
+    background: rgba(255,255,255,.95); border: 1px solid #dfe4ee; border-radius: 10px;
+    padding: 9px 12px; font-size: 11px; color: #55607a;
+    display: flex; flex-wrap: wrap; gap: 4px 14px; max-width: calc(100vw - 420px);
+    box-shadow: 0 4px 14px rgba(20,30,60,.10);
+  }
+  .legend .lg { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; border: 1.5px solid; }
+  .lg-step i { background: #fff; border-color: #c4cbd9; }
+  .lg-auto i { background: #fff; border-color: #93b4f5; }
+  .lg-gate i { background: #fff3dd; border-color: #f0a93a; }
+  .lg-branch i { background: #fdecec; border-color: #e57676; border-style: dashed; }
+  .lg-state i { background: #e7faf5; border-color: #43bda5; }
+  .lg-api i { background: #f2f4f8; border-color: #a7b1c2; border-style: dashed; }
+  .legend .hint { color: #8a93a6; }
+
+  .stage-wrap { position: absolute; top: 112px; left: 0; right: 0; bottom: 0; }
+  .view { position: absolute; inset: 0; display: none; }
+  .view.is-active { display: block; }
+  .viewport { position: absolute; inset: 0; overflow: auto; cursor: grab; }
+  .viewport.is-dragging { cursor: grabbing; }
+  .stage { position: relative; }
+
+  .canvas { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+  .lane-band, .phase-band { position: absolute; border-radius: 10px; }
+  .lane-band { background: #ffffff; border: 1px solid #e7ebf3; }
+  .lane-band.alt { background: #fafbfd; }
+  .lane-head { position: absolute; left: 0; top: 0; bottom: 0; width: 158px; padding: 16px 12px 0 14px; border-right: 1px dashed #e2e7f0; }
+  .lane-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 7px; }
+  .lane-name { font-size: 13px; font-weight: 700; color: #1b2537; display: flex; align-items: center; }
+  .lane-sub { font-size: 10.5px; color: #8b94a8; margin-top: 5px; line-height: 1.35; }
+  .phase-band { background: rgba(96,125,180,.045); }
+  .phase-band.alt { background: rgba(96,125,180,.085); }
+  .phase-head { position: absolute; padding: 8px 10px 0; }
+  .phase-head .no { font-size: 10.5px; font-weight: 700; letter-spacing: 1px; color: #90a0bd; }
+  .phase-head .tt { font-size: 13.5px; font-weight: 700; color: #1f2a3f; margin-top: 2px; line-height: 1.25; }
+  .phase-head .ss { font-size: 10.5px; color: #7d879b; margin-top: 3px; line-height: 1.3; }
+
+  .edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+  .edges path { fill: none; stroke: #9aa8c2; stroke-width: 1.5; opacity: .55; }
+  .edges path.branch { stroke: #dc8b8b; stroke-dasharray: 5 4; opacity: .7; }
+  .edges path.back { stroke: #c99a4f; stroke-dasharray: 2 4; }
+  .edges path.is-hot { stroke: #2563eb; opacity: 1; stroke-width: 2.2; }
+  .edges path.is-hot.branch { stroke: #dc2626; }
+  .edges path.is-dim { opacity: .12; }
+
+  .node-layer { position: absolute; left: 0; top: 0; }
+  .node {
+    position: absolute; width: 252px; border: 1px solid #cfd6e3; border-radius: 9px;
+    background: #ffffff; padding: 8px 10px 9px 13px;
+    box-shadow: 0 1px 2px rgba(20,30,60,.05);
+    cursor: pointer; transition: box-shadow .12s, border-color .12s, opacity .15s;
+    user-select: none;
+  }
+  .node::before {
+    content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 2px;
+    background: #b3bccd;
+  }
+  .node:hover { box-shadow: 0 4px 12px rgba(20,30,60,.14); border-color: #a9b9d8; }
+  .node.is-selected { border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.18), 0 4px 12px rgba(20,30,60,.12); }
+  .node.is-dim { opacity: .22; }
+  .node.is-match { box-shadow: 0 0 0 3px rgba(245,158,11,.35); border-color: #f0a93a; }
+  .node .nt { font-size: 12.5px; font-weight: 600; line-height: 1.35; color: #172033; padding-right: 4px; }
+  .node .nn { font-size: 10.5px; line-height: 1.45; color: #6a7489; margin-top: 3px; }
+  .node .tag {
+    position: absolute; right: 7px; top: -8px; font-size: 9px; line-height: 1; padding: 3px 5px;
+    border-radius: 4px; border: 1px solid transparent; background: #fff; white-space: nowrap;
+  }
+  .node.k-auto { border-color: #b7cdf6; background: #fbfdff; }
+  .node.k-auto::before { background: #6f9cf0; }
+  .node.k-gate { border-color: #f0bf6b; background: #fffaf0; }
+  .node.k-gate::before { background: #f0a93a; }
+  .node.k-gate .tag { background: #fff3dd; border-color: #f3cd8c; color: #9a6600; }
+  .node.k-branch { border-color: #e79a9a; border-style: dashed; background: #fff7f7; }
+  .node.k-branch::before { background: #e26d6d; }
+  .node.k-branch .tag { background: #fdecec; border-color: #f0b4b4; color: #a12f2f; }
+  .node.k-state { border-color: #7fd4c2; background: #f3fdfa; }
+  .node.k-state::before { background: #2ba78f; }
+  .node.k-state .tag { background: #e7faf5; border-color: #a5e4d6; color: #17705f; }
+  .node.k-api { border-color: #bcc5d4; border-style: dashed; background: #f8f9fc; }
+  .node.k-api::before { background: #9aa6ba; }
+  .node.k-api .nt { color: #56607a; }
+  .node.k-api .tag { background: #eef1f6; border-color: #d2d9e6; color: #5f6a82; }
+  .node.k-step .tag { display: none; }
+  .node.k-auto .tag { display: none; }
+
+  .hide-api .k-api { display: none; }
+  .hide-api .edge-api { display: none; }
+
+  .panel {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 392px; z-index: 28;
+    background: #ffffff; border-left: 1px solid #dfe4ee;
+    box-shadow: -8px 0 24px rgba(20,30,60,.08);
+    transform: translateX(104%); transition: transform .18s ease;
+    display: flex; flex-direction: column;
+  }
+  .panel.is-open { transform: translateX(0); }
+  .panel__top { padding: 16px 16px 10px; border-bottom: 1px solid #edf0f6; }
+  .panel__meta { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .pill { font-size: 10.5px; padding: 3px 7px; border-radius: 5px; background: #f0f3f9; color: #55607a; }
+  .pill.phase { background: #e8efff; color: #2b4b8f; }
+  .pill.lane { background: #eef8f5; color: #1c6657; }
+  .pill.kind { background: #fff4e2; color: #946000; }
+  .pill.kind.branch { background: #fdecec; color: #a12f2f; }
+  .pill.kind.api { background: #eef1f6; color: #5c6780; }
+  .pill.kind.state { background: #e7faf5; color: #17705f; }
+  .pill.kind.auto { background: #eaf1fe; color: #2a5cb8; }
+  .panel h2 { margin: 0; font-size: 16px; line-height: 1.35; }
+  .panel__close {
+    position: absolute; right: 12px; top: 12px; width: 28px; height: 28px; border-radius: 7px;
+    border: 1px solid #e0e5ef; background: #fff; cursor: pointer; font-size: 15px; color: #55607a;
+  }
+  .panel__body { padding: 14px 16px 30px; overflow: auto; flex: 1; font-size: 12.5px; line-height: 1.65; color: #313c52; }
+  .panel__body p { margin: 0 0 10px; }
+  .panel__body h5 { margin: 14px 0 6px; font-size: 11px; letter-spacing: .4px; color: #8a93a6; font-weight: 600; }
+  .panel__body ul { margin: 0; padding-left: 16px; }
+  .panel__body ul li { margin: 3px 0; }
+  .panel__body .api { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: #f3f5fa; border: 1px solid #e2e7f1; border-radius: 5px; padding: 2px 6px; margin: 2px 4px 2px 0; color: #38445d; }
+  .panel__body .kv { display: flex; gap: 8px; }
+  .panel__body .kv b { color: #8a93a6; font-weight: 500; min-width: 44px; font-size: 11px; padding-top: 1px; }
+  .footnote { position: absolute; right: 14px; bottom: 14px; z-index: 19; font-size: 10.5px; color: #8a93a6; background: rgba(255,255,255,.9); padding: 5px 9px; border-radius: 7px; border: 1px solid #e3e8f1; }
+  @media (max-width: 1080px) {
+    .search { width: 130px; }
+    .brand p { display: none; }
+    .panel { width: 330px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <h1>LuWu 交互流程泳道图</h1>
+    <p>从空机、空库到验收结束 · 含旁枝末节 · 对照 v0.1.3（c4fc2b7） · <a href="README.md" style="color:#2b4b8f">使用手册</a> · <a href="interaction.md" style="color:#2b4b8f">文字版总览</a></p>
+  </div>
+  <div class="tabs" role="tablist">
+    <button type="button" id="tab-main" class="is-active" role="tab" aria-selected="true">主流程（00 → 10）</button>
+    <button type="button" id="tab-shell" role="tab" aria-selected="false">外壳与横切</button>
+  </div>
+  <div class="spacer"></div>
+  <div class="tools">
+    <input id="search" class="search" type="search" placeholder="搜索步骤 / 接口 / 分支…" aria-label="搜索步骤" />
+    <button type="button" id="toggle-api" class="btn" aria-pressed="false" title="隐藏仅 API 的节点">隐藏仅 API</button>
+    <div class="zoom-group">
+      <button type="button" id="zoom-out" class="icon-btn" aria-label="缩小">−</button>
+      <span id="zoom-label" class="zoom-label">80%</span>
+      <button type="button" id="zoom-in" class="icon-btn" aria-label="放大">+</button>
+    </div>
+    <button type="button" id="fit" class="btn">适应宽度</button>
+  </div>
+</header>
+
+<div class="phasebar" id="phasebar"></div>
+
+<div class="stage-wrap">
+  <div class="view is-active" id="view-main" role="tabpanel" aria-label="主流程泳道图">
+    <div class="viewport" id="viewport-main"><div class="stage" id="stage-main"><div class="canvas" id="canvas-main"></div></div></div>
+  </div>
+  <div class="view" id="view-shell" role="tabpanel" aria-label="外壳与横切泳道图">
+    <div class="viewport" id="viewport-shell"><div class="stage" id="stage-shell"><div class="canvas" id="canvas-shell"></div></div></div>
+  </div>
+
+  <div class="legend" id="legend">
+    <span class="lg lg-step"><i></i>步骤</span>
+    <span class="lg lg-auto"><i></i>服务 / 系统自动</span>
+    <span class="lg lg-gate"><i></i>人确认 / 门槛</span>
+    <span class="lg lg-branch"><i></i>旁枝 / 异常 / 失败</span>
+    <span class="lg lg-state"><i></i>状态 / 事实</span>
+    <span class="lg lg-api"><i></i>仅 API（界面未接入）</span>
+    <span class="hint">点卡片看细节 · 拖动空白平移 · ⌘/Ctrl + 滚轮缩放</span>
+  </div>
+  <div class="footnote">虚线边框 = 不去做就绕过去的旁枝 · 红色虚箭头 = 回流 / 失败</div>
+
+  <aside class="panel" id="panel" aria-label="步骤细节">
+    <button type="button" class="panel__close" id="panel-close" aria-label="关闭细节">✕</button>
+    <div class="panel__top" id="panel-top"></div>
+    <div class="panel__body" id="panel-body"></div>
+  </aside>
+</div>
+
+<script>
+/* ------------------------------------------------------------------ 数据
+   泳道图的数据：lane = 泳道；phase = 阶段列；node = 单元格里的卡片；
+   edge = 连线 [from, to, kind?]，kind: undefined 主线 | 'branch' | 'back'。
+   kind: step 步骤 · auto 自动 · gate 人确认 · branch 旁枝 · state 状态 · api 仅接口。
+------------------------------------------------------------------------- */
+const KIND_LABEL = { step: '步骤', auto: '自动', gate: '人确认', branch: '旁枝', state: '状态', api: '仅 API' };
+
+const MAIN = {
+  lanes: [
+    { id: 'you',   name: '你（操作者）',            sub: '浏览器 / Electron 前的人',                 color: '#6366f1' },
+    { id: 'ui',    name: '值班台界面',               sub: '外壳 · 页面 · 终端（同源 SPA）',            color: '#2563eb' },
+    { id: 'svc',   name: '控制服务',                 sub: 'Go API · SQLite · 事件流',                  color: '#0f766e' },
+    { id: 'node',  name: '节点主机',                 sub: '执行面（本机或远程）',                      color: '#b45309' },
+    { id: 'agent', name: 'Bot / 编码程序',           sub: 'Claude Code · Codex 等',                    color: '#7c3aed' },
+  ],
+  phases: [
+    { id: 'p0',  no: '00', title: '空机启动',   sub: '只有安装包，库里什么都没有' },
+    { id: 'p1',  no: '01', title: '第一次进入', sub: '登录 · 配对 · 会话 · 只读恢复' },
+    { id: 'p2',  no: '02', title: '空库首屏',   sub: '一切为空的第一屏' },
+    { id: 'p3',  no: '03', title: '铺地基',     sub: '节点 → 项目 → 逻辑仓库 → 绑定 → Bot' },
+    { id: 'p4',  no: '04', title: '建任务',     sub: '目标 + 可复查的验收项' },
+    { id: 'p5',  no: '05', title: '建分工',     sub: '派谁、在哪个副本、交什么' },
+    { id: 'p6',  no: '06', title: '预检与派发', sub: '人确认之后才启动' },
+    { id: 'p7',  no: '07', title: '运行与终端', sub: '现场、四类事实、只读终端' },
+    { id: 'p8',  no: '08', title: '阻塞 → 收件箱', sub: '观察 · 就地处置 · 解除并下一条' },
+    { id: 'p9',  no: '09', title: '交付与复核', sub: '自己发版，再登记与复核' },
+    { id: 'p10', no: '10', title: '验收与收尾', sub: '通过 / 打回 / 重开 / 取消 / 隔离' },
+  ],
+  nodes: [
+    /* ---- 00 空机启动 ---- */
+    { id: 'p0-start', p: 'p0', l: 'you', k: 'step', t: '启动一份服务', n: '安装包 / 二进制 / Docker，常开主机或本机',
+      d: ['安装一份 LuWu 控制服务。服务内嵌 Web 页面，浏览器直接打开就是「LuWu 值班台」，不需要另外部署前端；健康检查可以核对 installation_id、状态与是否可写。'],
+      api: ['GET /api/v1/health'] },
+    { id: 'p0-init', p: 'p0', l: 'svc', k: 'auto', t: '空库初始化', n: 'SQLite 新库，依次应用 migrations 0001–0009',
+      d: ['第一次启动即建库并跑完全部迁移：入口、预检、验收、派发、指令、终端桥、终端绑定、配对凭据、操作员认证。此时代码里没有任何项目、节点、Bot、任务、终端会话。',
+          '启动日志只给一次初始凭据的机会；本机管理通道也要能读 0600 的 .luwu.admin 文件。'],
+      api: ['本地管理通道 /api/v1/local-admin/*'] },
+    { id: 'p0-mode', p: 'p0', l: 'svc', k: 'state', t: '安装模式：active / recovery', n: '恢复副本只读启动，写成 403',
+      d: ['正常实例是 active。备份恢复出来的副本以 recovery 模式启动，health.ready 可读，读接口可用，但所有写请求一律 403 RECOVERY_READ_ONLY；要人显式确认（POST /control/activation）才恢复写入。'],
+      api: ['POST /api/v1/control/activation'], br: ['旧 Cookie 与旧票据全部 401：恢复副本等于新安装身份'] },
+
+    /* ---- 01 第一次进入 ---- */
+    { id: 'p1-open', p: 'p1', l: 'you', k: 'step', t: '打开浏览器 / 桌面端', n: '先经过登录守卫页',
+      d: ['首次访问只有「LuWu 值班台」登录卡。桌面端与浏览器走同一套登录：一次性引导凭据、另一端签发的配对凭据，或（启用后）管理员口令。'] },
+    { id: 'p1-check', p: 'p1', l: 'ui', k: 'auto', t: '确认本端会话', n: 'GET /session（Cookie 是 HttpOnly）',
+      d: ['页面加载先问本端有没有会话，而不是硬要凭据。有有效会话就直接进外壳；401 才显示登录卡。这一步让刷新不丢登录。'],
+      api: ['GET /api/v1/session'], br: ['200 → 直接 ready（刷新恢复）', '401 → 登录卡（anonymous）'] },
+    { id: 'p1-login', p: 'p1', l: 'ui', k: 'gate', t: '登录卡：凭据或管理员口令', n: '一次性引导凭据 / 配对凭据 / 管理员口令',
+      d: ['「换取会话」输入框粘一次性引导凭据或配对凭据（两者走同一个 bootstrap）。若服务启用了登录口令，会额外出现「管理员口令 → 口令登录」。失败在表单下方 role=alert 提示；凭据不写进网址与存储。'],
+      api: ['GET /session/methods', 'POST /session/bootstrap', 'POST /session/password'],
+      br: ['凭据过期 / 已用 / 写错 → 401，提示重试', '口令失败 → 表单内提示（节流）'] },
+    { id: 'p1-boot', p: 'p1', l: 'svc', k: 'auto', t: '校验一次性凭据', n: '引导 30 分钟；配对 5 分钟；只能用一次',
+      d: ['引导凭据来自首次启动窗口；配对凭据来自已登录的另一端。成功后下发会话 Cookie 与 CSRF 令牌。默认会话上限 12 小时、空闲上限 4 小时。'],
+      api: ['POST /api/v1/session/bootstrap'], br: ['至少保留一个有效会话；全用完需重启服务再取凭据'] },
+    { id: 'p1-pair', p: 'p1', l: 'svc', k: 'step', t: '另一端签发配对凭据', n: 'POST /session/pairing-credentials（5 分钟）',
+      d: ['已登录的一端在「本端会话」里点「生成配对凭据」，另一端把它粘进同一个输入框。再次生成会让上次未用的作废。'],
+      api: ['POST /api/v1/session/pairing-credentials'] },
+    { id: 'p1-session', p: 'p1', l: 'svc', k: 'state', t: '会话语义与只读恢复', n: 'read_only = true → 顶栏「只读恢复模式」徽标',
+      d: ['会话响应携带 read_only 与 password_enabled。只读时界面顶栏亮出「只读恢复模式」；写动作会被服务端拒绝。'],
+      api: ['PUT /session/password', 'POST /session/password/clear'] },
+    { id: 'p1-localadmin', p: 'p1', l: 'svc', k: 'api', t: '本机管理通道', n: '读写 .luwu.admin（0600）的进程才能调',
+      d: ['运维兜底：无需重启服务就能补发引导凭据、撤销全部会话、重置忘记的口令。不走 Cookie、不走 Origin。'],
+      api: ['POST /api/v1/local-admin/bootstrap', 'POST /api/v1/local-admin/sessions/revoke-all', 'POST /api/v1/local-admin/password'] },
+    { id: 'p1-logout', p: 'p1', l: 'ui', k: 'branch', t: '退出本端 / 会话失效', n: 'DELETE /session → 回登录卡，清空本页状态',
+      d: ['退出会把本页内存里的路由、项目、任务、错误与待处理计数全部清空，回到登录卡；会话过期同理。'],
+      api: ['DELETE /api/v1/session'], br: ['只是退出这台设备，不影响另一端还在用的会话'] },
+
+    /* ---- 02 空库首屏 ---- */
+    { id: 'p2-shell', p: 'p2', l: 'ui', k: 'step', t: '值班台外壳：空库第一屏', n: '两段式侧栏 + 顶栏 + 主区，内容全空',
+      d: ['侧栏分两段：全局值班（收件箱 / 节点 / 终端）与当前项目空间（项目切换器 + 任务 + 项目内子入口 + 项目）。没有项目时切换器显示「全部项目 / 新建项目」，也不展开「逻辑仓库 / 仓库绑定 / Bot 成员」三个子入口。',
+          '顶栏：返回来源、层级面包屑、只读徽标、⌘K 搜索与命令、主题切换、「本端会话」。主区默认落在收件箱。'],
+      br: ['默认收件箱 = 干净的 pathname；其它视图走 ?view=…'] },
+    { id: 'p2-poll', p: 'p2', l: 'ui', k: 'auto', t: '外壳开始轮询收件箱', n: '首屏 inbox()，之后每 5 秒 eventsAfter(cursor)',
+      d: ['和人在哪个页面无关：进入外壳就首屏取一次 GET /inbox，然后 5 秒一次 eventsAfter(cursor) 增量刷新待处理数。待处理 > 0 时侧栏角标 + 读屏播报「待处理阻塞 N 条」，为 0 时不渲染任何 role=status。'],
+      api: ['GET /api/v1/inbox', 'GET /api/v1/events?after=cursor'], br: ['请求失败静默，下次轮询再试；乱序旧响应丢弃'] },
+    { id: 'p2-nothing', p: 'p2', l: 'svc', k: 'state', t: '空库状态：什么都没有', n: '0 项目 · 0 节点 · 0 Bot · 0 任务 · 0 终端会话',
+      d: ['新库没有待处理事项是正常现象。各页都有空态：收件箱「没有待处理的阻塞」、节点 / 终端 / 项目空列表；任务页在无项目时给「新建第一个项目」。'],
+      br: ['先做哪一步都行，但预检要成功，至少要：一个已确认绑定 + 一个启用 Bot + 一份预检'] },
+
+    /* ---- 03 铺地基 ---- */
+    { id: 'p3-node', p: 'p3', l: 'you', k: 'step', t: '登记节点', n: '节点页 → 显示名 + 允许的根目录',
+      d: ['节点代表一台能执行工作的机器（本机或远程）。填显示名与允许的根目录（绝对路径，不含 . / ..）。'],
+      api: ['POST /api/v1/nodes', 'PATCH /api/v1/nodes/{id}（改节点仅 API）'] },
+    { id: 'p3-probe', p: 'p3', l: 'you', k: 'step', t: '加端点 + 发起检查', n: '节点详情 → 端点 → 发起检查 / 节点速览里也可发起',
+      d: ['节点可以有多条连接入口（connection_ref）。发起检查后由节点自己上报能力观测 → 生成可信能力快照。'],
+      api: ['POST /api/v1/nodes/{id}/endpoints', 'POST /api/v1/nodes/{id}/checks'] },
+    { id: 'p3-node-api', p: 'p3', l: 'svc', k: 'auto', t: '能力观测 → 可信快照', n: '只有节点自报的观测 trusted=true，客户端自报不可信',
+      d: ['观测里带：来源、工具清单与可用性、缺失、降级、身份状态。可信快照才给预检用；身份「待核实」还是「已核实」单列。'],
+      api: ['GET /api/v1/nodes/{id}/capabilities'], br: ['缺能力、工具不可用 → 预检 blocked'] },
+    { id: 'p3-project', p: 'p3', l: 'ui', k: 'gate', t: '新建项目', n: '侧栏「新建项目」/ 快速新建弹窗：只填项目名',
+      d: ['外壳级「快速新建项目」弹窗，成功后刷新项目列表并自动切为当前项目；项目页也可新建、改名（改名带 revision 防并发覆盖）。'],
+      api: ['POST /api/v1/projects', 'PATCH /api/v1/projects/{id}'] },
+    { id: 'p3-pages', p: 'p3', l: 'ui', k: 'step', t: '项目页三页签 + 节点主从页', n: '逻辑仓库 / 仓库绑定 / Bot 成员；整行可选、芯片可速览',
+      d: ['项目列表整行点击选中（或「查看项目」），↑↓ 在行间切换；从侧栏子入口进入时按当前项目直达对应页签。所有 ID、路径、HEAD 都带一键复制；节点 / 仓库 / 绑定是可点开速览的实体芯片。'] },
+    { id: 'p3-repo', p: 'p3', l: 'svc', k: 'step', t: '登记逻辑仓库', n: '逻辑仓库标识 + 默认基线（可选）',
+      d: ['逻辑仓库独立于机器与目录；同一逻辑仓库可在多个节点上有副本。'],
+      api: ['POST /api/v1/projects/{id}/repositories', 'POST /projects/{id}/repositories/{repoID}/aliases（别名仅 API）'] },
+    { id: 'p3-binding', p: 'p3', l: 'svc', k: 'step', t: '登记仓库绑定（待确认）', n: '选节点 + 逻辑仓库 + 节点上的目录，confirmed:false',
+      d: ['绑定 = 某逻辑仓库在某节点上的具体副本位置。界面登记时固定以「待确认」落库，页面打「待确认」徽标，人工去确认 HEAD 与是否有未提交改动。'],
+      api: ['POST /api/v1/projects/{id}/bindings'], br: ['revision 冲突 → 重读后再提交'] },
+    { id: 'p3-confirm', p: 'p3', l: 'ui', k: 'gate', t: '人工确认绑定', n: '「人工确认仓库绑定」：确认 HEAD + 未提交改动',
+      d: ['确认后才算可用绑定：记录确认的 HEAD 与是否有未提交改动；预检会引用确认后的绑定与基线。'],
+      api: ['POST /api/v1/bindings/{id}/confirmation'], br: ['未确认的绑定不能派发（预检 blocked）'] },
+    { id: 'p3-bot', p: 'p3', l: 'svc', k: 'step', t: '新建 Bot + 首版配置', n: '名字 / 角色 / 编程工具名 / 并发名额；scope · tool · allowed_tools · cost_source · budget',
+      d: ['Bot 是可复用的 AI 角色，身份独立于编码工具与节点。首版配置固定为必填项：scope=[.]、tool interactive-pty、allowed_tools、cost_source=subscription、budget 三段。'],
+      api: ['POST /api/v1/projects/{id}/bots', 'POST /api/v1/bots/{id}/versions（不可变版本）'],
+      br: ['Bot 启停 / 并发上限修改：PATCH /bots/{id}，界面暂无入口'] },
+    { id: 'p3-api', p: 'p3', l: 'svc', k: 'api', t: '仅 API：材料与改配置', n: '材料管理、项目/仓库/绑定删除都还没进界面',
+      d: ['后端有接口但 v0.1 界面没有入口的部分：项目材料（新增版本、授权）、节点与 Bot 的 PATCH 修改入口、项目归档、逻辑仓库/绑定删除。'],
+      api: ['GET/POST /projects/{id}/materials', 'POST /materials/{id}/versions', 'POST /materials/{id}/versions/{revision}/authorization'] },
+
+    /* ---- 04 建任务 ---- */
+    { id: 'p4-open', p: 'p4', l: 'you', k: 'step', t: '打开「新建任务」抽屉', n: '任务页右上角按钮',
+      d: ['任务列表首屏不再常驻大表单，新建任务收进抽屉。'] },
+    { id: 'p4-form', p: 'p4', l: 'ui', k: 'gate', t: '写目标 + 至少一个必需验收项', n: '标识 · 描述 · 验证方式 · 必需',
+      d: ['验证方式四选：automated_test 自动化测试 / manual_test 人工测试 / manual_review 人工评审 / mixed 混合验证。提交前界面和服务端都会要求至少一个「必需」验收项。'],
+      br: ['没有必需验收项 → 服务端拒绝', '验收项的 input_kind / required_repos 等只在 API 侧'] },
+    { id: 'p4-create', p: 'p4', l: 'svc', k: 'auto', t: '任务落库', n: 'state=draft · revision 1 · scope_revision 1',
+      d: ['创建成功即选中该任务，工作台随之加载。任务可 PATCH 修改（界面暂无编辑入口）。'],
+      api: ['POST /api/v1/projects/{id}/tasks', 'GET /api/v1/tasks/{id}'] },
+    { id: 'p4-states', p: 'p4', l: 'svc', k: 'state', t: '任务状态', n: 'draft → accepted / rejected / cancelled',
+      d: ['任务以「草稿」开工。验收通过变 accepted，打回变 rejected，取消变 cancelled；显式重开会把任务打回 draft 并保留历史快照。任务列表可筛：全部 / 草稿 / 已验收 / 已打回 / 已取消。'],
+      br: ['状态不是自动流转：每个变更都由人或验收决定触发'] },
+    { id: 'p4-list', p: 'p4', l: 'ui', k: 'step', t: '任务列表 + 工作台', n: '整行选中 · 三个页签：分工推进 / 人工验收 / 任务风险操作',
+      d: ['列表行可整行选择（↑↓ 切换）。右侧工作台或任务详情页收口分工、派发、交付与验收；任务详情页带常驻终端停靠栏。'] },
+
+    /* ---- 05 建分工 ---- */
+    { id: 'p5-open', p: 'p5', l: 'you', k: 'step', t: '工作台 → 新建分工', n: '分工推进页签右上角按钮',
+      d: ['把任务的验收范围切成可单独负责和交付的部分；一条分工可以有一次或多次执行（Run）。'] },
+    { id: 'p5-form', p: 'p5', l: 'ui', k: 'gate', t: '选 Bot / 绑定 / 目标 / 期望交付', n: '下拉只列当前项目的 Bot 与绑定',
+      d: ['必填：选 Bot、写目标；可选：绑定、期望交付、是否必需分工。',
+          '前置条件字段前端不编辑——界面只展示已有 prerequisites（由 API 或预置数据写入）。'],
+      br: ['没有可用 Bot / 绑定时不给「派不出去的分工」：立刻就地补齐'] },
+    { id: 'p5-fill', p: 'p5', l: 'ui', k: 'branch', t: '就地补齐：缺 Bot / 缺绑定', n: '「就地新建 Bot」/「就地登记绑定」，建完自动回填',
+      d: ['新建分工抽屉里就能开小弹窗：缺 Bot 直接建一个（默认工具 codex、名额 1）；缺绑定就地登记，甚至顺手登记逻辑仓库。登记完自动回填进表单，不用跳去项目页折返。'],
+      api: ['createBot', 'createBinding', 'createRepository'], br: ['就地建的绑定仍是「待确认」（confirmed:false）'] },
+    { id: 'p5-create', p: 'p5', l: 'svc', k: 'auto', t: '分工落库', n: 'review_state=none · revision 1',
+      d: ['分工记录：bot_id、binding_id、goal、expected_delivery、required、prerequisites；后续每次尝试都是新 Run。'],
+      api: ['POST /api/v1/tasks/{id}/assignments', 'GET /api/v1/assignments/{id}'] },
+    { id: 'p5-prereq', p: 'p5', l: 'svc', k: 'state', t: '分工前置条件（三类）', n: 'upstream_delivered / delivery_confirmed / version_available',
+      d: ['前置条件只说明「启动前要满足什么」，不构成自动启动授权；预检会逐条给出 satisfied / reason。界面展示，不提供编辑入口。'],
+      api: ['assignments.prerequisites'] },
+
+    /* ---- 06 预检与派发 ---- */
+    { id: 'p6-ready', p: 'p6', l: 'ui', k: 'step', t: '① 查看就绪', n: '只回答「现在预检会说什么」，不记录、不启动',
+      d: ['GET readiness：verdict、ready、auto_dispatch、requires_user_ok、blockers、prerequisites。就绪预演不写任何东西。'],
+      api: ['GET /api/v1/assignments/{id}/readiness'] },
+    { id: 'p6-preflight', p: 'p6', l: 'ui', k: 'gate', t: '② 生成预检', n: '固定装配计划，给出预检 ID + plan_digest + 有效期',
+      d: ['预检把这一次装配的全部输入固定下来：Bot 版本、工具、节点、绑定、基线、前置条件，并给出 blockers / warnings。它本身不派发、不自动开始。'],
+      api: ['POST /api/v1/assignments/{id}/preflights'],
+      br: ['verdict blocked（缺确认绑定 / 节点不可信 / 前置未满足）', '预检过期或现场已变 → 需重新预检，不能拿旧摘要派发'] },
+    { id: 'p6-dispatch', p: 'p6', l: 'ui', k: 'gate', t: '③ 确认派发', n: '勾选「我已核对这份计划」后才可点「确认派发」',
+      d: ['派发只能引用上一阶段那份预检凭据与计划摘要。返回 202 只是「已登记派发意图（202）· 远端尚未被证明」，界面自动把 run_id 带进「运行与核对」。'],
+      api: ['POST /api/v1/assignments/{id}/dispatches'],
+      br: ['没有预检 / 未勾选 → 按钮禁用', '预检过期或计划变化 → 服务端要求重新预检', '同一请求重复提交 → 幂等，不变成新尝试'] },
+    { id: 'p6-pf-api', p: 'p6', l: 'svc', k: 'auto', t: '预检快照', n: 'verdict ready / blocked · changes 记录变化',
+      d: ['预检快照记录被固定的计划摘要、过期时间、消耗者（被哪次派发用了），以及相对上次确认的变化列表。'],
+      api: ['GET /api/v1/preflights/{id}'] },
+    { id: 'p6-dispatch-api', p: 'p6', l: 'svc', k: 'auto', t: '派发 = 一次新 Run', n: 'attempt_no+1；reserved → preparing → prepared',
+      d: ['派发写 Run 记录：Bot 版本、节点、仓库、分支、工作树、基线、声明的资源。每次派发（或重试）都是独立执行记录，固定当时的一切。'],
+      api: ['POST /api/v1/assignments/{id}/dispatches', 'POST /api/v1/assignments/{id}/retries', 'GET /api/v1/runs/{id}'],
+      br: ['preparation_blocked：准备失败，不启动', '并发名额已满 → 拒绝'] },
+    { id: 'p6-phase', p: 'p6', l: 'svc', k: 'state', t: '运行阶段机', n: 'reserved → preparing → prepared → send_claimed → acknowledged',
+      d: ['发布后阶段可能停在：preparation_blocked、launch_unknown（要核对）、reconciling、stop_pending、ended。远端不一定被证明启动：启动回执丢失时保留占用，先核对原节点。'],
+      br: ['launch_unknown → 只能核对，不能当作没启动', 'stop_pending 不是已停止'] },
+    { id: 'p6-retry', p: 'p6', l: 'svc', k: 'branch', t: '带预检重试', n: '只有旧执行被证明结束才放行',
+      d: ['「以这份预检重试」沿用上一阶段预检凭据；旧执行还没证明结束时服务端拒绝。重试形成新 Run（attempt_no+1），旧执行与旧交付都保留。'],
+      api: ['POST /api/v1/assignments/{id}/retries'] },
+
+    /* ---- 07 运行与终端 ---- */
+    { id: 'p7-instr', p: 'p7', l: 'svc', k: 'auto', t: '首次指令投递', n: 'first_instruction：claimed / state / last_check',
+      d: ['把任务与分工的目标作为第一段指令送到远端执行程序，并记录等待就绪证据、发送时间、是否回报开工、最近一次检查结论。'],
+      api: ['POST /api/v1/runs/{id}/first-instruction-deliveries'] },
+    { id: 'p7-launch', p: 'p7', l: 'node', k: 'auto', t: '节点启动执行进程', n: '在绑定副本上准备独立 worktree / 分支',
+      d: ['远端执行面按 Run 的记录准备独立工作树，然后启动编码程序。进程状态：preparing / launch_unknown / running / exited / stopped / unknown。'],
+      br: ['节点连接状态与进程状态分开看：连接断了不等于进程结束'] },
+    { id: 'p7-agent', p: 'p7', l: 'agent', k: 'auto', t: '编码程序在 worktree 里工作', n: 'Agent 状态：working / blocked / turn_done / idle / error',
+      d: ['被派发的编码工具（Claude Code、Codex 等）执行工作。Agent 状态由程序上报；本轮结束 ≠ 交付通过。'],
+      br: ['未上报 = unreported；过期观测不当作现状', '上报阻塞 → 进入 08 收件箱'] },
+    { id: 'p7-facts', p: 'p7', l: 'svc', k: 'state', t: '四类事实投影', n: '连接 · 进程 · Agent · 交付；没有观测就写 unknown',
+      d: ['连接 online/reconnecting/offline/unreported；进程 preparing/launch_unknown/running/exited/stopped/unknown；Agent unreported/working/blocked/turn_done/idle/error；交付 none/review/pass/rejected/stale。',
+          '事实带观测时间与是否过期（stale），只展示不改写；每条观测都有历史记录。'],
+      api: ['GET /api/v1/terminal-sessions/{id}/facts'] },
+    { id: 'p7-term', p: 'p7', l: 'svc', k: 'auto', t: '终端会话 + 一次性票据', n: 'session_id · display_name · 绑定 run/assignment/task',
+      d: ['一个会话是进入某次运行现场的入口；终端通过一次性票据拿到 WebSocket 连接（GET /api/v1/terminals/ws）。只有执行启动回执能给出绑定关系。'],
+      api: ['GET /api/v1/terminal-sessions', 'POST /api/v1/streams/tickets', 'GET /api/v1/terminals/ws'],
+      br: ['未绑定：会话还在，但没有可跳转的任务（没有「打开任务」）'] },
+    { id: 'p7-pane', p: 'p7', l: 'ui', k: 'step', t: '只读终端（xterm）', n: '默认只读 · 只读徽标 · 正在连接 / 断开可重连',
+      d: ['终端面板进来先只读：先看，需要输入时再接管。连接断了可「重新连接」拿新连接，旧连接看不到输入权。'] },
+    { id: 'p7-control', p: 'p7', l: 'ui', k: 'gate', t: '接管输入 / 释放输入权', n: 'takeControl(connection_id, epoch) · 单写者 · 释放回只读',
+      d: ['同一终端只允许一个连接取得输入权（epoch 防旧连接冒写）。写权到期或释放后回到只读。'],
+      api: ['POST /api/v1/terminal-sessions/{id}/control', 'DELETE /api/v1/terminal-sessions/{id}/control'],
+      br: ['被拒原因：会话失效 / 服务只读 / 节点未核实 / 执行已隔离 / 程序不可交互 / not_writer / 旧 epoch / 单次输入 >64KiB'] },
+    { id: 'p7-dock', p: 'p7', l: 'ui', k: 'step', t: '任务内常驻终端停靠栏', n: '底部停靠 / 右侧分屏 / 折叠 / 专注全屏 · 切页签不断连',
+      d: ['停靠形态只改类名，TerminalPane 不卸载、WS 不断。带「终端状态与阻塞」面板：四类状态、阻塞、状态历史、刷新状态。',
+          '「分工与验收」↔「概览与终端」切换不会断开终端；未绑定显式会话不挂停靠条。'],
+      br: ['只读时 Esc 退出专注全屏；可写时 Esc 不拦截'] },
+    { id: 'p7-risk', p: 'p7', l: 'ui', k: 'gate', t: '异常与风险处置（高危）', n: '核对 · 隔离（二次确认）· 带预检重试 · Bot 名额释放',
+      d: ['运行状态与核对结论分开读：核对结论只有服务端确认后才说「已释放」。隔离只是收回输入权并记录处置结论——不释放名额、不清理现场，旧进程可能还在远端跑并计费；要勾选风险确认。'],
+      api: ['POST /api/v1/runs/{id}/reconciliations', 'POST /api/v1/runs/{id}/isolations', 'POST /api/v1/runs/{id}/bot-slot-releases'],
+      br: ['隔离 ≠ 停止证明；要另外确认释放 Bot 名额', '核对未释放前不可重试'] },
+    { id: 'p7-term-page', p: 'p7', l: 'ui', k: 'step', t: '终端页总览', n: '会话列表整行选择 · 节点芯片速览 · 未绑定徽标',
+      d: ['列出全部终端会话；选中右侧挂只读终端，可看绑定到的任务 / 节点芯片，节点可速览并发起观测检查。'] },
+
+    /* ---- 08 阻塞 → 收件箱 ---- */
+    { id: 'p8-block', p: 'p8', l: 'agent', k: 'branch', t: '执行中上报阻塞', n: 'kind · occurrence · detail：等人工 / 权限 / 报错…',
+      d: ['编码程序或执行面遇到要人处理的事，按 (会话, 类型, occurrence) 上报一条阻塞。'] },
+    { id: 'p8-record', p: 'p8', l: 'svc', k: 'auto', t: '记录阻塞', n: 'state: open → read → resolved · occurrence_no 第 N 次发生',
+      d: ['同一 (会话, 类型, occurrence) 只有一条阻塞行；再次出现时累计 occurrence_no。读只是阅读状态，不等于解除。'],
+      api: ['GET /api/v1/terminal-sessions/{id}/blocks', 'POST /terminal-sessions/{id}/blocks/{blockID}/read'] },
+    { id: 'p8-inbox', p: 'p8', l: 'svc', k: 'auto', t: '待处理进收件箱', n: 'GET /inbox 返回阻塞 + 所在会话的四类事实',
+      d: ['收件箱按待处理阻塞列项，并带上会话的四类事实、控制权、是否隔离、绑定任务等。外壳 5 秒增量刷新角标。'],
+      api: ['GET /api/v1/inbox'] },
+    { id: 'p8-inbox-ui', p: 'p8', l: 'ui', k: 'step', t: '收件箱列表', n: '按任务筛选 · 整行/↑↓ · 未读/已读 · 行级动作',
+      d: ['每行：阻塞类型、会话、第几次发生、未读/已读；动作：就地处理、定位终端（仅绑定了任务才可点）、标记已读、解除阻塞。'],
+      br: ['未绑定任务：定位终端禁用，说明「该终端尚未绑定到执行」'] },
+    { id: 'p8-triage', p: 'p8', l: 'ui', k: 'gate', t: '快处面板：就地终端 + 解除并下一条', n: '左侧列表 + 右侧终端与事实 + 原因芯片',
+      d: ['点整行或「就地处理」展开零跳转面板：终端（默认只读，可接管）、四类事实、快捷原因芯片（已在终端里确认 / 已补充权限 / 人工处理完毕）、原因输入框、确认解除并下一条。',
+          '解除后自动推进到下一条；列表空了就收起回空态。'],
+      br: ['解除失败 → 面板内报错、保留已填原因、不误推进', '标记已读 ≠ 解除，仍留在待处理'],
+      api: ['POST /terminal-sessions/{id}/blocks/{blockID}/resolve'] },
+    { id: 'p8-task-resolve', p: 'p8', l: 'ui', k: 'step', t: '任务内就地解除阻塞', n: 'TerminalDock「状态与阻塞」→ 解除阻塞',
+      d: ['在任务工作台 / 任务详情页的停靠栏里就能解除：同一个 BlockResolveDialog；解除成功后重读会话与事实，并通知外壳刷新角标。'],
+      br: ['切页签、切停靠形态不断连'] },
+    { id: 'p8-resolve', p: 'p8', l: 'svc', k: 'auto', t: '解除并回落角标', n: '写入解除原因与操作者；≤5 秒角标回落',
+      d: ['解除写 resolved 状态、时间与操作者；事件增量轮询让外壳角标与列表随时对数。'] },
+
+    /* ---- 09 交付与复核 ---- */
+    { id: 'p9-deliver', p: 'p9', l: 'ui', k: 'gate', t: '登记交付', n: '选逻辑仓库 · 算法 sha1/sha256 · 提交对象 ID · 摘要',
+      d: ['服务不会替你提交或推送：你自己发布版本，然后在这里登记提交号；位置引用可选。'],
+      api: ['POST /api/v1/assignments/{id}/deliveries'], br: ['交付必须绑定具体提交对象，不能用口头完成说明'] },
+    { id: 'p9-review', p: 'p9', l: 'ui', k: 'gate', t: '复核：通过 / 打回', n: '复核结论 + 理由；「保存复核」',
+      d: ['人复核已登记的交付。通过后分工 review_state 变 passed；打回变 rejected，还会把分工退回可重试。'],
+      api: ['POST /api/v1/deliveries/{id}/reviews'] },
+    { id: 'p9-review-api', p: 'p9', l: 'svc', k: 'auto', t: '分工复核状态', n: 'review_state: none → passed / rejected',
+      d: ['复核结果写回分工；验收视图只把通过的分工视为可计入候选。'],
+      br: ['页面只列本次登记的交付；旧交付可在复核时直接填 ID'] },
+    { id: 'p9-delivery-state', p: 'p9', l: 'svc', k: 'state', t: '交付事实状态', n: 'none / review / pass / rejected / stale',
+      d: ['交付状态与连接、进程、Agent 状态分别表达：程序退出不等于交付通过。'] },
+    { id: 'p9-reject', p: 'p9', l: 'svc', k: 'branch', t: '打回 → 回到预检重试', n: '旧交付保留；新一轮执行 = 新 Run',
+      d: ['打回后重新走上游：确认旧执行已结束或未启动 → 重新预检 / 以预检重试 → 新 Run（attempt_no+1）。旧交付与旧证据保留追溯。'] },
+
+    /* ---- 10 验收与收尾 ---- */
+    { id: 'p10-view', p: 'p10', l: 'ui', k: 'step', t: '人工验收：验收视图', n: 'GET acceptance-review（带 review_token）',
+      d: ['一屏看齐：验收项判定（满足/未满足）、必需输入与缺失仓库、候选集修订、变化的输入、证据、过期证据、阻塞、任务修订、决定历史。'],
+      api: ['GET /api/v1/tasks/{id}/acceptance-review'], br: ['视图变了（revision 变）→ 令牌失效，服务端要求重读'] },
+    { id: 'p10-pass', p: 'p10', l: 'ui', k: 'gate', t: '验收通过', n: '带当前验收视图的 review_token',
+      d: ['只有全部必需项满足且没有未解阻塞/冲突时才通过。通过后保留快照，合并分支与正式发布仍需另行决定。'],
+      api: ['POST /api/v1/tasks/{id}/acceptance'], br: ['仍有阻塞 → 「仍有阻塞，不能通过」'] },
+    { id: 'p10-reject', p: 'p10', l: 'ui', k: 'gate', t: '验收打回', n: '必填验收说明',
+      d: ['验收打回把任务置为 rejected；任务留在列表里，可以重开继续。'],
+      api: ['POST /api/v1/tasks/{id}/acceptance'] },
+    { id: 'p10-reopen', p: 'p10', l: 'ui', k: 'gate', t: '显式重开', n: '必填重开原因；旧快照仍保留、不删除',
+      d: ['已验收 / 已打回的任务可显式重开回草稿，保留历史快照供追溯。'],
+      api: ['POST /api/v1/tasks/{id}/reopen'] },
+    { id: 'p10-cancel', p: 'p10', l: 'ui', k: 'gate', t: '取消任务（高危）', n: '「取消任务（不会释放或清理现场）」二次确认',
+      d: ['取消结束继续推进该任务的意图并禁止后续派发；它不意味着远端进程已经停止，也不清理工作树。'],
+      api: ['POST /api/v1/tasks/{id}/cancel'] },
+    { id: 'p10-accept-api', p: 'p10', l: 'svc', k: 'auto', t: '决定落库 + 快照', n: 'task state=accepted / rejected；decision 历史追加',
+      d: ['每次验收决定都追加到任务决定历史；通过时生成快照记录。'],
+      api: ['GET /api/v1/tasks/{id}'], br: ['通过 / 打回 / 重开 / 取消都要求带当前 revision 或令牌'] },
+    { id: 'p10-state', p: 'p10', l: 'svc', k: 'state', t: '收尾状态', n: 'accepted · rejected · cancelled · 回到 draft',
+      d: ['任务收尾后保留全部历史、证据、快照与执行记录；归档任务（从活动入口收起、保留历史）在 v0.1 还没有入口。'] },
+    { id: 'p10-api', p: 'p10', l: 'svc', k: 'api', t: '仅 API：候选集 · 证据 · 冲突复评', n: '界面未接入，接口已在',
+      d: ['后端已有而当前界面没有入口的验收动作：候选版本清单（candidate-sets）、证据登记（evidence）、证据冲突复评（evidence-conflicts）、候选与交付可用性检查（availability-checks）、验收输入建议。'],
+      api: ['POST /tasks/{id}/candidate-sets', 'POST /tasks/{id}/evidence', 'POST /tasks/{id}/evidence-conflicts/{cid}/reviews', 'POST /candidates/{id}/availability-checks', 'POST /deliveries/{id}/availability-checks', 'GET /tasks/{id}/acceptance-input-suggestions'] },
+  ],
+  edges: [
+    ['p0-start', 'p0-init'],
+    ['p0-init', 'p0-mode'],
+    ['p1-open', 'p1-check'],
+    ['p1-check', 'p1-login', 'branch'],
+    ['p1-check', 'p2-shell'],
+    ['p1-login', 'p1-boot'],
+    ['p1-login', 'p1-pair'],
+    ['p1-pair', 'p1-boot'],
+    ['p1-boot', 'p1-session'],
+    ['p1-session', 'p1-localadmin'],
+    ['p1-session', 'p1-logout', 'branch'],
+    ['p1-logout', 'p1-login', 'back'],
+
+    ['p2-shell', 'p2-poll'],
+    ['p2-shell', 'p2-nothing'],
+    ['p2-nothing', 'p3-node'],
+    ['p2-nothing', 'p3-project'],
+
+    ['p3-node', 'p3-probe'],
+    ['p3-probe', 'p3-node-api'],
+    ['p3-project', 'p3-pages'],
+    ['p3-pages', 'p3-repo'],
+    ['p3-repo', 'p3-binding'],
+    ['p3-node-api', 'p3-binding'],
+    ['p3-binding', 'p3-confirm'],
+    ['p3-pages', 'p3-bot'],
+    ['p3-pages', 'p3-api'],
+
+    ['p3-project', 'p4-open'],
+    ['p4-open', 'p4-form'],
+    ['p4-form', 'p4-create'],
+    ['p4-create', 'p4-states'],
+    ['p4-create', 'p4-list'],
+    ['p4-list', 'p5-open'],
+
+    ['p5-open', 'p5-form'],
+    ['p5-form', 'p5-fill', 'branch'],
+    ['p5-fill', 'p5-form', 'back'],
+    ['p5-form', 'p5-create'],
+    ['p5-create', 'p5-prereq'],
+
+    ['p5-create', 'p6-ready'],
+    ['p6-ready', 'p6-preflight'],
+    ['p6-preflight', 'p6-pf-api'],
+    ['p6-preflight', 'p6-dispatch'],
+    ['p6-dispatch', 'p6-dispatch-api'],
+    ['p6-dispatch-api', 'p6-phase'],
+    ['p6-phase', 'p6-retry', 'branch'],
+    ['p6-retry', 'p6-preflight', 'back'],
+
+    ['p6-dispatch-api', 'p7-instr'],
+    ['p7-instr', 'p7-launch'],
+    ['p7-launch', 'p7-agent'],
+    ['p7-launch', 'p7-facts'],
+    ['p7-agent', 'p7-facts'],
+    ['p6-dispatch-api', 'p7-term'],
+    ['p7-term', 'p7-pane'],
+    ['p7-pane', 'p7-control'],
+    ['p7-term', 'p7-dock'],
+    ['p7-term', 'p7-term-page'],
+    ['p7-facts', 'p7-risk'],
+
+    ['p7-agent', 'p8-block'],
+    ['p8-block', 'p8-record'],
+    ['p8-record', 'p8-inbox'],
+    ['p8-inbox', 'p8-inbox-ui'],
+    ['p8-inbox-ui', 'p8-triage'],
+    ['p8-triage', 'p8-resolve'],
+    ['p8-inbox-ui', 'p8-task-resolve'],
+    ['p8-inbox-ui', 'p7-control', 'branch'],
+    ['p8-resolve', 'p7-facts', 'branch'],
+
+    ['p7-agent', 'p9-deliver'],
+    ['p9-deliver', 'p9-review'],
+    ['p9-review', 'p9-review-api'],
+    ['p9-review-api', 'p9-delivery-state'],
+    ['p9-review-api', 'p9-reject', 'branch'],
+    ['p9-reject', 'p6-preflight', 'back'],
+
+    ['p9-review-api', 'p10-view'],
+    ['p10-view', 'p10-pass'],
+    ['p10-view', 'p10-reject'],
+    ['p10-pass', 'p10-accept-api'],
+    ['p10-reject', 'p10-accept-api'],
+    ['p10-accept-api', 'p10-state'],
+    ['p10-state', 'p10-reopen', 'branch'],
+    ['p10-reopen', 'p4-list', 'back'],
+    ['p10-view', 'p10-cancel', 'branch'],
+    ['p10-cancel', 'p10-state', 'branch'],
+    ['p10-view', 'p10-api'],
+  ],
+};
+
+const SHELL = {
+  lanes: [
+    { id: 'you', name: '你（操作者）',  sub: '任何页面上的操作',        color: '#6366f1' },
+    { id: 'ui',  name: '值班台外壳',     sub: '导航 · 命令 · 状态 · 降级', color: '#2563eb' },
+    { id: 'svc', name: '控制服务',       sub: '轮询与接口',              color: '#0f766e' },
+  ],
+  phases: [
+    { id: 'b0', no: 'B1', title: '导航与深链',   sub: '地址栏与视图互相同步' },
+    { id: 'b1', no: 'B2', title: '快捷键与命令', sub: '⌘K · ⌘B · 快捷动作' },
+    { id: 'b2', no: 'B3', title: '状态与记忆',   sub: '记住当前项目与偏好' },
+    { id: 'b3', no: 'B4', title: '轮询与通知',   sub: '角标 · 播报 · 日志' },
+    { id: 'b4', no: 'B5', title: '速览与复制',   sub: '实体芯片 · 抽屉 · 复制' },
+    { id: 'b5', no: 'B6', title: '会话与安全',   sub: '凭据 · 口令 · 只读 · 退出' },
+    { id: 'b6', no: 'B7', title: '空态与降级',   sub: '失败、缺接口、空列表' },
+  ],
+  nodes: [
+    { id: 'b-nav', p: 'b0', l: 'ui', k: 'step', t: '视图 ↔ URL 双向同步', n: '?task=&session= · ?view=…&project=&tab=',
+      d: ['路由与地址栏查询参数双向同步：任务详情走 ?task=&session=（session 是终端绑定的深链），其余视图走 ?view=inbox|projects|nodes|tasks|terminals&project=&tab=。默认收件箱回到干净的 pathname。',
+          '浏览器前进 / 后退（popstate）回到对应视图并还原当前项目；跨视图跳转记下来源。'],
+      br: ['popstate 不改写历史，只回放地址'] },
+    { id: 'b-back', p: 'b0', l: 'ui', k: 'step', t: '返回来源 + 层级面包屑', n: '顶栏「← 返回…」+ 值班台 › 任务 › 任务详情',
+      d: ['收件箱定位终端、终端打开任务、项目看任务、命令面板跳转都会记来路：顶栏出现「返回{来源}」按钮；面包屑父级可点，父级按钮的可访问名称与主导航区分。'],
+      br: ['无来源时不渲染返回按钮'] },
+    { id: 'b-side', p: 'b0', l: 'you', k: 'step', t: '两段式侧栏', n: '全局值班 + 当前项目空间；折叠记忆',
+      d: ['全局段：收件箱 / 节点 / 终端。项目空间段：项目切换器（项目多时下拉，空时「全部项目 / 新建项目」）+ 任务（含任务详情子项）+ 当前项目的逻辑仓库 / 仓库绑定 / Bot 成员 + 项目。'],
+      br: ['切换当前项目立即联动任务页并保存到本地'] },
+
+    { id: 'b-hotkey', p: 'b1', l: 'you', k: 'gate', t: '全局快捷键', n: '⌘K / Ctrl+K · ⌘B / Ctrl+B',
+      d: ['可写终端（.terminal--writable）聚焦时全部不拦截；输入控件内不拦截 Ctrl+K / Ctrl+B（⌘K 仍可打开面板）；切键会先看输入目标再决定是否处理。'],
+      br: ['打字不抢键，输入框里的快捷键不抢走'] },
+    { id: 'b-palette', p: 'b1', l: 'ui', k: 'gate', t: '命令面板 ⌘K', n: '搜索页面 / 项目 / 任务 / 终端 + 快捷动作',
+      d: ['输入即过滤，回车跳转，Esc 关闭并归还焦点。快捷动作：去收件箱/项目/节点/终端、折叠或展开侧栏、切换主题（亮色 / 暗色 / 跟随系统）、快速新建项目、当前项目的逻辑仓库 / 仓库绑定 / Bot 成员。'],
+      br: ['不拦截可写终端里的按键'] },
+    { id: 'b-quick', p: 'b1', l: 'ui', k: 'gate', t: '快速新建项目', n: '外壳级弹窗 → POST /projects → 自动切当前项目',
+      d: ['侧栏「+」、命令面板动作都能开；成功后刷新项目列表并切为当前项目。表单为空时禁用创建，失败错误留在弹窗内。'] },
+    { id: 'b-quick-api', p: 'b1', l: 'svc', k: 'auto', t: 'POST /projects', n: '项目建成后自动出现在所有项目下拉', d: [] },
+
+    { id: 'b-store', p: 'b2', l: 'ui', k: 'state', t: '本地状态保活', n: 'luwu.activeProjectId · luwu.sidebarCollapsed · lastTaskByProject · projectTab',
+      d: ['初始挂载不写 localStorage，只在用户主动操作时写；隐私模式或存储被禁用时静默降级，只影响记忆不影响本次会话。',
+          '刷新后记住当前项目、侧栏折叠态、每个项目上次看的任务与项目页签。'] },
+    { id: 'b-theme', p: 'b2', l: 'ui', k: 'step', t: '主题：亮 / 暗 / 跟随系统', n: '顶栏 ThemeSwitcher；登录页也有',
+      d: ['主题切换只改本地偏好，不发请求。'] },
+
+    { id: 'b-poll', p: 'b3', l: 'ui', k: 'auto', t: '外壳级收件箱轮询', n: '首屏 inbox() + 每 5 秒 eventsAfter(cursor)',
+      d: ['只要拿到会话就在跑，切到节点 / 项目 / 终端页也不停：待处理数变化时刷新侧栏角标；>0 时用 role=status 向读屏播报，为 0 时不渲染。请求失败静默重试。'] },
+    { id: 'b-poll-api', p: 'b3', l: 'svc', k: 'auto', t: '事件增量 / 待处理', n: 'GET /events?after=cursor · GET /inbox',
+      d: ['事件游标 cursor 由服务端推进；页面只把新游标带上下一次请求。'] },
+
+    { id: 'b-chip', p: 'b4', l: 'ui', k: 'step', t: '实体芯片 + 一键复制', n: 'EntityChip / CopyButton',
+      d: ['实体显示名称 + 短 ID + 完整 ID（title 完整、可复制）；名称等于 ID 时不重复。复制 1.5 秒后显示已复制，剪贴板不可用时仍确认。芯片不嵌套 button。'] },
+    { id: 'b-peek', p: 'b4', l: 'ui', k: 'step', t: '跨对象速览抽屉', n: 'Bot · 节点 · 绑定 · 逻辑仓库',
+      d: ['点芯片滑出抽屉：不再跳页。节点速览可「发起观测检查」并刷新（改了就通知外层）；缺能力方法时按钮禁用并交代原因；对象不存在也给交代。'],
+      api: ['GET /nodes/{id}/capabilities', 'POST /nodes/{id}/checks'] },
+    { id: 'b-row', p: 'b4', l: 'ui', k: 'step', t: '列表整行操控 + ↑↓ 键盘', n: '项目 / 节点 / 任务 / 终端 / 收件箱行',
+      d: ['整行点击切换选中；Enter / Space 选中并保持；↑↓ 移动焦点并切换选中。行内按钮、复制按钮、芯片不触发行选中（嵌套交互元素被忽略）。'] },
+
+    { id: 'b-session', p: 'b5', l: 'ui', k: 'gate', t: '本端会话管理', n: '生成配对凭据 · 设置/清除口令 · 退出本端',
+      d: ['「生成配对凭据」签一次性凭据（5 分钟有效，重签作废上次未用的）；口令可设置、更新、清除（需当前口令）；退出本端清空内存状态回登录卡。'],
+      api: ['POST /session/pairing-credentials', 'PUT /session/password', 'POST /session/password/clear', 'DELETE /session'],
+      br: ['错误保留在操作处，不抹掉已填内容'] },
+    { id: 'b-readonly', p: 'b5', l: 'ui', k: 'state', t: '只读恢复模式', n: '顶栏徽标「只读恢复模式」',
+      d: ['服务以 recovery 模式启动（恢复副本）时，会话 read_only=true；界面亮出醒目徽标，写操作会被 403 RECOVERY_READ_ONLY 拒绝，需显式激活。'] },
+
+    { id: 'b-empty', p: 'b6', l: 'ui', k: 'step', t: '空态与就地引导', n: '每张列表都有空态文案 + 下一步入口',
+      d: ['空项目 → 任务页「新建第一个项目」并自动切当前；缺 Bot/绑定 → 新建分工抽屉里就地补齐；无待处理 → 收件箱空态；无会话 → 终端页空态。'] },
+    { id: 'b-degrade', p: 'b6', l: 'ui', k: 'branch', t: '错误提示与接口缺失降级', n: 'Alert / role=alert；typeof 守卫；失败静默重试',
+      d: ['写操作失败在操作处显示带错误码的提示，保留已填输入；老服务或替身缺方法时不渲染入口、不报错也不卡住；后台轮询/标题读取失败静默降级。'],
+      br: ['不暴露实现细节：不出现 window.prompt / confirm'] },
+  ],
+  edges: [
+    ['b-side', 'b-nav'], ['b-nav', 'b-back'], ['b-hotkey', 'b-palette'], ['b-palette', 'b-quick'], ['b-quick', 'b-quick-api'],
+    ['b-store', 'b-theme'], ['b-poll', 'b-poll-api'], ['b-chip', 'b-peek'], ['b-peek', 'b-row'],
+    ['b-session', 'b-readonly'], ['b-empty', 'b-degrade'], ['b-side', 'b-store'], ['b-palette', 'b-nav'],
+    ['b-poll-api', 'b-session'], ['b-row', 'b-chip'],
+  ],
+};
+</script>
+<script>
+/* ------------------------------------------------------------------ 渲染 */
+(function () {
+  const CFG = { nodeW: 252, colW: 306, colGap: 44, laneHead: 170, headH: 92, padX: 16, padTop: 18, padBottom: 24, gap: 14, laneMin: 108 };
+  const stateBySpec = new WeakMap();
+  let activeSpec = MAIN;
+  let activeKey = 'main';
+  let selectedId = null;
+  let query = '';
+  let hideApi = false;
+
+  const viewports = {
+    main: { view: document.getElementById('view-main'), vp: document.getElementById('viewport-main'), stage: document.getElementById('stage-main'), canvas: document.getElementById('canvas-main') },
+    shell: { view: document.getElementById('view-shell'), vp: document.getElementById('viewport-shell'), stage: document.getElementById('stage-shell'), canvas: document.getElementById('canvas-shell') },
+  };
+  const panel = document.getElementById('panel');
+  const panelTop = document.getElementById('panel-top');
+  const panelBody = document.getElementById('panel-body');
+  const phasebar = document.getElementById('phasebar');
+  const searchInput = document.getElementById('search');
+  const zoomLabel = document.getElementById('zoom-label');
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+  function build(spec, key) {
+    const el = viewports[key];
+    const canvas = el.canvas;
+    // 隐藏视图（display:none）量不到节点真实高度，也读不到视口宽度：构建时先临时显示。
+    const wasHidden = !el.view.classList.contains('is-active');
+    if (wasHidden) el.view.style.display = 'block';
+    canvas.innerHTML = '';
+    const svgNS = 'http://www.w3.org/2000/svg';
+
+    // 分层：band 层 → 连线 → 节点
+    const bandLayer = document.createElement('div'); bandLayer.className = 'band-layer';
+    const nodeLayer = document.createElement('div'); nodeLayer.className = 'node-layer';
+    const headLayer = document.createElement('div'); headLayer.className = 'head-layer';
+    const svg = document.createElementNS(svgNS, 'svg'); svg.setAttribute('class', 'edges');
+    const defs = document.createElementNS(svgNS, 'defs');
+    defs.innerHTML =
+      '<marker id="arrow-' + key + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8fa0bd"></path></marker>';
+    svg.appendChild(defs);
+    canvas.appendChild(bandLayer); canvas.appendChild(svg); canvas.appendChild(nodeLayer); canvas.appendChild(headLayer);
+
+    const phaseIdx = new Map(spec.phases.map((p, i) => [p.id, i]));
+    const laneById = new Map(spec.lanes.map(l => [l.id, l]));
+
+    // 先建节点 DOM 并测量高度
+    const nodeEls = new Map();
+    for (const n of spec.nodes) {
+      const d = document.createElement('div');
+      d.className = 'node k-' + n.k;
+      d.dataset.id = n.id;
+      d.innerHTML =
+        '<div class="tag">' + esc(KIND_LABEL[n.k] || '') + '</div>' +
+        '<div class="nt">' + esc(n.t) + '</div>' +
+        (n.n ? '<div class="nn">' + esc(n.n) + '</div>' : '');
+      nodeLayer.appendChild(d);
+      nodeEls.set(n.id, d);
+    }
+    // 强制布局，绑定的 offsetHeight 用于算 y
+    const heights = new Map();
+    for (const n of spec.nodes) heights.set(n.id, nodeEls.get(n.id).offsetHeight);
+
+    // 按 阶段 × 泳道 分桶（保持声明顺序）
+    const cells = new Map();
+    for (const n of spec.nodes) {
+      const key2 = n.p + '|' + n.l;
+      if (!cells.has(key2)) cells.set(key2, []);
+      cells.get(key2).push(n);
+    }
+
+    // 泳道高度 = 各行最大列堆叠高
+    const laneH = new Map();
+    for (const lane of spec.lanes) {
+      let max = CFG.laneMin;
+      for (const ph of spec.phases) {
+        const list = cells.get(ph.id + '|' + lane.id) || [];
+        const total = list.reduce((s, n) => s + heights.get(n.id), 0) + Math.max(0, list.length - 1) * CFG.gap;
+        max = Math.max(max, total + CFG.padTop + CFG.padBottom);
+      }
+      laneH.set(lane.id, max);
+    }
+
+    let totalH = CFG.headH;
+    const laneTop = new Map();
+    for (const lane of spec.lanes) { laneTop.set(lane.id, totalH); totalH += laneH.get(lane.id); }
+    totalH += 18;
+
+    const nCols = spec.phases.length;
+    const x0 = CFG.laneHead + CFG.padX;
+    const colX = i => x0 + i * (CFG.colW + CFG.colGap);
+    const W = colX(nCols - 1) + CFG.colW + CFG.padX;
+    const H = totalH;
+
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    svg.setAttribute('width', W); svg.setAttribute('height', H);
+    svg.style.width = W + 'px'; svg.style.height = H + 'px';
+
+    // 泳道背景与标签
+    spec.lanes.forEach((lane, li) => {
+      const band = document.createElement('div');
+      band.className = 'lane-band' + (li % 2 ? ' alt' : '');
+      band.style.cssText = 'left:0;top:' + laneTop.get(lane.id) + 'px;width:' + W + 'px;height:' + laneH.get(lane.id) + 'px;';
+      bandLayer.appendChild(band);
+      const head = document.createElement('div');
+      head.className = 'lane-head';
+      head.innerHTML = '<div class="lane-name"><span class="lane-dot" style="background:' + lane.color + '"></span>' + esc(lane.name) + '</div><div class="lane-sub">' + esc(lane.sub || '') + '</div>';
+      band.appendChild(head);
+    });
+
+    // 阶段列与列头
+    spec.phases.forEach((ph, i) => {
+      const band = document.createElement('div');
+      band.className = 'phase-band' + (i % 2 ? ' alt' : '');
+      band.style.cssText = 'left:' + (colX(i) - 12) + 'px;top:' + CFG.headH + 'px;width:' + (CFG.colW + 24) + 'px;height:' + (H - CFG.headH) + 'px;';
+      bandLayer.appendChild(band);
+      const head = document.createElement('div');
+      head.className = 'phase-head';
+      head.style.cssText = 'left:' + colX(i) + 'px;top:14px;width:' + CFG.colW + 'px;';
+      head.innerHTML = '<div class="no">' + esc(ph.no) + '</div><div class="tt">' + esc(ph.title) + '</div><div class="ss">' + esc(ph.sub || '') + '</div>';
+      headLayer.appendChild(head);
+    });
+
+    // 节点位置
+    const pos = new Map();
+    for (const ph of spec.phases) {
+      for (const lane of spec.lanes) {
+        const list = cells.get(ph.id + '|' + lane.id) || [];
+        if (!list.length) continue;
+        const top0 = laneTop.get(lane.id);
+        const h = laneH.get(lane.id);
+        const total = list.reduce((s, n) => s + heights.get(n.id), 0) + (list.length - 1) * CFG.gap;
+        let y = top0 + Math.max(CFG.padTop, Math.min(46, (h - total) / 2));
+        for (const n of list) {
+          const elN = nodeEls.get(n.id);
+          const x = colX(phaseIdx.get(n.p));
+          elN.style.left = x + 'px';
+          elN.style.top = y + 'px';
+          pos.set(n.id, { x, y, w: CFG.nodeW, h: heights.get(n.id), lane: n.l, p: n.p });
+          y += heights.get(n.id) + CFG.gap;
+        }
+      }
+    }
+
+    // 连线
+    const edgePaths = [];
+    for (const e of spec.edges) {
+      const [from, to, kind] = e;
+      const a = pos.get(from), b = pos.get(to);
+      if (!a || !b) continue;
+      const path = document.createElementNS(svgNS, 'path');
+      path.setAttribute('marker-end', 'url(#arrow-' + key + ')');
+      if (kind === 'branch') path.classList.add('branch');
+      if (kind === 'back') path.classList.add('back');
+      path.dataset.from = from; path.dataset.to = to;
+
+      let d;
+      const sameCol = Math.abs(a.x - b.x) < 1;
+      if (sameCol) {
+        const down = b.y >= a.y;
+        const x = a.x + a.w / 2;
+        const y1 = down ? a.y + a.h : a.y;
+        const y2 = down ? b.y : b.y + b.h;
+        const mid = (y1 + y2) / 2;
+        d = 'M ' + x + ' ' + y1 + ' C ' + x + ' ' + mid + ', ' + x + ' ' + mid + ', ' + x + ' ' + y2;
+      } else {
+        const rightward = b.x > a.x;
+        const x1 = rightward ? a.x + a.w : a.x;
+        const y1 = a.y + a.h / 2;
+        const x2 = rightward ? b.x : b.x + b.w;
+        const y2 = b.y + b.h / 2;
+        const bend = (x2 - x1) * 0.45;
+        // 反向边稍微绕开，避免与正向边重合
+        const off = kind === 'back' ? 14 : 0;
+        const y1b = y1 + (y1 <= y2 ? -off : off);
+        const y2b = y2 + (y1 <= y2 ? -off : off);
+        d = 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + bend) + ' ' + y1b + ', ' + (x2 - bend) + ' ' + y2b + ', ' + x2 + ' ' + y2;
+      }
+      path.setAttribute('d', d);
+      svg.appendChild(path);
+      edgePaths.push(path);
+    }
+
+    const state = { spec, key, el, canvas, W, H, nodeEls, pos, edgePaths, svg, zoom: 0.8, fitted: false };
+    if (wasHidden) el.view.style.display = '';
+    stateBySpec.set(spec, state);
+    return state;
+  }
+
+  function applyZoom(state, z, keepCenter) {
+    const vp = state.el.vp;
+    const old = state.zoom;
+    z = Math.max(0.3, Math.min(1.8, z));
+    if (keepCenter && old) {
+      const cx = (vp.scrollLeft + vp.clientWidth / 2) / old;
+      const cy = (vp.scrollTop + vp.clientHeight / 2) / old;
+      state.zoom = z;
+      state.el.stage.style.width = state.W * z + 'px';
+      state.el.stage.style.height = state.H * z + 'px';
+      state.canvas.style.transform = 'scale(' + z + ')';
+      vp.scrollLeft = cx * z - vp.clientWidth / 2;
+      vp.scrollTop = cy * z - vp.clientHeight / 2;
+    } else {
+      state.zoom = z;
+      state.el.stage.style.width = state.W * z + 'px';
+      state.el.stage.style.height = state.H * z + 'px';
+      state.canvas.style.transform = 'scale(' + z + ')';
+      vp.scrollTop = 0;
+    }
+    if (state.key === activeKey) zoomLabel.textContent = Math.round(z * 100) + '%';
+  }
+
+  function fitWidth(state, minZoom) {
+    const vp = state.el.vp;
+    const z = (vp.clientWidth - 4) / state.W;
+    applyZoom(state, Math.max(minZoom === undefined ? 0.3 : minZoom, z));
+  }
+
+  function selectNode(state, id) {
+    selectedId = id;
+    for (const [nid, elN] of state.nodeEls) elN.classList.toggle('is-selected', nid === id);
+    state.edgePaths.forEach(p => {
+      const linked = p.dataset.from === id || p.dataset.to === id;
+      p.classList.toggle('is-hot', linked && id !== null);
+      p.classList.toggle('is-dim', id !== null && !linked);
+    });
+    if (!id) { panel.classList.remove('is-open'); return; }
+    const n = state.spec.nodes.find(x => x.id === id);
+    if (!n) { panel.classList.remove('is-open'); return; }
+    const ph = state.spec.phases.find(p => p.id === n.p);
+    const lane = state.spec.lanes.find(l => l.id === n.l);
+    panelTop.innerHTML =
+      '<div class="panel__meta">' +
+        '<span class="pill phase">' + esc(ph ? ph.no + ' · ' + ph.title : '') + '</span>' +
+        '<span class="pill lane">' + esc(lane ? lane.name : '') + '</span>' +
+        '<span class="pill kind ' + esc(n.k) + '">' + esc(KIND_LABEL[n.k] || n.k) + '</span>' +
+      '</div><h2>' + esc(n.t) + '</h2>';
+    let html = '';
+    if (n.d && n.d.length) html += n.d.map(p => '<p>' + esc(p) + '</p>').join('');
+    if (n.api && n.api.length) html += '<h5>接口 / 入口</h5><div>' + n.api.map(a => '<span class="api">' + esc(a) + '</span>').join('') + '</div>';
+    if (n.br && n.br.length) html += '<h5>分支 / 注意</h5><ul>' + n.br.map(b => '<li>' + esc(b) + '</li>').join('') + '</ul>';
+    if (!html) html = '<p>（这一步没有更多注释）</p>';
+    panelBody.innerHTML = html;
+    panelBody.scrollTop = 0;
+    panel.classList.add('is-open');
+  }
+
+  function renderPhaseBar(spec) {
+    phasebar.innerHTML = '';
+    const state = stateBySpec.get(spec);
+    spec.phases.forEach((ph, i) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'p';
+      b.innerHTML = '<b>' + esc(ph.no) + '</b>' + esc(ph.title);
+      b.addEventListener('click', () => {
+        if (!state) return;
+        const vp = state.el.vp;
+        const x = (CFG.laneHead + CFG.padX + i * (CFG.colW + CFG.colGap)) * state.zoom - 30;
+        vp.scrollTo({ left: Math.max(0, x), top: 0, behavior: 'smooth' });
+      });
+      phasebar.appendChild(b);
+    });
+  }
+
+  function applySearch() {
+    const q = query.trim();
+    // 遍历两个视图各自的 state
+    [MAIN, SHELL].forEach(spec => {
+      const state = stateBySpec.get(spec);
+      if (!state) return;
+      let first = null;
+      spec.nodes.forEach(n => {
+        const elN = state.nodeEls.get(n.id);
+        const hay = [n.t, n.n, ...(n.d || []), ...(n.api || []), ...(n.br || [])].join(' ').toLowerCase();
+        const hit = q !== '' && hay.includes(q.toLowerCase());
+        elN.classList.toggle('is-match', hit);
+        elN.classList.toggle('is-dim', q !== '' && !hit);
+        if (hit && !first) first = n.id;
+      });
+      if (q !== '' && first && activeSpec === spec) {
+        const elN = state.nodeEls.get(first);
+        elN.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
+      }
+    });
+  }
+
+  function setActive(key) {
+    if (key !== 'main' && key !== 'shell') key = 'main';
+    activeKey = key;
+    activeSpec = key === 'main' ? MAIN : SHELL;
+    Object.entries(viewports).forEach(([k, v]) => {
+      v.view.classList.toggle('is-active', k === key);
+    });
+    document.getElementById('tab-main').classList.toggle('is-active', key === 'main');
+    document.getElementById('tab-shell').classList.toggle('is-active', key === 'shell');
+    document.getElementById('tab-main').setAttribute('aria-selected', key === 'main');
+    document.getElementById('tab-shell').setAttribute('aria-selected', key === 'shell');
+    const state = stateBySpec.get(activeSpec);
+    if (state) {
+      if (!state.fitted) {
+        requestAnimationFrame(() => {
+          fitWidth(state, 0.62);
+          state.fitted = true;
+          zoomLabel.textContent = Math.round(state.zoom * 100) + '%';
+        });
+      }
+      zoomLabel.textContent = Math.round(state.zoom * 100) + '%';
+      renderPhaseBar(activeSpec);
+      selectNode(state, selectedId);
+    }
+    searchInput.value = query;
+    applySearch();
+  }
+
+  // 初始化两个图；每个视图第一次显示时再适应宽度（隐藏时量不到视口宽度）
+  const mainState = build(MAIN, 'main');
+  const shellState = build(SHELL, 'shell');
+  setActive(location.hash === '#shell' ? 'shell' : 'main');
+
+  // 交互：点节点
+  [['main', mainState], ['shell', shellState]].forEach(([key, state]) => {
+    state.canvas.addEventListener('click', (ev) => {
+      const elN = ev.target.closest('.node');
+      if (!elN) return;
+      const id = elN.dataset.id;
+      if (selectedId === id) { selectNode(state, null); selectedId = null; }
+      else { selectNode(state, id); }
+      applySearch();
+    });
+    // 拖动空白处平移
+    const vp = state.el.vp;
+    let drag = null;
+    vp.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      if (ev.target.closest('.node') || ev.target.closest('.panel')) return;
+      drag = { x: ev.clientX, y: ev.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
+      vp.classList.add('is-dragging');
+      vp.setPointerCapture && vp.setPointerCapture(ev.pointerId);
+    });
+    vp.addEventListener('pointermove', (ev) => {
+      if (!drag) return;
+      vp.scrollLeft = drag.sl - (ev.clientX - drag.x);
+      vp.scrollTop = drag.st - (ev.clientY - drag.y);
+    });
+    const end = () => { drag = null; vp.classList.remove('is-dragging'); };
+    vp.addEventListener('pointerup', end);
+    vp.addEventListener('pointercancel', end);
+    vp.addEventListener('pointerleave', end);
+    // 缩放（Ctrl/⌘ + 滚轮）
+    vp.addEventListener('wheel', (ev) => {
+      if (!(ev.ctrlKey || ev.metaKey)) return;
+      ev.preventDefault();
+      if (activeSpec !== state.spec) return;
+      applyZoom(state, state.zoom * (ev.deltaY < 0 ? 1.08 : 0.92), true);
+      zoomLabel.textContent = Math.round(state.zoom * 100) + '%';
+    }, { passive: false });
+  });
+
+  // 顶栏控件
+  document.getElementById('tab-main').addEventListener('click', () => { setActive('main'); try { history.replaceState(null, '', '#main'); } catch (e) {} });
+  document.getElementById('tab-shell').addEventListener('click', () => { setActive('shell'); try { history.replaceState(null, '', '#shell'); } catch (e) {} });
+  window.addEventListener('hashchange', () => setActive(location.hash === '#shell' ? 'shell' : 'main'));
+  document.getElementById('zoom-in').addEventListener('click', () => { const s = stateBySpec.get(activeSpec); applyZoom(s, s.zoom * 1.12, true); });
+  document.getElementById('zoom-out').addEventListener('click', () => { const s = stateBySpec.get(activeSpec); applyZoom(s, s.zoom / 1.12, true); });
+  document.getElementById('fit').addEventListener('click', () => { const s = stateBySpec.get(activeSpec); fitWidth(s); });
+  document.getElementById('toggle-api').addEventListener('click', (ev) => {
+    hideApi = !hideApi;
+    ev.currentTarget.classList.toggle('is-on', hideApi);
+    ev.currentTarget.setAttribute('aria-pressed', String(hideApi));
+    [mainState, shellState].forEach(s => {
+      s.canvas.classList.toggle('hide-api', hideApi);
+      s.edgePaths.forEach(p => {
+        const from = s.spec.nodes.find(n => n.id === p.dataset.from);
+        const to = s.spec.nodes.find(n => n.id === p.dataset.to);
+        const apiEdge = (from && from.k === 'api') || (to && to.k === 'api');
+        p.classList.toggle('edge-api', apiEdge && hideApi);
+      });
+    });
+  });
+  document.getElementById('panel-close').addEventListener('click', () => {
+    selectedId = null;
+    [mainState, shellState].forEach(s => selectNode(s, null));
+    applySearch();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !ev.target.closest('.terminal')) {
+      if (document.activeElement === searchInput) { searchInput.value = ''; query = ''; applySearch(); searchInput.blur(); return; }
+      selectedId = null;
+      [mainState, shellState].forEach(s => selectNode(s, null));
+    }
+  });
+  let searchTimer = null;
+  searchInput.addEventListener('input', () => {
+    query = searchInput.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(applySearch, 120);
+  });
+  window.addEventListener('resize', () => {
+    // 仅在用户没有手动缩放时为当前视图重新适应宽度
+    const s = stateBySpec.get(activeSpec);
+    if (s && Math.abs(s.zoom - (s.el.vp.clientWidth - 4) / s.W) < 0.09) fitWidth(s);
+  });
+})();
+</script>
+</body>
+</html>

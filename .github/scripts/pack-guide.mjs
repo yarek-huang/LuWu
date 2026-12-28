@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 离线说明文档包：把 docs/installation、docs/usage、docs/operations 三个目录下的全部 .md
-// 打成**一个通用**的 tar.gz，归档里保持仓库中的相对路径，入口固定为
-// docs/installation/README.md。
+// 与 .html（交互流程泳道图这类离线页面）打成**一个通用**的 tar.gz，归档里保持仓库中的
+// 相对路径，入口固定为 docs/installation/README.md。
 //
 //   VERSION=0.1.0 node .github/scripts/pack-guide.mjs
 //
@@ -25,10 +25,17 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 
 export const ARTIFACT_DIR = path.join('build', 'release');
 
-// 说明包收这三个目录下的全部 .md（递归），三个目录一个都不能少。
+// 说明包收这三个目录下的全部 .md 与 .html（递归），三个目录一个都不能少。
 export const GUIDE_DIRECTORIES = ['docs/installation', 'docs/usage', 'docs/operations'];
+// 收的文件类型：Markdown 正文，加上可离线打开的 HTML 页面（泳道图）。两类之外一律不收。
+export const GUIDE_EXTENSIONS = ['.md', '.html'];
 // 入口：离线安装说明的第一页，必须在包里。
 export const GUIDE_ENTRY = 'docs/installation/README.md';
+
+export function isGuideFile(name) {
+  const lower = name.toLowerCase();
+  return GUIDE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
 
 const BLOCK = 512;
 // tar 的惯用记录长度：收尾补零到 10240 的整数倍，老一点的解包工具也认。
@@ -218,7 +225,7 @@ export function readGuideArchive(buffer) {
   return readTar(zlib.gunzipSync(buffer));
 }
 
-function markdownFiles(dir, relative) {
+function guideFiles(dir, relative) {
   const found = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     // 隐藏文件（.gitkeep 之类）不进说明包。
@@ -227,27 +234,27 @@ function markdownFiles(dir, relative) {
     }
     const rel = relative === '' ? entry.name : `${relative}/${entry.name}`;
     if (entry.isDirectory()) {
-      found.push(...markdownFiles(path.join(dir, entry.name), rel));
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+      found.push(...guideFiles(path.join(dir, entry.name), rel));
+    } else if (entry.isFile() && isGuideFile(entry.name)) {
       found.push(rel);
     }
   }
   return found;
 }
 
-// 收齐三个目录下的全部 .md，返回仓库相对路径（posix 分隔符），排序后稳定。
+// 收齐三个目录下的全部 .md 与 .html，返回仓库相对路径（posix 分隔符），排序后稳定。
 export function collectGuideFiles(root) {
   const files = [];
   for (const directory of GUIDE_DIRECTORIES) {
     const abs = path.join(root, ...directory.split('/'));
     if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
       throw new Error(
-        `缺少离线说明目录 ${directory}：说明包必须收齐 ${GUIDE_DIRECTORIES.join('、')} 三个目录下的全部 .md`,
+        `缺少离线说明目录 ${directory}：说明包必须收齐 ${GUIDE_DIRECTORIES.join('、')} 三个目录下的全部 .md 与 .html`,
       );
     }
-    const found = markdownFiles(abs, '').sort();
+    const found = guideFiles(abs, '').sort();
     if (found.length === 0) {
-      throw new Error(`${directory} 里没有任何 .md 文件：离线说明不能留下空目录`);
+      throw new Error(`${directory} 里没有任何 .md 或 .html 文件：离线说明不能留下空目录`);
     }
     for (const rel of found) {
       files.push(`${directory}/${rel}`);
@@ -259,7 +266,7 @@ export function collectGuideFiles(root) {
   return files;
 }
 
-// 说明包的内容契约：只在三个目录之下、只收 .md、入口在位且不是空文件、三个目录都有内容。
+// 说明包的内容契约：只在三个目录之下、只收 .md 与 .html、入口在位且不是空文件、三个目录都有内容。
 export function assertGuideArchive(buffer, label = '离线说明包') {
   const entries = readGuideArchive(buffer);
   const names = [...entries.keys()].sort();
@@ -272,8 +279,8 @@ export function assertGuideArchive(buffer, label = '离线说明包') {
     if (!GUIDE_DIRECTORIES.some((directory) => name.startsWith(`${directory}/`))) {
       throw new Error(`${label} 里出现了 ${GUIDE_DIRECTORIES.join('、')} 之外的条目：${name}`);
     }
-    if (!name.toLowerCase().endsWith('.md')) {
-      throw new Error(`${label} 里出现了非 .md 条目：${name}`);
+    if (!isGuideFile(name)) {
+      throw new Error(`${label} 里出现了非 .md / .html 条目：${name}`);
     }
   }
   const entry = entries.get(GUIDE_ENTRY);

@@ -100,9 +100,10 @@ mock 替换 `electron`，不需要下载 Electron 二进制）。
 
 每个平台都额外带一件 `luwu-guide-<版本>.tar.gz`（`.github/scripts/pack-guide.mjs`）：
 
-- **收哪些文件**：`docs/installation`、`docs/usage`、`docs/operations` 三个目录下的**全部 `.md`**
-  （递归，跳过隐藏文件），归档里保持仓库中的相对路径，例如 `docs/usage/nested/deep.md`。
-  三个目录一个都不能少，每个目录至少一篇 `.md`，否则打包直接失败。
+- **收哪些文件**：`docs/installation`、`docs/usage`、`docs/operations` 三个目录下的**全部 `.md` 与 `.html`**
+  （递归，跳过隐藏文件），归档里保持仓库中的相对路径，例如 `docs/usage/nested/deep.md`；
+  `docs/usage/interaction-swimlane.html`（交互流程泳道图）因此在离线包里也能直接用浏览器打开。
+  三个目录一个都不能少，每个目录至少一篇 `.md` / `.html`，否则打包直接失败。
 - **入口**：`docs/installation/README.md`，必须在包里且不是空文件。
 - **名字只有版本号**，不带平台与架构：说明与平台无关，五个平台打出来的是同一份内容。
 - **只用 Node 内置 zlib**，自己在 Node 里写 tar 头（ustar 格式、0644、mtime 归零、成员按路径
@@ -189,7 +190,7 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 - **归档内容**：`tar -tzf` / `tar -tvzf` 确认服务包里 `luwu` 带可执行位、`LICENSE` 在；
   `unzip -Z1` 确认 Windows 服务包里有 `luwu.exe`，桌面 zip 里有 `LuWu.app/` 或 `LuWu.exe`；
   说明包按 tar 逐条解出来核对——只许有 `docs/installation`、`docs/usage`、`docs/operations`
-  三个目录之下的 `.md`，三个目录都要有内容，入口 `docs/installation/README.md` 必须在且非空。
+  三个目录之下的 `.md` 与 `.html`，三个目录都要有内容，入口 `docs/installation/README.md` 必须在且非空。
   说明包只有几百字节到几 KB，所以不套二进制产物那 1024 字节的下限，它的门槛是内容本身。
 - **`SHA256SUMS`**：按文件名排序生成（16 行，说明包也在内），写完立刻按它自己再核一遍
   （行数、文件名集合、每一条摘要重新算）。发布作业在上传前还会再跑一次

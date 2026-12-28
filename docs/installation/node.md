@@ -22,7 +22,7 @@ Ubuntu 控制服务 luwu serve（数据只在 /var/lib/luwu 或 $HOME/luwu-data�
 
 ## 2. 现在登记节点会发生什么
 
-后端接口存在，界面没有节点管理页（只能走 API）。每个动作都需要有效会话 Cookie、同源 `Origin`、`X-LuWu-CSRF`，写动作还要 `Idempotency-Key`。
+界面有「节点」页（登记节点、追加端点、发起检查、查看能力快照），走的就是下表这些接口。也可以直接走 API：每个动作都需要有效会话 Cookie、同源 `Origin`、`X-LuWu-CSRF`，写动作还要 `Idempotency-Key`。
 
 | 动作 | 接口 |
 | --- | --- |

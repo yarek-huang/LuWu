@@ -34,8 +34,8 @@ const FORMATS = {
 };
 
 const MIN_SIZE = 1024;
-// 说明包里只有几篇 .md，压完就是几百字节到几 KB，不能按二进制的下限要求它；
-// 它的真正门槛是内容：三个目录、只收 .md、入口在位（见 assertArchiveMembers）。
+// 说明包只有几篇 .md 加一张 HTML 泳道图，压完就是几百字节到几十 KB，不能按二进制的
+// 下限要求它；它的真正门槛是内容：三个目录、只收 .md / .html、入口在位（见 assertArchiveMembers）。
 const MIN_GUIDE_SIZE = 64;
 
 function run(command, args) {
@@ -90,7 +90,7 @@ export function assertFormat(dir, name) {
 }
 
 // 归档里的成员：服务包必须有可执行的 luwu（tar 要保住可执行位），桌面 zip 必须装得下 app，
-// 通用说明包必须收齐三个 docs 目录、只收 .md、入口在位。
+// 通用说明包必须收齐三个 docs 目录、只收 .md / .html、入口在位。
 export function assertArchiveMembers(dir, name) {
   const file = path.join(dir, name);
   if (isGuideArchive(name)) {

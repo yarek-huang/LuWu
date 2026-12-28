@@ -160,8 +160,8 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
         run: node desktop/scripts/pack-release.mjs
 
-      # 同版本离线说明：docs/installation、docs/usage、docs/operations 下的全部 .md 打成
-      # luwu-guide-<版本>.tar.gz（保持相对路径，入口 docs/installation/README.md）。
+      # 同版本离线说明：docs/installation、docs/usage、docs/operations 下的全部 .md 与 .html
+      # 打成 luwu-guide-<版本>.tar.gz（保持相对路径，入口 docs/installation/README.md）。
       # 说明包与平台无关，五个平台的 artifact 都带一份同名包，汇总时按内容核对后只留一份。
       - name: 打包同版本离线说明
         env:
