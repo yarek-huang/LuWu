@@ -98,8 +98,12 @@ type Source struct {
 	dial Dialer
 	opt  Options
 
-	mu     sync.Mutex
-	nodes  map[runtime.NodeID]*nodeState
+	mu    sync.Mutex
+	nodes map[runtime.NodeID]*nodeState
+	// order is the nodes this source offers, in the order they were added: the
+	// ones the operator configured first, then the ones appended later. A
+	// source built with no nodes is not a source that can never have any.
+	order  []runtime.NodeID
 	closed bool
 
 	// ctx ends every pump of this source; Close cancels it.
@@ -109,6 +113,14 @@ type Source struct {
 
 	facts  chan terminal.FactReport
 	blocks chan terminal.BlockReport
+}
+
+// nodeLister is a dialer that can also say which nodes it can reach right now.
+// A dialer that can (the pool, when managed connections are wired) is asked on
+// every listing, so a node registered while the service runs shows up here
+// without anything being re-wired.
+type nodeLister interface {
+	Nodes() []runtime.NodeID
 }
 
 var _ terminal.Source = (*Source)(nil)
@@ -145,9 +157,55 @@ func New(dial Dialer, opts Options) *Source {
 		blocks: make(chan terminal.BlockReport, channelBuffer),
 	}
 	for _, node := range opts.Nodes {
-		s.state(node)
+		s.addNode(node)
 	}
 	return s
+}
+
+// AddNode appends one node to the nodes this source offers sessions for.
+//
+// It is how a node that was registered while the service runs joins the
+// terminal side: a source built with no nodes at all takes one here and lists
+// and attaches to it on the next call. Adding a node that is already there
+// changes nothing, and the node is not dialled by adding it — the first listing
+// or attach does that.
+func (s *Source) AddNode(node runtime.NodeID) {
+	if node == "" {
+		return
+	}
+	s.addNode(node)
+}
+
+// addNode records one node in the order and creates its state, once.
+func (s *Source) addNode(node runtime.NodeID) {
+	if node == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.order {
+		if existing == node {
+			return
+		}
+	}
+	s.order = append(s.order, node)
+	if _, ok := s.nodes[node]; !ok {
+		s.nodes[node] = newNodeState(node, s)
+	}
+}
+
+// refreshNodes asks the dialer, when it can tell, which nodes exist right now
+// and appends the ones this source has not seen. It is what makes a node
+// registered behind this source's back show up on the next listing; a dialer
+// that cannot tell adds nothing.
+func (s *Source) refreshNodes() {
+	lister, ok := s.dial.(nodeLister)
+	if !ok {
+		return
+	}
+	for _, node := range lister.Nodes() {
+		s.addNode(node)
+	}
 }
 
 // Close ends every subscription and attach stream of this source. It stops
@@ -322,17 +380,23 @@ func (s *Source) state(node runtime.NodeID) *nodeState {
 	if st, ok := s.nodes[node]; ok {
 		return st
 	}
-	st := &nodeState{
+	st := newNodeState(node, s)
+	s.nodes[node] = st
+	return st
+}
+
+// newNodeState builds the state of one node. It touches no map: the caller
+// decides where the state belongs.
+func newNodeState(node runtime.NodeID, src *Source) *nodeState {
+	return &nodeState{
 		node:     node,
-		src:      s,
+		src:      src,
 		gate:     make(chan struct{}, 1),
 		known:    map[runtime.TerminalAddress]struct{}{},
 		last:     map[runtime.TerminalAddress]lastFacts{},
 		blocks:   map[runtime.TerminalAddress]blockState{},
 		sessions: map[runtime.TerminalAddress]*session{},
 	}
-	s.nodes[node] = st
-	return st
 }
 
 // stateIfAny returns the state of one configured node without creating it: a
@@ -344,12 +408,14 @@ func (s *Source) stateIfAny(node runtime.NodeID) (*nodeState, bool) {
 	return st, ok
 }
 
-// nodeStates returns the configured nodes in the order they were given.
+// nodeStates returns the nodes this source offers, in the order they were
+// added, after taking in whatever the dialer can say exists right now.
 func (s *Source) nodeStates() []*nodeState {
+	s.refreshNodes()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]*nodeState, 0, len(s.opt.Nodes))
-	for _, node := range s.opt.Nodes {
+	out := make([]*nodeState, 0, len(s.order))
+	for _, node := range s.order {
 		if st, ok := s.nodes[node]; ok {
 			out = append(out, st)
 		}

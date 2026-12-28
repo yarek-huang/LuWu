@@ -22,6 +22,7 @@ import type {
   LuWuClient,
   NodeView,
   ProjectView,
+  ProvisionJobView,
   RepositoryView,
 } from "../../api/client";
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
@@ -44,7 +45,14 @@ import {
   useAction,
   type InfoContent,
 } from "../ui/controls";
-import { IconCheck, IconEye, IconFolder, IconPlus } from "../ui/icons";
+import { IconCheck, IconEye, IconFolder, IconPlus, IconServer } from "../ui/icons";
+import {
+  ProvisionJobPanel,
+  hasClientMethod,
+  isProvisionJobActive,
+  isProvisionJobSucceeded,
+  useProvisionJobPoll,
+} from "../ui/provision";
 
 export type ProjectsPageProps = {
   client: LuWuClient;
@@ -125,6 +133,47 @@ const CONFIRM_HEAD_INFO: InfoContent = {
 
 const CONFIRM_DIRTY_INFO: InfoContent = {
   summary: "如实登记工作区是否有未提交改动，供预检与交付判断。",
+};
+
+// 分发到节点（Issue #60）：字段说明与后端 /distributions 的入参一一对应。
+const DIST_NODE_INFO: InfoContent = {
+  summary: "分发到哪个节点：该节点上会准备一份这个逻辑仓库的副本，并形成一条待人工确认的绑定。",
+};
+
+const DIST_PATH_INFO: InfoContent = {
+  summary: "逻辑仓库在这个节点上的目录，必须在节点的允许根目录内，同一节点不重复占用。",
+  examples: [
+    { label: "Linux", value: "/srv/luwu/core" },
+    { label: "macOS", value: "/Users/you/work/core" },
+  ],
+};
+
+const DIST_REMOTE_INFO: InfoContent = {
+  summary: "远程来源：分发时从这个地址取仓库内容。填 git 地址，或节点上能访问到的仓库位置。",
+  constraints: ["不含空白或控制字符"],
+  examples: [
+    { label: "SSH 地址", value: "git@github.com:org/luwu.git" },
+    { label: "HTTPS 地址", value: "https://example.invalid/org/luwu.git" },
+  ],
+};
+
+const DIST_REF_INFO: InfoContent = {
+  summary:
+    "要取的分支、标签或提交。分发结果以节点上实际观测到的 HEAD 为准，不按这里的字面值当结论。",
+  examples: [
+    { label: "分支", value: "main" },
+    { label: "提交", value: "0123456789abcdef0123456789abcdef01234567" },
+  ],
+};
+
+const DIST_CREDENTIAL_INFO: InfoContent = {
+  summary:
+    "访问远程来源用的凭据引用（中央服务里已配置好的外部密钥或令牌引用）。界面只发送这段引用，不读取也不保存凭据本身；公开来源可以留空。",
+  constraints: ["只填引用名，绝不粘贴密钥正文"],
+  examples: [
+    { label: "密钥引用", value: "key:deploy" },
+    { label: "令牌引用", value: "token:github" },
+  ],
 };
 
 const BOT_NAME_INFO: InfoContent = {
@@ -528,6 +577,9 @@ function ProjectDetail(props: {
   const [bots, setBots] = useState<BotView[] | null>(null);
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [error, setError] = useState<string | null>(null);
+  // 分发属于显式启用的托管路径：null 表示这个客户端报不了托管状态（旧服务 / 替身），
+  // 那时只看客户端有没有分发接口；服务端明确报了 enabled=false 就不出现分发入口。
+  const [managedEnabled, setManagedEnabled] = useState<boolean | null>(null);
   // 跨对象速览：在绑定列表里点仓库 / 节点芯片，不离开本页就滑出对应速览抽屉。
   const [peek, setPeek] = useState<PeekTarget | null>(null);
   // 换了项目之后，晚到的旧响应不许再写回来。
@@ -552,6 +604,16 @@ function ProjectDetail(props: {
       if (ticket !== loadRef.current) return;
       setError(describeError(err));
     }
+    // 托管状态单独读、读不到不报错：它只决定分发入口出不出来，手工路径照旧。
+    if (!hasClientMethod(client, "getManagedNodes")) return;
+    try {
+      const managed = await client.getManagedNodes();
+      if (ticket !== loadRef.current) return;
+      setManagedEnabled(managed?.enabled === true);
+    } catch {
+      if (ticket !== loadRef.current) return;
+      setManagedEnabled(false);
+    }
   }, [client, project.id]);
 
   useEffect(() => {
@@ -560,6 +622,9 @@ function ProjectDetail(props: {
       loadRef.current += 1;
     };
   }, [refresh]);
+
+  const canDistribute =
+    hasClientMethod(client, "distributeRepository") && (managedEnabled === null || managedEnabled);
 
   return (
     <>
@@ -611,6 +676,9 @@ function ProjectDetail(props: {
             client={client}
             projectId={project.id}
             repositories={repositories}
+            nodes={nodes}
+            bindings={bindings}
+            canDistribute={canDistribute}
             onChanged={refresh}
           />
         )}
@@ -644,12 +712,17 @@ function RepositorySection(props: {
   client: LuWuClient;
   projectId: string;
   repositories: RepositoryView[] | null;
+  nodes: NodeView[];
+  bindings: BindingView[] | null;
+  /** 分发入口只在托管路径显式启用、且客户端有分发接口时才出现。 */
+  canDistribute: boolean;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, repositories, onChanged } = props;
+  const { client, projectId, repositories, nodes, bindings, canDistribute, onChanged } = props;
   const [open, setOpen] = useState(false);
   const [logicalKey, setLogicalKey] = useState("");
   const [baseline, setBaseline] = useState("");
+  const [distributing, setDistributing] = useState<RepositoryView | null>(null);
   const action = useAction();
 
   const openDialog = () => {
@@ -714,9 +787,34 @@ function RepositorySection(props: {
                   )}
                 </p>
               </div>
+              {canDistribute && (
+                <div className="row__actions">
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() => setDistributing(repo)}
+                  >
+                    <IconServer size={14} />
+                    分发到节点
+                  </button>
+                </div>
+              )}
             </li>
           ))}
         </ul>
+      )}
+
+      {canDistribute && distributing && (
+        <DistributionDrawer
+          key={distributing.id}
+          client={client}
+          projectId={projectId}
+          repo={distributing}
+          nodes={nodes}
+          bindings={bindings}
+          onClose={() => setDistributing(null)}
+          onChanged={onChanged}
+        />
       )}
 
       <ModalDialog
@@ -776,6 +874,351 @@ function RepositorySection(props: {
   );
 }
 
+// --------------------------------------------------------------- 分发到节点
+
+const DIST_ACTIONS: CSSProperties = { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 };
+
+/**
+ * DistributionDrawer 把一个逻辑仓库分发到节点上：
+ *   * 表单只发远程来源、ref、凭据引用与节点上的路径，凭据只发引用名；
+ *   * 提交后看服务端给的任务与步骤日志，取消 / 重试 / 重新核对都只按服务端状态走；
+ *   * 只有任务成功才展示观测证据（HEAD、未提交改动、待确认绑定），确认走和手工绑定
+ *     同一张人工确认弹窗，界面不替人确认。
+ */
+function DistributionDrawer(props: {
+  client: LuWuClient;
+  projectId: string;
+  repo: RepositoryView;
+  nodes: NodeView[];
+  bindings: BindingView[] | null;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, projectId, repo, nodes, bindings, onClose, onChanged } = props;
+  const [nodeId, setNodeId] = useState("");
+  const [path, setPath] = useState("");
+  const [remote, setRemote] = useState("");
+  const [gitRef, setGitRef] = useState("");
+  const [credentialRef, setCredentialRef] = useState("");
+  const [job, setJob] = useState<ProvisionJobView | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<BindingConfirmDraft | null>(null);
+  const submit = useAction();
+  const jobAction = useAction();
+  const reload = useAction();
+
+  const selectedNode = nodes.find((node) => node.id === nodeId) ?? null;
+  const nodeEndpoint = selectedNode?.endpoints?.[0]?.connection_ref ?? "";
+  const canSubmit =
+    nodeId !== "" && path.trim() !== "" && remote.trim() !== "" && gitRef.trim() !== "" && !submit.busy;
+
+  useProvisionJobPoll(
+    client,
+    job,
+    (next) => setJob(next),
+    (message) => setJobError(message),
+  );
+
+  // 任务一有结论就重读项目的绑定清单：待确认的绑定和它的修订只认服务端读回来的那条，
+  // 不在界面上自己造一条。
+  const refreshedFor = useRef("");
+  useEffect(() => {
+    if (!job) return;
+    if (isProvisionJobActive(job.state)) return;
+    const key = `${job.id}:${job.state}`;
+    if (refreshedFor.current === key) return;
+    refreshedFor.current = key;
+    void onChanged();
+  }, [job, onChanged]);
+
+  const submitDistribution = async () => {
+    if (!canSubmit) return;
+    const ok = await submit.run(async () => {
+      const created = await client.distributeRepository(projectId, {
+        node_id: nodeId,
+        repo_id: repo.id,
+        path: path.trim(),
+        remote: remote.trim(),
+        ref: gitRef.trim(),
+        credential_ref: credentialRef.trim(),
+      });
+      setJob(created);
+      setJobError(null);
+    });
+    if (ok) await onChanged();
+  };
+
+  const runJobAction = async (run: () => Promise<ProvisionJobView>) => {
+    const ok = await jobAction.run(async () => {
+      const next = await run();
+      setJob(next);
+      setJobError(null);
+    });
+    if (ok) await onChanged();
+  };
+
+  const recheckJob = async () => {
+    if (!job) return;
+    if (!hasClientMethod(client, "getProvisionJob")) return;
+    await jobAction.run(async () => {
+      setJob(await client.getProvisionJob(job.id));
+      setJobError(null);
+    });
+  };
+
+  const reloadBindings = async () => {
+    await reload.run(async () => {
+      await onChanged();
+    });
+  };
+
+  // 人工确认的弹窗在自己这一层时，Esc 只关弹窗，不连抽屉一起关掉。
+  const close = () => {
+    if (confirming !== null) return;
+    if (submit.busy || jobAction.busy) return;
+    onClose();
+  };
+
+  const canCancelJob = hasClientMethod(client, "cancelProvisionJob");
+  const canRetryJob = hasClientMethod(client, "retryProvisionJob");
+  const succeeded = job !== null && isProvisionJobSucceeded(job.state);
+  const pendingBinding = job?.binding_id
+    ? ((bindings ?? []).find((b) => b.id === job.binding_id) ?? null)
+    : null;
+
+  return (
+    <>
+      <Drawer
+        open
+        width="lg"
+        title={`分发到节点：${repo.logical_key}`}
+        subtitle={`把这份逻辑仓库送到一个节点上的目录里。分发只留下一条待确认的绑定，绑定要人工核对节点上的实际 HEAD 之后才确认。`}
+        onClose={close}
+        footer={
+          <>
+            <button type="button" className="button button--quiet" onClick={close} disabled={submit.busy}>
+              关闭
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitDistribution()}
+              disabled={!canSubmit}
+            >
+              开始分发
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitDistribution();
+          }}
+        >
+          <Field label="分发到节点" info={DIST_NODE_INFO}>
+            <Select value={nodeId} onChange={(ev) => setNodeId(ev.target.value)}>
+              <option value="">选择节点</option>
+              {nodes.map((node) => (
+                <option key={node.id} value={node.id}>
+                  {node.display_name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {nodes.length === 0 && (
+            <p className="label" style={{ margin: 0 }}>
+              还没有可选的节点：先在节点页登记或托管接入一个节点。
+            </p>
+          )}
+          {selectedNode && (
+            <Facts
+              rows={[
+                ["节点 ID", <CopyableValue value={selectedNode.id} label="复制分发的节点 ID" />],
+                [
+                  "允许的根目录",
+                  <CopyableValue
+                    value={selectedNode.allowed_root}
+                    label="复制节点的允许根目录"
+                  />,
+                ],
+                [
+                  "第一个连接地址",
+                  nodeEndpoint ? (
+                    <CopyableValue value={nodeEndpoint} label="复制节点的第一个连接地址" />
+                  ) : (
+                    "这个节点还没有连接地址，分发会被服务端拒绝"
+                  ),
+                ],
+              ]}
+            />
+          )}
+          <Field
+            label="节点上的路径"
+            hint="必须在上面这个节点的允许根目录内；同一节点上重复占用会被拒绝"
+            info={DIST_PATH_INFO}
+          >
+            <TextInput
+              mono
+              placeholder="例如：/srv/luwu/core"
+              value={path}
+              onChange={(ev) => setPath(ev.target.value)}
+            />
+          </Field>
+          <Field label="远程来源" info={DIST_REMOTE_INFO}>
+            <TextInput
+              mono
+              placeholder="例如：git@github.com:org/luwu.git"
+              value={remote}
+              onChange={(ev) => setRemote(ev.target.value)}
+            />
+          </Field>
+          <Field
+            label="引用（ref）"
+            hint="分支、标签或完整提交 ID；分发后以节点上实际观测到的 HEAD 为准"
+            info={DIST_REF_INFO}
+          >
+            <TextInput
+              mono
+              placeholder="例如：main"
+              value={gitRef}
+              onChange={(ev) => setGitRef(ev.target.value)}
+            />
+          </Field>
+          <Field
+            label="凭据引用"
+            hint="只填中央服务里已配置好的引用名，不要粘贴任何密钥内容；公开来源可以留空"
+            info={DIST_CREDENTIAL_INFO}
+          >
+            <TextInput
+              mono
+              placeholder="例如：agent:default"
+              value={credentialRef}
+              onChange={(ev) => setCredentialRef(ev.target.value)}
+            />
+          </Field>
+          <p className="label" style={{ margin: 0 }}>
+            提交时只发送上面这几项：节点 ID、仓库 ID、路径、远程来源、ref 与凭据引用。凭据正文不会经过这个界面。
+          </p>
+        </form>
+        <Alert message={submit.error} />
+
+        {job && (
+          <section className="section" aria-label="分发任务">
+            <h4 className="section__title">分发任务</h4>
+            <ProvisionJobPanel
+              job={job}
+              label="分发步骤日志"
+              busy={jobAction.busy}
+              cancelLabel="取消分发"
+              retryLabel="重试分发"
+              onCancel={canCancelJob ? () => void runJobAction(() => client.cancelProvisionJob(job.id)) : undefined}
+              onRetry={canRetryJob ? () => void runJobAction(() => client.retryProvisionJob(job.id)) : undefined}
+              onCheck={() => void recheckJob()}
+              // 状态未知的作业占着节点锁：人核对过远端结果后走取消接口把它结案。
+              onResolve={
+                canCancelJob ? () => void runJobAction(() => client.cancelProvisionJob(job.id)) : undefined
+              }
+            />
+            <Alert message={jobError} />
+            <Alert message={jobAction.error} />
+            <p className="label" style={{ margin: "8px 0 0" }}>
+              任务状态与步骤日志来自中央服务。取消只是请求：远端是否停手以服务端后续状态为准，界面按服务端返回的状态显示。
+            </p>
+          </section>
+        )}
+
+        {job && succeeded && (
+          <section className="section" aria-label="分发结果观测">
+            <h4 className="section__title">分发结果观测</h4>
+            <p className="label section__note">
+              下面是节点在分发后自己报回来的观测。分发只留下一条待确认的绑定：绑定要在人工核对过节点上的实际
+              HEAD 之后才确认，界面不会替你确认。
+            </p>
+            <Facts
+              rows={[
+                [
+                  "观测到的 HEAD",
+                  job.head ? (
+                    <CopyableValue value={job.head} label="复制观测到的 HEAD" />
+                  ) : (
+                    "服务端没有给出 HEAD"
+                  ),
+                ],
+                [
+                  "未提交改动",
+                  job.dirty === true ? "有" : job.dirty === false ? "无" : "未观测",
+                ],
+                [
+                  "待确认绑定",
+                  job.binding_id ? (
+                    <CopyableValue value={job.binding_id} label="复制待确认绑定 ID" />
+                  ) : (
+                    "服务端没有给出绑定"
+                  ),
+                ],
+              ]}
+            />
+            {job.binding_id !== undefined && job.binding_id !== null && job.binding_id !== "" && (
+              <>
+                {pendingBinding === null ? (
+                  <>
+                    <p className="label" style={{ margin: "8px 0 0" }}>
+                      绑定清单里还没有这条绑定（分发刚结束时可能还没读回来）。重新读取后再确认。
+                    </p>
+                    <div style={DIST_ACTIONS}>
+                      <button
+                        type="button"
+                        className="button button--sm"
+                        onClick={() => void reloadBindings()}
+                        disabled={reload.busy}
+                      >
+                        重新读取绑定清单
+                      </button>
+                    </div>
+                    <Alert message={reload.error} />
+                  </>
+                ) : pendingBinding.state === "confirmed" ? (
+                  <p className="label" style={{ margin: "8px 0 0" }}>
+                    <IconCheck size={12} /> 这条绑定已经人工确认，不需要再确认一次。
+                  </p>
+                ) : (
+                  <div style={DIST_ACTIONS}>
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() =>
+                        setConfirming({
+                          id: pendingBinding.id,
+                          headOid: job.head ?? "",
+                          dirty: job.dirty === true,
+                        })
+                      }
+                    >
+                      <IconCheck size={14} />
+                      确认绑定
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        )}
+      </Drawer>
+
+      <BindingConfirmDialog
+        client={client}
+        bindings={bindings}
+        target={confirming}
+        onChange={setConfirming}
+        onClose={() => setConfirming(null)}
+        onChanged={onChanged}
+      />
+    </>
+  );
+}
+
 function BindingSection(props: {
   client: LuWuClient;
   projectId: string;
@@ -790,11 +1233,8 @@ function BindingSection(props: {
   const [repoId, setRepoId] = useState("");
   const [nodeId, setNodeId] = useState("");
   const [path, setPath] = useState("");
-  const [confirming, setConfirming] = useState<{ id: string; headOid: string; dirty: boolean } | null>(
-    null,
-  );
+  const [confirming, setConfirming] = useState<BindingConfirmDraft | null>(null);
   const create = useAction();
-  const confirm = useAction();
 
   const openCreate = () => {
     create.clear();
@@ -826,32 +1266,11 @@ function BindingSection(props: {
   };
 
   const openConfirm = (binding: BindingView) => {
-    confirm.clear();
     setConfirming({
       id: binding.id,
       headOid: binding.observed_head ?? "",
       dirty: binding.observed_dirty ?? false,
     });
-  };
-  const closeConfirm = () => {
-    if (confirm.busy) return;
-    setConfirming(null);
-    confirm.clear();
-  };
-  const submitConfirm = async () => {
-    if (!confirming) return;
-    const head = confirming.headOid.trim();
-    // 修订取页面刚读到的绑定，服务端按 If-Match 核对。
-    const target = (bindings ?? []).find((b) => b.id === confirming.id);
-    if (!head || !target) return;
-    const ok = await confirm.run(async () => {
-      await client.confirmBinding(target.id, head, confirming.dirty, target.revision);
-      await onChanged();
-    });
-    if (ok) {
-      setConfirming(null);
-      confirm.clear();
-    }
   };
 
   return (
@@ -1012,62 +1431,113 @@ function BindingSection(props: {
         <Alert message={create.error} />
       </Drawer>
 
-      <ModalDialog
-        open={confirming !== null}
-        title="人工确认仓库绑定"
-        subtitle="确认的 HEAD 来自人工核对，不是节点自报。确认后绑定进入已确认态。"
-        onClose={closeConfirm}
-        footer={
-          <>
-            <button
-              type="button"
-              className="button button--quiet"
-              onClick={closeConfirm}
-              disabled={confirm.busy}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="button button--primary"
-              onClick={() => void submitConfirm()}
-              disabled={confirm.busy || !(confirming?.headOid.trim() ?? "")}
-            >
-              保存确认
-            </button>
-          </>
-        }
-      >
-        <form
-          style={FORM_STACK}
-          onSubmit={(ev) => {
-            ev.preventDefault();
-            void submitConfirm();
-          }}
-        >
-          <Field label="人工确认的 HEAD" info={CONFIRM_HEAD_INFO}>
-            <TextInput
-              aria-label="确认的 HEAD"
-              mono
-              placeholder="例如：40 位或 64 位提交 ID"
-              value={confirming?.headOid ?? ""}
-              onChange={(ev) =>
-                setConfirming((cur) => (cur ? { ...cur, headOid: ev.target.value } : cur))
-              }
-            />
-          </Field>
-          <CheckField
-            label="工作区有未提交改动"
-            checked={confirming?.dirty ?? false}
-            onChange={(checked) =>
-              setConfirming((cur) => (cur ? { ...cur, dirty: checked } : cur))
-            }
-            info={CONFIRM_DIRTY_INFO}
-          />
-        </form>
-        <Alert message={confirm.error} />
-      </ModalDialog>
+      <BindingConfirmDialog
+        client={client}
+        bindings={bindings}
+        target={confirming}
+        onChange={setConfirming}
+        onClose={() => setConfirming(null)}
+        onChanged={onChanged}
+      />
     </section>
+  );
+}
+
+/** 人工确认要提交的两个值：核对到的完整提交 ID 与工作区是否有未提交改动。 */
+type BindingConfirmDraft = { id: string; headOid: string; dirty: boolean };
+
+/**
+ * BindingConfirmDialog 是人工确认仓库绑定的唯一入口：手工绑定列表与分发结果共用同一张表单、
+ * 同一句口径与同一个提交路径（修订取页面刚读到的绑定，服务端按 If-Match 核对）。
+ */
+function BindingConfirmDialog(props: {
+  client: LuWuClient;
+  bindings: BindingView[] | null;
+  target: BindingConfirmDraft | null;
+  onChange: (next: BindingConfirmDraft) => void;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, bindings, target, onChange, onClose, onChanged } = props;
+  const confirm = useAction();
+
+  // 关掉之后再打开时不带上一回的失败原因。
+  useEffect(() => {
+    if (target === null) confirm.clear();
+  }, [target, confirm.clear]);
+
+  const close = () => {
+    if (confirm.busy) return;
+    confirm.clear();
+    onClose();
+  };
+  const submit = async () => {
+    if (!target) return;
+    const head = target.headOid.trim();
+    // 修订取页面刚读到的绑定，服务端按 If-Match 核对。
+    const found = (bindings ?? []).find((b) => b.id === target.id);
+    if (!head || !found) return;
+    const ok = await confirm.run(async () => {
+      await client.confirmBinding(found.id, head, target.dirty, found.revision);
+      await onChanged();
+    });
+    if (ok) {
+      confirm.clear();
+      onClose();
+    }
+  };
+
+  return (
+    <ModalDialog
+      open={target !== null}
+      title="人工确认仓库绑定"
+      subtitle="确认的 HEAD 来自人工核对，不是节点自报。确认后绑定进入已确认态。"
+      onClose={close}
+      footer={
+        <>
+          <button type="button" className="button button--quiet" onClick={close} disabled={confirm.busy}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="button button--primary"
+            onClick={() => void submit()}
+            disabled={confirm.busy || !(target?.headOid.trim() ?? "")}
+          >
+            保存确认
+          </button>
+        </>
+      }
+    >
+      <form
+        style={FORM_STACK}
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          void submit();
+        }}
+      >
+        <Field label="人工确认的 HEAD" info={CONFIRM_HEAD_INFO}>
+          <TextInput
+            aria-label="确认的 HEAD"
+            mono
+            placeholder="例如：40 位或 64 位提交 ID"
+            value={target?.headOid ?? ""}
+            onChange={(ev) => {
+              if (target) onChange({ ...target, headOid: ev.target.value });
+            }}
+          />
+        </Field>
+        <CheckField
+          label="工作区有未提交改动"
+          checked={target?.dirty ?? false}
+          onChange={(checked) => {
+            if (target) onChange({ ...target, dirty: checked });
+          }}
+          info={CONFIRM_DIRTY_INFO}
+        />
+      </form>
+      <Alert message={confirm.error} />
+    </ModalDialog>
   );
 }
 

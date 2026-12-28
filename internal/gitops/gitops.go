@@ -336,19 +336,19 @@ type PrepareRequest struct {
 	// NodeOS selects the case folding rule of the path key, which the
 	// conservative comparisons use (overlap, "same place"). The allowed-root
 	// authorization is exact whatever this says: see withinExact.
-	NodeOS string
+	NodeOS string `json:"node_os"`
 	// AllowedRoot is the node's allowed root directory.
-	AllowedRoot string
+	AllowedRoot string `json:"allowed_root"`
 	// MainPath is the canonical path of the main copy (a binding).
-	MainPath string
+	MainPath string `json:"main_path"`
 	// WorktreePath is the directory to create for this attempt.
-	WorktreePath string
+	WorktreePath string `json:"worktree_path"`
 	// Branch is the new branch of this attempt.
-	Branch string
+	Branch string `json:"branch"`
 	// BaselineOID is the complete commit the attempt starts from.
-	BaselineOID string
+	BaselineOID string `json:"baseline_oid"`
 	// BaselineAlgorithm is sha1 or sha256, matching the baseline length.
-	BaselineAlgorithm string
+	BaselineAlgorithm string `json:"baseline_algorithm"`
 }
 
 // Prepared is what a worktree directory has to verify as before it may be
@@ -357,20 +357,20 @@ type PrepareRequest struct {
 // MainDirty, MainDirtyEntries); VerifyWorktree fills the observation
 // (CommonDir, HeadOID, ...).
 type Prepared struct {
-	Branch        string
-	CanonicalPath string
-	PathKey       string
-	HeadOID       string
-	CommonDir     string
-	MainHeadOID   string
-	MainDirty     bool
+	Branch        string `json:"branch,omitempty"`
+	CanonicalPath string `json:"canonical_path,omitempty"`
+	PathKey       string `json:"path_key,omitempty"`
+	HeadOID       string `json:"head_oid,omitempty"`
+	CommonDir     string `json:"common_dir,omitempty"`
+	MainHeadOID   string `json:"main_head_oid,omitempty"`
+	MainDirty     bool   `json:"main_dirty,omitempty"`
 	// MainDirtyEntries is the main copy's uncommitted entries as they were when
 	// the attempt started. It is recorded as a list, not only as "was dirty",
 	// because the same answer to "is it dirty" can hide one more uncommitted
 	// file in the main copy: the boolean cannot tell those apart, the entries
 	// can. Nil means the expectation was built without the list, and only the
 	// boolean is compared.
-	MainDirtyEntries []string
+	MainDirtyEntries []string `json:"main_dirty_entries,omitempty"`
 }
 
 // PrepareWorktree creates one branch and one worktree for one attempt.
@@ -564,13 +564,13 @@ func VerifyWorktree(ctx context.Context, r Runner, mainPath string,
 // WorktreeStatus is the residual-write check of one worktree: what is modified,
 // staged, untracked or ignored inside the attempt's own directory.
 type WorktreeStatus struct {
-	Path       string
-	Branch     string
-	HeadOID    string
-	Dirty      bool
-	Entries    []string
-	Checked    bool
-	ObservedAt time.Time
+	Path       string    `json:"path,omitempty"`
+	Branch     string    `json:"branch,omitempty"`
+	HeadOID    string    `json:"head_oid,omitempty"`
+	Dirty      bool      `json:"dirty,omitempty"`
+	Entries    []string  `json:"entries,omitempty"`
+	Checked    bool      `json:"checked,omitempty"`
+	ObservedAt time.Time `json:"observed_at,omitempty"`
 }
 
 // CheckResidualWrites reads the attempt's worktree without changing it. A
@@ -713,6 +713,12 @@ func branchProblem(name string) string {
 // validBranch accepts the branch names this service builds and nothing else.
 func validBranch(name string) bool { return branchProblem(name) == "" }
 
+// ValidBranch is the same rule, exported for the callers that take a branch name
+// from somewhere other than a template — a bundle's ref, for one. A name a
+// worktree could not be created on is not a name this service will point HEAD
+// at, whichever door it came in by.
+func ValidBranch(name string) bool { return validBranch(name) }
+
 func validOID(algorithm, oid string) bool {
 	switch algorithm {
 	case "sha1":
@@ -813,6 +819,33 @@ type worktreeTarget struct {
 // The returned canonical path is the resolved parent joined with the final
 // component, and the path key follows the node's case rule.
 func checkWorktreePath(v pathView, req PrepareRequest, repoTop string) (worktreeTarget, error) {
+	target, err := checkDirPath(v, req, repoTop)
+	if err != nil {
+		return target, err
+	}
+
+	// The directory must be absent or empty; an existing directory is never
+	// taken over, and neither is a link someone left pointing at one.
+	what, lookErr := v.Look(target.Canonical)
+	switch {
+	case lookErr != nil:
+		return target, refused("worktree-path-unreadable", "%q cannot be examined: %v", target.Canonical, lookErr)
+	case what.Absent:
+	case !what.Dir:
+		return target, refused("exists-not-a-directory", "%q exists and is not a directory", target.Canonical)
+	case what.Entries > 0:
+		return target, refused("not-empty", "%q is not empty", target.Canonical)
+	}
+	return target, nil
+}
+
+// checkDirPath is the structural half of checkWorktreePath: the part that
+// decides whether this path may be used under this root at all, without asking
+// what is already there. It is where the authorization, the resolved-parent
+// rule and the overlap rules live, so that a caller which must accept a
+// directory that already exists asks the same question about where a path may
+// be, and answers "is something there?" itself.
+func checkDirPath(v pathView, req PrepareRequest, repoTop string) (worktreeTarget, error) {
 	var target worktreeTarget
 	root, err := v.Resolve(req.AllowedRoot)
 	if err != nil {
@@ -866,20 +899,38 @@ func checkWorktreePath(v pathView, req PrepareRequest, repoTop string) (worktree
 		}
 	}
 
-	// The directory must be absent or empty; an existing directory is never
-	// taken over, and neither is a link someone left pointing at one.
-	what, lookErr := v.Look(canonical)
-	switch {
-	case lookErr != nil:
-		return target, refused("worktree-path-unreadable", "%q cannot be examined: %v", canonical, lookErr)
-	case what.Absent:
-	case !what.Dir:
-		return target, refused("exists-not-a-directory", "%q exists and is not a directory", canonical)
-	case what.Entries > 0:
-		return target, refused("not-empty", "%q is not empty", canonical)
-	}
 	return worktreeTarget{Canonical: canonical, Key: pathKey(canonical, req.NodeOS)}, nil
 }
+
+// AllowedDirPath is the authorization half of the worktree rule, exported for
+// the callers that create a directory of their own under the same allowed root
+// — a node agent placing a repository checkout, for one. It answers one
+// question, "may this path be used at all?", and it is answered by the very
+// code checkWorktreePath uses: the root is resolved, the parent is resolved
+// through any links, the result must still be inside the root with case told
+// apart, it must not be the root itself, and no component may climb. Repeating
+// those rules elsewhere is how a second, slightly different answer gets made.
+//
+// It does not ask whether the directory is empty, and it does not take a main
+// copy to overlap: a caller that may find a directory already there answers
+// that itself, with its own question, and a caller with no repository around it
+// has nothing to overlap. The returned canonical path is the resolved parent
+// joined with the final component; the key follows the node's case rule and is
+// only ever good for the conservative comparisons (see pathKey).
+func AllowedDirPath(nodeOS, allowedRoot, path string) (canonical, key string, err error) {
+	target, err := checkDirPath(osPathView{}, PrepareRequest{
+		NodeOS: nodeOS, AllowedRoot: allowedRoot, WorktreePath: path,
+	}, "")
+	if err != nil {
+		return "", "", err
+	}
+	return target.Canonical, target.Key, nil
+}
+
+// ProblemCode is the stable reason code a refusal carries, or "" when the error
+// did not come from this package's own rules. It is what a record can carry and
+// a comparison can rely on: the sentence beside it is for a person.
+func ProblemCode(err error) string { return problemCode(err) }
 
 // resolveExisting resolves the longest existing ancestor of a path through
 // symlinks, then re-attaches the remaining components. It fails when the path

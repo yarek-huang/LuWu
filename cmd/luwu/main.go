@@ -40,6 +40,7 @@ import (
 	"github.com/yarek-huang/LuWu/internal/blob"
 	"github.com/yarek-huang/LuWu/internal/dispatch"
 	"github.com/yarek-huang/LuWu/internal/httpapi"
+	"github.com/yarek-huang/LuWu/internal/managedssh"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/operatorauth"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
@@ -91,7 +92,8 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `luwu — 个人中央控制服务
 
   luwu serve   --data-dir DIR [--listen 127.0.0.1:7777] [--allow-origin URL ...]
-               [--runtime-config FILE] [--session-ttl 720h] [--idle-ttl 168h]
+               [--runtime-config FILE] [--managed-nodes-dir DIR]
+               [--session-ttl 720h] [--idle-ttl 168h]
   luwu backup  --data-dir DIR --out DIR
   luwu restore --from DIR --data-dir DIR
   luwu verify  --from DIR
@@ -130,6 +132,8 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	level := fs.String("log-level", "info", "日志级别")
 	runtimeConfig := fs.String("runtime-config", "",
 		"节点运行时配置（JSON）；不给出时不连接任何节点")
+	managedDir := fs.String("managed-nodes-dir", "",
+		"托管节点目录（凭据、受管 known_hosts、暂存离线包）；显式给出才启用托管连接")
 	defaultSessionTTL, err := durationFromEnv("LUWU_SESSION_TTL", 720*time.Hour)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -180,22 +184,46 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// The node side exists only when an operator handed over a configuration.
-	// A configuration that cannot be read or does not hold up is a start that
-	// fails: a service running with a configuration it could not use would look
-	// wired and reach nothing.
-	var wiring *nodeWiring
+	// The node side exists only when an operator handed over a configuration or
+	// a managed directory. A configuration that cannot be read or does not hold
+	// up is a start that fails: a service running with a configuration it could
+	// not use would look wired and reach nothing.
+	var staticCfg *nodeprobe.RuntimeConfig
 	if *runtimeConfig != "" {
 		cfg, err := nodeprobe.LoadRuntimeConfig(*runtimeConfig)
 		if err != nil {
 			fmt.Fprintf(stderr, "运行时配置不可用：%v\n", err)
 			return 1
 		}
-		wiring, err = wireNodes(cfg, defaultTransports(), log)
+		staticCfg = cfg
+	}
+	// The managed directory is the opt in for the service connecting to nodes
+	// it registered itself. Without it nothing managed exists: no registry, no
+	// credential, no host key pin and no staged package is read at all.
+	var managed *managedssh.Manager
+	if *managedDir != "" {
+		mgr, err := managedssh.New(*managedDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "托管节点目录不可用：%v\n", err)
+			return 1
+		}
+		managed = mgr
+		defer func() { _ = managed.Close() }()
+	}
+
+	var wiring *nodeWiring
+	if staticCfg != nil || managed != nil {
+		wired, err := wireNodeSide(nodeSideOptions{
+			Static:     staticCfg,
+			Managed:    managed,
+			Transports: defaultTransports(),
+			Logger:     log,
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "运行时配置不可用：%v\n", err)
 			return 1
 		}
+		wiring = wired
 		// Registered before the control service so that it is released after it:
 		// the terminal bridge detaches first, then the connections it read from.
 		defer func() {
@@ -218,6 +246,10 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		// 0600 admin file this process writes below.
 		LocalAdminSecret: adminSecret,
 	}
+	// The registry of managed connections goes to the control service, which is
+	// what persists a registration and registers it again when the service
+	// opens. Left nil (no managed directory) nothing managed is reachable.
+	ctrlCfg.ManagedNodes = managed
 	if wiring != nil {
 		ctrlCfg.NodeProbe = wiring.probe
 		ctrlCfg.TerminalSource = wiring.source
@@ -225,12 +257,18 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		// only once it has opened; the factory is called then, and the service
 		// is registered against that one store instance.
 		ports := wiring.ports
+		// The workspace port is what keeps a worktree on the node it belongs
+		// to: a managed node runs its own agent, a node on this machine reuses
+		// gitops here, and a remote node without an agent is refused rather
+		// than operated on locally.
+		workspaces := wiring.workspaces
 		ctrlCfg.Dispatch = func(store *sqlite.Store, blobs *blob.Store) *dispatch.Service {
 			return dispatch.New(dispatch.Options{
-				Store:  store,
-				Ports:  ports,
-				Blobs:  blobs,
-				Logger: log,
+				Store:      store,
+				Ports:      ports,
+				Workspaces: workspaces,
+				Blobs:      blobs,
+				Logger:     log,
 			})
 		}
 	}
