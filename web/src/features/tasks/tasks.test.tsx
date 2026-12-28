@@ -1,14 +1,19 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   AcceptanceReviewView,
   AssignmentView,
+  BindingView,
+  BlockView,
+  BotView,
   FactView,
   FactsView,
   LuWuClient,
+  NodeView,
   PreflightView,
   ProjectView,
+  RepositoryView,
   RunView,
   TaskView,
   TerminalSessionView,
@@ -16,14 +21,28 @@ import type {
 import { TaskDetailPage } from "./TaskDetailPage";
 import { TasksPage } from "./TasksPage";
 
+// 记录 xterm 终端实例的创建与销毁：#54 的不断连断言就靠它看出 <TerminalPane>
+// 有没有被卸载（dispose 未被调用、也没有重复取票）。
+const xtermSpy = vi.hoisted(() => ({ created: 0, disposed: 0 }));
+
+beforeEach(() => {
+  xtermSpy.created = 0;
+  xtermSpy.disposed = 0;
+});
+
 // xterm 需要 canvas 与布局，jsdom 里没有：与 pages.test.tsx / link.test.tsx 一样用替身。
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
+    constructor() {
+      xtermSpy.created += 1;
+    }
     loadAddon(): void {}
     open(): void {}
     reset(): void {}
     write(): void {}
-    dispose(): void {}
+    dispose(): void {
+      xtermSpy.disposed += 1;
+    }
     onData(): { dispose: () => void } {
       return { dispose: () => undefined };
     }
@@ -877,5 +896,573 @@ describe("任务详情的多终端自动挂载", () => {
     // 工作台里的「新建分工」抽屉在详情页内也能用。
     fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
     expect(await screen.findByRole("dialog", { name: "创建分工" })).toBeTruthy();
+  });
+});
+
+// --------------------------------------------------------------------------- #54
+
+describe("常驻终端停靠栏（#54）", () => {
+  const dockFact = (status: string, extra: Partial<FactView> = {}): FactView => ({
+    status,
+    source: "node_observed",
+    stale: false,
+    ...extra,
+  });
+
+  const dockFacts: FactsView = {
+    connection: dockFact("online"),
+    process: dockFact("running"),
+    agent: dockFact("idle"),
+    delivery: dockFact("none"),
+  };
+
+  const dockSession = (over: Partial<TerminalSessionView> = {}): TerminalSessionView => ({
+    session_id: "ses-1",
+    display_name: "本任务终端",
+    node_label: "本机",
+    node_trusted: true,
+    isolated: false,
+    interactive: true,
+    cols: 120,
+    rows: 32,
+    facts: dockFacts,
+    control: { writable: false, control_epoch: 0 },
+    pending_blocks: 0,
+    blocks: [],
+    binding: {
+      session_id: "ses-1",
+      run_id: "run-1",
+      assignment_id: "asg-1",
+      task_id: "task-1",
+      node_id: "node-1",
+      process_address: "p1",
+      bound_at: 1,
+    },
+    ...over,
+  });
+
+  const dockBlock = (over: Partial<BlockView> = {}): BlockView => ({
+    block_id: "blk-1",
+    session_id: "ses-1",
+    kind: "agent_permission",
+    occurrence: "occ-1",
+    detail: "等待权限确认",
+    state: "open",
+    occurrence_no: 1,
+    opened_at: 1,
+    pending: true,
+    ...over,
+  });
+
+  function dockClient(overrides: Record<string, unknown> = {}) {
+    const client = {
+      getTask: vi.fn(async () => task({ id: "task-1" })),
+      listTerminalSessions: vi.fn(async () => [dockSession()]),
+      getTerminalSession: vi.fn(async () => dockSession()),
+      getFacts: vi.fn(async () => ({ facts: dockFacts, history: [] })),
+      // 票据永不返回：不断连断言只看有没有重复取票，不需要真的开 WebSocket。
+      terminalTicket: vi.fn(() => new Promise(() => undefined)),
+      takeControl: vi.fn(),
+      releaseControl: vi.fn(),
+      ...overrides,
+    } as unknown as LuWuClient;
+    return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
+  }
+
+  it("切到「分工与验收」时终端保持挂载：不 dispose、不重复取票", async () => {
+    const client = dockClient();
+    render(<TaskDetailPage client={client} taskId="task-1" sessionId="ses-1" />);
+
+    await waitFor(() => expect(screen.getByLabelText("终端")).toBeTruthy());
+    await waitFor(() => expect(client.terminalTicket).toHaveBeenCalledTimes(1));
+    expect(xtermSpy.created).toBe(1);
+    expect(xtermSpy.disposed).toBe(0);
+    expect(screen.getByText("四类状态")).toBeTruthy();
+
+    // 切到「分工与验收」：工作台渲染出来，终端停靠栏仍在，终端面板没被卸载。
+    fireEvent.click(screen.getByRole("button", { name: "分工与验收" }));
+    expect(await screen.findByLabelText("任务 把派发做成人工确认")).toBeTruthy();
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(screen.getByText("四类状态")).toBeTruthy();
+    expect(xtermSpy.disposed).toBe(0);
+    expect(xtermSpy.created).toBe(1);
+    expect(client.terminalTicket).toHaveBeenCalledTimes(1);
+
+    // 切回概览也一样。
+    fireEvent.click(screen.getByRole("button", { name: "概览与终端" }));
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(xtermSpy.disposed).toBe(0);
+    expect(xtermSpy.created).toBe(1);
+    expect(client.terminalTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("任务页工作台自带的停靠栏：在工作台里切换人工验收 / 风险操作 / 停靠形态都不卸载终端", async () => {
+    const client = makeClient({
+      listTerminalSessions: vi.fn(async () => [dockSession()]),
+      getTerminalSession: vi.fn(async () => dockSession()),
+      getFacts: vi.fn(async () => ({ facts: dockFacts, history: [] })),
+      terminalTicket: vi.fn(() => new Promise(() => undefined)),
+    });
+    const { container } = render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    await waitFor(() => expect(screen.getByLabelText("终端")).toBeTruthy());
+    await waitFor(() => expect(client.terminalTicket).toHaveBeenCalledTimes(1));
+    expect(xtermSpy.created).toBe(1);
+
+    // 工作台里的三个分区来回切：停靠栏在右侧保持挂载，终端不断连。
+    fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
+    expect(await within(panel).findByLabelText("验收")).toBeTruthy();
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(xtermSpy.disposed).toBe(0);
+
+    fireEvent.click(within(panel).getByRole("button", { name: "任务风险操作（取消任务）" }));
+    expect(await within(panel).findByText(/取消任务（不会释放或清理现场）/)).toBeTruthy();
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+
+    // 停靠形态切换同样只换类名。
+    const modeGroup = screen.getByRole("group", { name: "终端停靠位置" });
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "右侧分屏" }));
+    expect((container.querySelector(".workbench-with-dock") as HTMLElement).className).toContain(
+      "workbench-with-dock--right",
+    );
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "折叠终端" }));
+    expect((container.querySelector(".terminal-dock") as HTMLElement).className).toContain(
+      "terminal-dock--minimized",
+    );
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(xtermSpy.created).toBe(1);
+    expect(xtermSpy.disposed).toBe(0);
+    expect(client.terminalTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("四档停靠形态可切换，折叠与专注全屏都不卸载终端；只读 Escape 退出、可写时不拦截", async () => {
+    const client = dockClient();
+    const { container } = render(<TaskDetailPage client={client} taskId="task-1" sessionId="ses-1" />);
+    await waitFor(() => expect(screen.getByLabelText("终端")).toBeTruthy());
+    await waitFor(() => expect(client.terminalTicket).toHaveBeenCalledTimes(1));
+
+    const workspace = container.querySelector(".workbench-with-dock") as HTMLElement;
+    expect(workspace).toBeTruthy();
+    expect(workspace.className).not.toContain("workbench-with-dock--right");
+    const modeGroup = screen.getByRole("group", { name: "终端停靠位置" });
+    const dockOf = () => container.querySelector(".terminal-dock") as HTMLElement;
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "右侧分屏" }));
+    expect(workspace.className).toContain("workbench-with-dock--right");
+    expect(xtermSpy.disposed).toBe(0);
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "折叠终端" }));
+    expect(dockOf().className).toContain("terminal-dock--minimized");
+    // 折叠只是藏起画布区：终端组件仍在 DOM 里。
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(xtermSpy.disposed).toBe(0);
+    expect(xtermSpy.created).toBe(1);
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "专注全屏" }));
+    expect(dockOf().className).toContain("terminal-dock--focus");
+    expect(screen.getByRole("button", { name: "退出停靠全屏" })).toBeTruthy();
+
+    // 只读态：Escape 回到「底部停靠」。
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(dockOf().className).not.toContain("terminal-dock--focus"));
+    expect(dockOf().className).not.toContain("terminal-dock--minimized");
+
+    // 可写终端：Escape 属于终端程序，界面绝不截走。
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "专注全屏" }));
+    const terminalEl = container.querySelector(".terminal") as HTMLElement;
+    terminalEl.classList.add("terminal--writable");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(dockOf().className).toContain("terminal-dock--focus");
+    terminalEl.classList.remove("terminal--writable");
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(dockOf().className).not.toContain("terminal-dock--focus"));
+
+    // 「退出停靠全屏」按钮同样回到「底部停靠」。
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "专注全屏" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出停靠全屏" }));
+    expect(dockOf().className).not.toContain("terminal-dock--focus");
+    expect(xtermSpy.disposed).toBe(0);
+    expect(xtermSpy.created).toBe(1);
+    expect(client.terminalTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("待处理阻塞可在任务内就地解除：调用 resolveBlock 并通知外壳刷新角标", async () => {
+    const pending = dockBlock();
+    let blocks: BlockView[] = [pending];
+    const getTerminalSession = vi.fn(async () =>
+      dockSession({ blocks: [...blocks], pending_blocks: blocks.filter((b) => b.pending).length }),
+    );
+    const getFacts = vi.fn(async () => ({ facts: dockFacts, history: [] }));
+    const resolveBlock = vi.fn(async () => {
+      blocks = [dockBlock({ state: "resolved", pending: false })];
+      return { block: blocks[0] };
+    });
+    const client = dockClient({ getTerminalSession, getFacts, resolveBlock });
+    const onPendingBlocksChanged = vi.fn();
+    render(
+      <TaskDetailPage
+        client={client}
+        taskId="task-1"
+        sessionId="ses-1"
+        onPendingBlocksChanged={onPendingBlocksChanged}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText(/agent_permission/)).toBeTruthy());
+    expect(getTerminalSession).toHaveBeenCalledTimes(1);
+    expect(getFacts).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "解除阻塞" }));
+    const dialog = await screen.findByRole("dialog", { name: "解除阻塞" });
+    fireEvent.change(within(dialog).getByLabelText("解除阻塞原因"), { target: { value: "已在终端里确认" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认解除" }));
+
+    await waitFor(() => expect(resolveBlock).toHaveBeenCalledWith("ses-1", "blk-1", "已在终端里确认"));
+    // 成功后重新读取本会话的终端与四类状态，把阻塞列表更新掉。
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledTimes(2));
+    expect(getFacts).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(onPendingBlocksChanged).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "解除阻塞" })).toBeNull());
+    expect(screen.getByText(/已解除 1 条，保留在历史里/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "解除阻塞" })).toBeNull();
+    // 解除阻塞不是卸载终端：连接与终端实例都还在。
+    expect(xtermSpy.disposed).toBe(0);
+  });
+
+  it("待处理阻塞可就地标记已读，已读不解除阻塞", async () => {
+    const pending = dockBlock();
+    let blocks: BlockView[] = [pending];
+    const markBlockRead = vi.fn(async () => {
+      blocks = [dockBlock({ state: "read", pending: true })];
+      return { block: blocks[0], still_pending: true };
+    });
+    const client = dockClient({
+      getTerminalSession: vi.fn(async () => dockSession({ blocks: [...blocks], pending_blocks: 1 })),
+      getFacts: vi.fn(async () => ({ facts: dockFacts, history: [] })),
+      markBlockRead,
+      resolveBlock: vi.fn(async () => ({ block: blocks[0] })),
+    });
+    render(<TaskDetailPage client={client} taskId="task-1" sessionId="ses-1" />);
+
+    await waitFor(() => expect(screen.getByText("未读")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "标记已读" }));
+    await waitFor(() => expect(markBlockRead).toHaveBeenCalledWith("ses-1", "blk-1"));
+    await waitFor(() => expect(screen.getByText("已读，仍在待处理")).toBeTruthy());
+    const readButton = screen.getByRole("button", { name: "已读" }) as HTMLButtonElement;
+    expect(readButton.disabled).toBe(true);
+    // 已读不解除：阻塞仍在待处理里，解除按钮还在。
+    expect(screen.getByRole("button", { name: "解除阻塞" })).toBeTruthy();
+  });
+});
+
+describe("就地补齐前置资源并自动回填（#54）", () => {
+  const createdBot: BotView = {
+    id: "bot-new",
+    project_id: "proj-1",
+    name: "新 Bot",
+    enabled: true,
+    max_concurrency: 1,
+    revision: 1,
+    created_at: 1,
+    updated_at: 1,
+  };
+  const createdRepo: RepositoryView = {
+    id: "repo-new",
+    project_id: "proj-1",
+    logical_key: "luwu-new",
+    revision: 1,
+    created_at: 1,
+    updated_at: 1,
+  };
+  const createdBinding: BindingView = {
+    id: "bind-new",
+    project_id: "proj-1",
+    repo_id: "repo-new",
+    node_id: "node-1",
+    canonical_path: "/srv/luwu/new",
+    path_key: "k-new",
+    state: "pending",
+    revision: 1,
+    created_at: 1,
+    updated_at: 1,
+  };
+  const nodeView: NodeView = {
+    id: "node-1",
+    workspace_id: "ws-1",
+    display_name: "本机节点",
+    identity_state: "trusted",
+    os: "linux",
+    allowed_root: "/srv",
+    revision: 1,
+    created_at: 1,
+    updated_at: 1,
+    endpoints: [],
+  };
+
+  it("创建分工缺 Bot 时就地新建 Bot，建好自动回填 Bot 并成功提交分工", async () => {
+    let botStore: BotView[] = [];
+    const createBot = vi.fn(async () => {
+      botStore = [createdBot];
+      return createdBot;
+    });
+    const client = makeClient({
+      listBots: vi.fn(async () => [...botStore]),
+      createBot,
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    // 没有 Bot 时给出就地入口，而不是让人跑去项目页。
+    expect(within(drawer).getByText(/这个项目还没有 Bot/)).toBeTruthy();
+    fireEvent.click(within(drawer).getByRole("button", { name: /就地新建 Bot/ }));
+    const botDialog = await screen.findByRole("dialog", { name: "就地新建 Bot" });
+    fireEvent.change(within(botDialog).getByLabelText("Bot 名字"), { target: { value: "新 Bot" } });
+    fireEvent.change(within(botDialog).getByLabelText("Bot 角色"), { target: { value: "实现工程师" } });
+    // 工具名与并发上限有默认值：默认 codex / 1。
+    expect((within(botDialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("codex");
+    expect((within(botDialog).getByLabelText("并发名额上限") as HTMLInputElement).value).toBe("1");
+    fireEvent.click(within(botDialog).getByRole("button", { name: "创建 Bot" }));
+
+    await waitFor(() =>
+      expect(createBot).toHaveBeenCalledWith("proj-1", {
+        name: "新 Bot",
+        max_concurrency: 1,
+        enabled: true,
+        config: {
+          role: "实现工程师",
+          scope: ["."],
+          tool: { name: "codex", mode: "interactive-pty" },
+          allowed_tools: ["codex"],
+          cost_source: { category: "subscription", known: true },
+          budget: { input_limit_bytes: 200000, reserved_output_bytes: 40000, reserved_system_bytes: 20000 },
+          materials: [],
+        },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "就地新建 Bot" })).toBeNull());
+    // 新 Bot 自动回填进「创建分工」的 Bot 下拉框。
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分工的 Bot") as HTMLSelectElement).value).toBe("bot-new"),
+    );
+
+    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "新建 Bot 后分工" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
+    await waitFor(() =>
+      expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
+        bot_id: "bot-new",
+        required: true,
+        goal: "新建 Bot 后分工",
+      }),
+    );
+  });
+
+  it("创建分工缺绑定时就地登记绑定（含就地建逻辑仓库），建好自动回填并提交分工", async () => {
+    let bindingStore: BindingView[] = [];
+    let repoStore: RepositoryView[] = [];
+    const createRepository = vi.fn(async (_projectId: string, logicalKey: string) => {
+      repoStore = [{ ...createdRepo, logical_key: logicalKey }];
+      return repoStore[0];
+    });
+    const createBinding = vi.fn(async () => {
+      bindingStore = [createdBinding];
+      return createdBinding;
+    });
+    const client = makeClient({
+      listBindings: vi.fn(async () => [...bindingStore]),
+      listRepositories: vi.fn(async () => [...repoStore]),
+      listNodes: vi.fn(async () => [nodeView]),
+      createRepository,
+      createBinding,
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    // 默认 Bot 下拉里有 Bot：这次只补绑定。
+    fireEvent.change(within(drawer).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: /就地登记绑定/ }));
+    const bindingDialog = await screen.findByRole("dialog", { name: "就地登记绑定" });
+
+    // 还没有逻辑仓库：在弹窗里先建一个逻辑仓库，建好即选中。
+    fireEvent.change(within(bindingDialog).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-new" } });
+    fireEvent.click(within(bindingDialog).getByRole("button", { name: "登记逻辑仓库" }));
+    await waitFor(() => expect(createRepository).toHaveBeenCalledWith("proj-1", "luwu-new", ""));
+    await waitFor(() =>
+      expect((within(bindingDialog).getByLabelText("绑定的逻辑仓库") as HTMLSelectElement).value).toBe("repo-new"),
+    );
+
+    // 节点清单来自 listNodes()。
+    await waitFor(() => expect(within(bindingDialog).getByText("本机节点")).toBeTruthy());
+    fireEvent.change(within(bindingDialog).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
+    fireEvent.change(within(bindingDialog).getByLabelText("节点上的目录"), { target: { value: "/srv/luwu/new" } });
+    fireEvent.click(within(bindingDialog).getByRole("button", { name: "登记绑定" }));
+
+    await waitFor(() =>
+      expect(createBinding).toHaveBeenCalledWith("proj-1", {
+        repo_id: "repo-new",
+        node_id: "node-1",
+        path: "/srv/luwu/new",
+        confirmed: false,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "就地登记绑定" })).toBeNull());
+    // 新绑定自动回填进「创建分工」的绑定下拉框。
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分工的绑定") as HTMLSelectElement).value).toBe("bind-new"),
+    );
+
+    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "绑定补齐后分工" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
+    await waitFor(() =>
+      expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
+        bot_id: "bot-1",
+        required: true,
+        goal: "绑定补齐后分工",
+        binding_id: "bind-new",
+      }),
+    );
+  });
+
+  it("还没有项目时在任务页就地新建第一个项目并自动切为当前项目", async () => {
+    let projectStore: ProjectView[] = [];
+    const created: ProjectView = { ...project, id: "proj-new", name: "新项目", revision: 1 };
+    const createProject = vi.fn(async (name: string) => {
+      projectStore = [{ ...created, name }];
+      return projectStore[0];
+    });
+    const listTasks = vi.fn(async () => [] as TaskView[]);
+    const client = makeClient({
+      listProjects: vi.fn(async () => ({ projects: [...projectStore], workspaceId: "ws-1" })),
+      createProject,
+      listTasks,
+    });
+    const onProjectChange = vi.fn();
+    render(<TasksPage client={client} onProjectChange={onProjectChange} />);
+
+    await waitFor(() => expect(screen.getByText("还没有项目")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "新建第一个项目" }));
+    const dialog = await screen.findByRole("dialog", { name: "新建项目" });
+    fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "新项目" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "创建项目" }));
+
+    await waitFor(() => expect(createProject).toHaveBeenCalledWith("新项目"));
+    await waitFor(() => expect(onProjectChange).toHaveBeenCalledWith("proj-new"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull());
+    // 新项目自动成为当前项目，任务列表直接指向它。
+    expect(listTasks).toHaveBeenCalledWith("proj-new");
+    expect((screen.getByLabelText("任务所属项目") as HTMLSelectElement).value).toBe("proj-new");
+    await waitFor(() => expect(screen.getByText("这个项目还没有任务")).toBeTruthy());
+  });
+});
+
+describe("整行操控与跨对象速览（#54）", () => {
+  it("任务列表整行可点、可键盘选中：点击行即打开工作台并通知外壳", async () => {
+    const onSelectTask = vi.fn();
+    const client = makeClient();
+    render(<TasksPage client={client} onSelectTask={onSelectTask} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    const row = screen.getByText("把派发做成人工确认").closest("li") as HTMLElement;
+    expect(row.className).toContain("row--selectable");
+    expect(row.getAttribute("data-selectable-row")).toBe("true");
+    expect(row.tabIndex).toBe(0);
+
+    fireEvent.click(screen.getByText("把派发做成人工确认"));
+    expect(onSelectTask).toHaveBeenCalledWith("task-1");
+    expect(await screen.findByLabelText("任务 把派发做成人工确认")).toBeTruthy();
+    expect(row.className).toContain("row--selected");
+
+    // 行内「管理工作台」按钮只触发一次选中，不会因冒泡重复触发。
+    onSelectTask.mockClear();
+    fireEvent.click(within(row).getByRole("button", { name: "管理工作台" }));
+    expect(onSelectTask).toHaveBeenCalledTimes(1);
+    expect(onSelectTask).toHaveBeenCalledWith("task-1");
+
+    // 键盘 Enter / 空格同样能选中这一行。
+    onSelectTask.mockClear();
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(onSelectTask).toHaveBeenCalledWith("task-1");
+    onSelectTask.mockClear();
+    fireEvent.keyDown(row, { key: " " });
+    expect(onSelectTask).toHaveBeenCalledWith("task-1");
+  });
+
+  it("点击分工中的 Bot 与绑定芯片，就地滑出速览抽屉（显示可读名而不是裸 ID）", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    // Bot 芯片带可读的 Bot 名字；点击滑出 Bot 速览。
+    const botChip = within(assignmentPanel).getByTitle("Bot · 实现 Bot");
+    fireEvent.click(botChip);
+    const botPeek = await screen.findByRole("dialog", { name: "Bot 速览" });
+    await waitFor(() => expect(within(botPeek).getByText("已启用")).toBeTruthy());
+    // 速览里显示的是可读的 Bot 名字，而不是只有裸 id。
+    expect(within(botPeek).getAllByText("实现 Bot").length).toBeGreaterThan(0);
+    fireEvent.click(within(botPeek).getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Bot 速览" })).toBeNull());
+
+    // 绑定芯片把 binding_id 解析成目录路径；点击滑出绑定速览。
+    const bindingChip = within(assignmentPanel).getByTitle("/srv/luwu/core · 已确认");
+    fireEvent.click(bindingChip);
+    const bindingPeek = await screen.findByRole("dialog", { name: "绑定速览" });
+    await waitFor(() => expect(within(bindingPeek).getByText("/srv/luwu/core")).toBeTruthy());
+    expect(within(bindingPeek).getByText("confirmed")).toBeTruthy();
+  });
+
+  it("预检计划里的节点芯片点击后滑出节点速览", async () => {
+    const nodeView: NodeView = {
+      id: "node-1",
+      workspace_id: "ws-1",
+      display_name: "本机节点",
+      identity_state: "trusted",
+      os: "linux",
+      allowed_root: "/srv",
+      revision: 1,
+      created_at: 1,
+      updated_at: 1,
+      endpoints: [],
+    };
+    const base = preflight();
+    const withNode = preflight({
+      plan: {
+        ...base.plan,
+        node: {
+          node_id: "node-1",
+          display_name: "本机节点",
+          os: "linux",
+          allowed_root: "/srv",
+          identity_state: "trusted",
+          identity_trusted: true,
+        },
+      },
+    });
+    const client = makeClient({
+      listNodes: vi.fn(async () => [nodeView]),
+      createPreflight: vi.fn(async () => withNode),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "生成预检" }));
+    const planBox = await within(assignmentPanel).findByLabelText("派发计划摘要");
+    fireEvent.click(within(planBox).getByTitle("节点 · 本机节点"));
+
+    const nodePeek = await screen.findByRole("dialog", { name: "节点速览" });
+    await waitFor(() => expect(within(nodePeek).getByText("这个节点还没有登记端点。")).toBeTruthy());
+    expect(within(nodePeek).getByText("身份确认状态")).toBeTruthy();
   });
 });

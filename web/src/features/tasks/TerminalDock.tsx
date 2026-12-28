@@ -1,0 +1,481 @@
+// 常驻终端停靠栏：任务页面与任务工作台共用的终端、四类状态、阻塞与状态历史。
+//
+// 终端会话的绑定隔离是硬边界（见 link.test.tsx）：
+//   * 显式传了 sessionId 时，只有「取到的就是那个会话」且「绑定的就是本任务」才
+//     读四类状态、才挂载终端面板；未绑定 / 绑到别处一律不挂、不读、不借用别的
+//     会话顶替，也不从 listTerminalSessions 里借一个合法终端来顶；
+//   * 没传 sessionId 时，用 listTerminalSessions 过滤出严格绑定到本任务的会话，
+//     再逐个经 getTerminalSession 核实绑定后才激活第一个；
+//   * 换了任务或会话就立刻清空旧会话与历史，用递增 loadRef 丢弃晚到响应。
+//
+// 停靠栏有四档形态：底部停靠 / 右侧分屏 / 折叠终端 / 专注全屏。
+// 折叠与专注都只是给外层换类名（隐藏画布区的 display: none），绝不卸载
+// <TerminalPane>：WebSocket 连接与控制 epoch 在切换中保持不断。
+// 专注全屏下只读态按 Escape 退出；可写（.terminal--writable）时 Escape 归终端程序。
+//
+// 待处理阻塞可以就地处理：标记已读（已读不解除阻塞）与解除阻塞（BlockResolveDialog，
+// 填写原因后调用 resolveBlock 并重读本会话），解除后通知外壳刷新收件箱角标。
+
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+
+import type { BlockView, FactHistoryRecord, LuWuClient, TerminalSessionView } from "../../api/client";
+import { TerminalPane } from "../../terminal/TerminalPane";
+import { FactsBlock, statusText } from "../facts/FactsSummary";
+import { BlockResolveDialog, describeError, formatTime, useAction } from "../ui/controls";
+import { IconArrowsIn, IconArrowsOut, IconDockBottom, IconDockRight, IconMinimize } from "../ui/icons";
+
+export type DockMode = "bottom" | "right" | "minimized" | "focus";
+
+export type TerminalDockProps = {
+  client: LuWuClient;
+  taskId: string;
+  /** 这个任务所在的终端会话；没有时自动查找严格绑定到本任务的终端。 */
+  sessionId?: string;
+  /** 待处理阻塞变化后通知外壳刷新角标。 */
+  onPendingBlocksChanged?: () => void;
+  /** 停靠栏左侧的主内容（任务详情或任务工作台）。 */
+  children?: ReactNode;
+};
+
+const DOCK_MODES: { key: DockMode; label: string; icon: JSX.Element }[] = [
+  { key: "bottom", label: "底部停靠", icon: <IconDockBottom size={13} /> },
+  { key: "right", label: "右侧分屏", icon: <IconDockRight size={13} /> },
+  { key: "minimized", label: "折叠终端", icon: <IconMinimize size={13} /> },
+  { key: "focus", label: "专注全屏", icon: <IconArrowsOut size={13} /> },
+];
+
+/** 找出严格绑定到本任务的终端会话；替身客户端没实现该方法时返回空列表。 */
+async function listBoundSessions(client: LuWuClient, taskId: string): Promise<TerminalSessionView[]> {
+  try {
+    if (typeof client.listTerminalSessions !== "function") return [];
+    const list = await client.listTerminalSessions();
+    if (!Array.isArray(list)) return [];
+    return list.filter(
+      (item): item is TerminalSessionView =>
+        Boolean(item) && typeof item.session_id === "string" && item.binding?.task_id === taskId,
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function TerminalDock(props: TerminalDockProps): JSX.Element {
+  const { client, taskId, sessionId, children } = props;
+  const [session, setSession] = useState<TerminalSessionView | null>(null);
+  const [siblings, setSiblings] = useState<TerminalSessionView[]>([]);
+  const [history, setHistory] = useState<FactHistoryRecord[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [mode, setMode] = useState<DockMode>("bottom");
+  const [resolveTarget, setResolveTarget] = useState<BlockView | null>(null);
+  // 每次读取带一个序号：换了任务或会话之后，晚到的旧响应不许再写回来。
+  const loadRef = useRef(0);
+  const dockRef = useRef<HTMLElement | null>(null);
+  const blockAction = useAction();
+
+  const refresh = useCallback(async () => {
+    const ticket = ++loadRef.current;
+    // 先清掉上一个任务的终端与历史，避免换任务时把旧终端当成本任务的。
+    setSession(null);
+    setSiblings([]);
+    setHistory([]);
+    setError(null);
+    try {
+      if (sessionId) {
+        const target = sessionId;
+        const terminal = await client.getTerminalSession(target);
+        if (ticket !== loadRef.current) return;
+        // 只有「绑定的就是本任务」且「取到的就是请求的那个会话」才展示。
+        // 未绑定的会话与绑定到别的任务的会话都不属于这个任务：不展示、不读它的
+        // 四类状态与阻塞，也不挂载终端面板（不会为一个不属于这里的终端开连接），
+        // 更不会从列表里借一个别的会话顶替。
+        if (!terminal || terminal.session_id !== target || terminal.binding?.task_id !== taskId) {
+          setSession(null);
+          setSiblings([]);
+          setHistory([]);
+          return;
+        }
+        const facts = await client.getFacts(target);
+        if (ticket !== loadRef.current) return;
+        setSession(terminal);
+        setHistory(facts.history ?? []);
+        // 显式会话校验合法之后，才找出同样严格绑定到本任务的兄弟会话用于切换。
+        const bound = await listBoundSessions(client, taskId);
+        if (ticket !== loadRef.current) return;
+        const merged = bound.some((item) => item.session_id === terminal.session_id)
+          ? bound
+          : [terminal, ...bound];
+        setSiblings(merged);
+        return;
+      }
+
+      // 没传 sessionId：自动发现严格绑定到本 taskId 的终端，激活第一个。
+      const bound = await listBoundSessions(client, taskId);
+      if (ticket !== loadRef.current) return;
+      setSiblings(bound);
+      const first = bound[0];
+      if (!first) return;
+      const autoId = first.session_id;
+      const terminal = await client.getTerminalSession(autoId);
+      if (ticket !== loadRef.current) return;
+      // 再次核实绑定：列表和会话视图都说是本任务才挂载。
+      if (!terminal || terminal.session_id !== autoId || terminal.binding?.task_id !== taskId) {
+        setSession(null);
+        setHistory([]);
+        return;
+      }
+      const facts = await client.getFacts(autoId);
+      if (ticket !== loadRef.current) return;
+      setSession(terminal);
+      setHistory(facts.history ?? []);
+    } catch (err) {
+      if (ticket !== loadRef.current) return;
+      setError(describeError(err));
+    }
+  }, [client, sessionId, taskId]);
+
+  useEffect(() => {
+    setResolveTarget(null);
+    setMode("bottom");
+    blockAction.clear();
+    void refresh();
+    return () => {
+      // 卸载或换任务时作废在途请求。
+      loadRef.current += 1;
+    };
+    // blockAction 的 clear 是稳定回调；这里只关心任务与会话的变化。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refresh]);
+
+  /** 在本任务绑定的一组终端之间切换；仍然逐个核实绑定，绝不串号。 */
+  const switchSession = useCallback(
+    async (targetId: string) => {
+      const ticket = ++loadRef.current;
+      try {
+        const terminal = await client.getTerminalSession(targetId);
+        if (ticket !== loadRef.current) return;
+        if (!terminal || terminal.session_id !== targetId || terminal.binding?.task_id !== taskId) return;
+        const facts = await client.getFacts(targetId);
+        if (ticket !== loadRef.current) return;
+        setSession(terminal);
+        setHistory(facts.history ?? []);
+        setError(null);
+      } catch (err) {
+        if (ticket !== loadRef.current) return;
+        setError(describeError(err));
+      }
+    },
+    [client, taskId],
+  );
+
+  /** 只重读当前这一个会话的四类状态、阻塞与历史（不重建终端连接）。 */
+  const reloadActive = useCallback(
+    async (activeId: string) => {
+      const ticket = ++loadRef.current;
+      try {
+        const terminal = await client.getTerminalSession(activeId);
+        if (ticket !== loadRef.current) return;
+        if (!terminal || terminal.session_id !== activeId || terminal.binding?.task_id !== taskId) return;
+        const facts = await client.getFacts(activeId);
+        if (ticket !== loadRef.current) return;
+        setSession(terminal);
+        setHistory(facts.history ?? []);
+        setError(null);
+        const bound = await listBoundSessions(client, taskId);
+        if (ticket !== loadRef.current) return;
+        if (bound.length > 0) setSiblings(bound);
+      } catch (err) {
+        if (ticket !== loadRef.current) return;
+        setError(describeError(err));
+      }
+    },
+    [client, taskId],
+  );
+
+  // 专注全屏下 Escape 退出——但只在只读时：可写（.terminal--writable）时 ESC
+  // 属于终端程序（vim / claude / codex 都用它），界面绝不截走。
+  useEffect(() => {
+    if (mode !== "focus" || !session) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const dock = dockRef.current;
+      if (dock && dock.querySelector(".terminal--writable")) return;
+      // 有模态层（如解除阻塞弹窗）开着时，Escape 先归模态层。
+      if (typeof document !== "undefined" && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      setMode("bottom");
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [mode, session]);
+
+  const minimized = mode === "minimized";
+  const focused = mode === "focus";
+  // 折叠与专注只留终端本体：状态面板仍在 DOM 里（不卸载），只是不占画面。
+  const compact = minimized || focused;
+
+  const pendingBlocks = (session?.blocks ?? []).filter((b) => b.pending);
+  const resolvedBlocks = (session?.blocks ?? []).filter((b) => !b.pending);
+  const canMarkRead = typeof client.markBlockRead === "function";
+  const canResolve = typeof client.resolveBlock === "function";
+
+  const dockClass = [
+    "terminal-dock",
+    minimized ? "terminal-dock--minimized" : "",
+    focused ? "terminal-dock--focus" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <div
+      className={`workbench-with-dock${mode === "right" ? " workbench-with-dock--right" : ""}`}
+      data-dock-mode={mode}
+    >
+      <div className="workbench-with-dock__main" style={{ minWidth: 0 }}>
+        {children}
+      </div>
+
+      {session ? (
+        <aside ref={dockRef} className={dockClass} aria-label="常驻终端停靠栏">
+          <div className="terminal-dock__toolbar" role="group" aria-label="终端停靠位置">
+            {DOCK_MODES.map((item) => {
+              const active = mode === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`terminal__button${active ? " terminal__button--active" : ""}`}
+                  aria-pressed={active}
+                  title={item.label}
+                  onClick={() => setMode(item.key)}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+            {focused && (
+              <button
+                type="button"
+                className="terminal__button"
+                title="退出停靠全屏"
+                onClick={() => setMode("bottom")}
+              >
+                <IconArrowsIn size={13} />
+                <span>退出停靠全屏</span>
+              </button>
+            )}
+          </div>
+
+          {siblings.length > 1 && (
+            <div className="chip-row" role="group" aria-label="本任务的终端会话" style={{ padding: "6px 10px" }}>
+              {siblings.map((item) => {
+                const active = item.session_id === session.session_id;
+                return (
+                  <button
+                    key={item.session_id}
+                    type="button"
+                    className="chip"
+                    aria-pressed={active}
+                    onClick={() => void switchSession(item.session_id)}
+                  >
+                    <span>{item.display_name}</span>
+                    {item.pending_blocks > 0 && (
+                      <span
+                        className="badge badge--warning"
+                        style={{ marginLeft: 6 }}
+                        title={`待处理阻塞 ${item.pending_blocks} 条`}
+                      >
+                        {item.pending_blocks}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <TerminalPane
+            key={session.session_id}
+            client={client}
+            sessionId={session.session_id}
+            displayName={session.display_name}
+            control={session.control}
+            automaticInput={false}
+          />
+
+          <div
+            className="terminal-dock__status"
+            aria-label="终端状态与阻塞"
+            style={
+              compact
+                ? { display: "none" }
+                : {
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    padding: "12px 14px",
+                    background: "var(--surface-card)",
+                    color: "var(--text-primary)",
+                    borderTop: "1px solid var(--terminal-rule)",
+                  }
+            }
+          >
+            <section className="section" aria-label="四类状态">
+              <h3 className="section__title">四类状态</h3>
+              <FactsBlock facts={session.facts} />
+              <p className="label" style={{ marginTop: 8, maxWidth: "40ch" }}>
+                连接、进程、Agent 与交付分别记录：任何一项都不足以说明交付已通过。
+              </p>
+            </section>
+
+            <section className="section" aria-label="阻塞">
+              <h3 className="section__title">阻塞</h3>
+              {pendingBlocks.length === 0 && resolvedBlocks.length === 0 && (
+                <p className="label">这个终端目前没有阻塞记录。</p>
+              )}
+              {pendingBlocks.length > 0 && (
+                <ul className="items">
+                  {pendingBlocks.map((block) => (
+                    <li className="items__row" key={block.block_id}>
+                      <span
+                        className={`tick tick--${block.state === "read" ? "pending" : "blocked"}`}
+                        aria-hidden="true"
+                      />
+                      <span className="items__text">
+                        {block.kind}
+                        {block.detail ? ` — ${block.detail}` : ""}
+                        {block.occurrence_no > 1 && (
+                          <span className="label mono"> · 第 {block.occurrence_no} 次发生</span>
+                        )}
+                      </span>
+                      <span className="items__method">
+                        {block.state === "read" ? "已读，仍在待处理" : "未读"}
+                      </span>
+                      {canMarkRead && (
+                        <button
+                          type="button"
+                          className="button button--sm button--quiet"
+                          disabled={block.state === "read" || blockAction.busy}
+                          onClick={() => {
+                            const active = session.session_id;
+                            const target = block.block_id;
+                            void blockAction.run(async () => {
+                              await client.markBlockRead(active, target);
+                              await reloadActive(active);
+                              props.onPendingBlocksChanged?.();
+                            });
+                          }}
+                        >
+                          {block.state === "read" ? "已读" : "标记已读"}
+                        </button>
+                      )}
+                      {canResolve && (
+                        <button
+                          type="button"
+                          className="button button--sm"
+                          onClick={() => {
+                            blockAction.clear();
+                            setResolveTarget(block);
+                          }}
+                        >
+                          解除阻塞
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {resolvedBlocks.length > 0 && (
+                <p className="label" style={{ marginTop: 10 }}>
+                  已解除 {resolvedBlocks.length} 条，保留在历史里。
+                </p>
+              )}
+            </section>
+
+            <section className="section" aria-label="状态历史">
+              <h3 className="section__title">状态历史</h3>
+              <ul className="history">
+                {history.map((rec) => (
+                  <li className="history__row" key={rec.id}>
+                    <span className="history__time">{formatTime(rec.recorded_at)}</span>
+                    <span>
+                      {kindLabel(rec.kind)} {statusText(rec.status)}
+                      {rec.source && <span className="four__source"> · {rec.source}</span>}
+                      {rec.ignored_reason && (
+                        <span className="history__ignored"> · 未采用：{rec.ignored_reason}</span>
+                      )}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                className="button button--quiet"
+                style={{ marginTop: 10 }}
+                onClick={() => void reloadActive(session.session_id)}
+              >
+                刷新状态
+              </button>
+            </section>
+          </div>
+        </aside>
+      ) : (
+        <div className="empty" aria-label="常驻终端停靠栏">
+          <strong>这个任务还没有终端会话</strong>
+          运行建立后，终端、四类状态与阻塞会出现在这里。
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" className="alert" style={{ gridColumn: "1 / -1" }}>
+          {error}
+        </p>
+      )}
+
+      <BlockResolveDialog
+        open={resolveTarget !== null}
+        subtitle={
+          resolveTarget
+            ? `${resolveTarget.kind}${resolveTarget.detail ? ` — ${resolveTarget.detail}` : ""}${
+                resolveTarget.occurrence_no > 1 ? ` · 第 ${resolveTarget.occurrence_no} 次发生` : ""
+              }`
+            : undefined
+        }
+        detail={resolveTarget?.detail}
+        busy={blockAction.busy}
+        error={blockAction.error}
+        onClose={() => {
+          if (blockAction.busy) return;
+          blockAction.clear();
+          setResolveTarget(null);
+        }}
+        onConfirm={(reason) => {
+          if (!resolveTarget || !session) return;
+          const active = session.session_id;
+          const target = resolveTarget.block_id;
+          void blockAction.run(async () => {
+            await client.resolveBlock(active, target, reason);
+            setResolveTarget(null);
+            await reloadActive(active);
+            props.onPendingBlocksChanged?.();
+          });
+        }}
+      />
+    </div>
+  );
+}
+
+function kindLabel(kind: string): string {
+  switch (kind) {
+    case "connection":
+      return "连接";
+    case "process":
+      return "进程";
+    case "agent":
+      return "Agent";
+    case "delivery":
+      return "交付";
+    default:
+      return kind;
+  }
+}

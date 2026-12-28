@@ -2,16 +2,25 @@
 //
 // 三个分区用分段页签切换：分工推进（含每条分工的生命周期步进器）、人工验收、
 // 任务风险操作（取消任务，物理隔离在危险区里）。新建分工不再常驻大表单，而是
-// 右上角按钮打开的抽屉。终端与四类状态仍在「任务详情」页：这里不重复它，只做
-// 管理动作，并保留一个入口跳过去。所有写动作都走既有接口，带上页面读到的修订。
+// 右上角按钮打开的抽屉；抽屉里缺 Bot 或绑定时就地补齐并自动回填，不再把人打发
+// 去项目页折返。终端与四类状态交给常驻的 <TerminalDock> 承载：在任务列表右侧
+// 打开工作台时默认带停靠栏（边看终端边推进分工）；在任务详情页内嵌时由页面的
+// 停靠栏统一承载（`hideTerminalDock`），不会重复挂两个。
+//
+// 实体不再只显示裸 ID：任务、项目是实体芯片 + 一键复制，分工里的 Bot 与绑定
+// 解析成可读名，点击芯片直接滑出 <EntityPeekDrawer> 就地速览。
+// 所有写动作都走既有接口，带上页面读到的修订。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { BindingView, BotView, LuWuClient, RepositoryView, TaskView, TaskCancelView } from "../../api/client";
+import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
   ConfirmDialog,
+  CopyButton,
   Drawer,
+  EntityChip,
   Facts,
   Field,
   SegmentedTabs,
@@ -23,12 +32,18 @@ import {
 import { IconPlus } from "../ui/icons";
 import { AcceptancePanel, taskStateLabel } from "./AcceptancePanel";
 import { AssignmentPanel, reviewStateLabel } from "./AssignmentPanel";
+import { BindingQuickCreateDialog, BotQuickCreateDialog } from "./QuickCreateDrawers";
+import { TerminalDock } from "./TerminalDock";
 
 export type TaskWorkbenchProps = {
   client: LuWuClient;
   taskId: string;
   /** 打开任务详情页（终端与四类状态在那里）。 */
   onOpenDetail?: (taskId: string) => void;
+  /** 任务详情页已经挂了常驻停靠栏：这里不再重复挂一个。 */
+  hideTerminalDock?: boolean;
+  /** 待处理阻塞变化时通知外壳刷新角标。 */
+  onPendingBlocksChanged?: () => void;
 };
 
 type WorkbenchTab = "assignments" | "acceptance" | "cancel";
@@ -44,6 +59,9 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [tab, setTab] = useState<WorkbenchTab>("assignments");
   const [createOpen, setCreateOpen] = useState(false);
   const [form, setForm] = useState({ botId: "", bindingId: "", goal: "", expectedDelivery: "", required: true });
+  const [botQuickOpen, setBotQuickOpen] = useState(false);
+  const [bindingQuickOpen, setBindingQuickOpen] = useState(false);
+  const [peekTarget, setPeekTarget] = useState<PeekTarget | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelled, setCancelled] = useState<TaskCancelView | null>(null);
@@ -86,6 +104,9 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     setCancelled(null);
     setOptionsReady(false);
     setTab("assignments");
+    setPeekTarget(null);
+    setBotQuickOpen(false);
+    setBindingQuickOpen(false);
     void refresh();
     return () => {
       loadRef.current += 1;
@@ -106,7 +127,10 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   }
   if (!task) return <p className="label">正在读取任务……</p>;
 
-  return (
+  const canCreateBot = typeof client.createBot === "function";
+  const canCreateBinding = typeof client.createBinding === "function";
+
+  const panel = (
     <div className="panel" aria-label={`任务 ${task.title}`}>
       <div className="panel__head">
         <div style={{ minWidth: 0 }}>
@@ -127,8 +151,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       </div>
       <Facts
         rows={[
-          ["任务 ID", <span className="mono">{task.id}</span>],
-          ["项目", <span className="mono">{task.project_id}</span>],
+          ["任务 ID", <EntityChip kind="task" id={task.id} copyable />],
+          ["项目", <EntityChip kind="project" id={task.project_id} copyable />],
         ]}
       />
 
@@ -156,7 +180,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             </button>
           </div>
           {optionsReady && bots.length === 0 && (
-            <p className="label">这个项目还没有 Bot：先到项目页创建一个 Bot 及其版本。</p>
+            <p className="label">这个项目还没有 Bot：点「新建分工」里的「就地新建 Bot」直接建一个。</p>
           )}
 
           {task.assignments.length === 0 ? (
@@ -169,15 +193,18 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                     <div className="row__headline">
                       <span className="row__title">{assignment.goal ?? "（未填写目标）"}</span>
                       <span className="label mono">{assignment.id}</span>
+                      <CopyButton value={assignment.id} label={`复制分工 ${assignment.id} 的 ID`} />
                       <span className="label">复核：{reviewStateLabel(assignment.review_state ?? "none")}</span>
                       {assignment.required === false && <span className="label">非必需</span>}
                     </div>
                     <AssignmentPanel
                       client={client}
                       assignmentId={assignment.id}
+                      bots={bots}
                       repositories={repositories}
                       bindings={bindings}
                       onChanged={refresh}
+                      onPeek={setPeekTarget}
                     />
                   </div>
                 </li>
@@ -215,36 +242,62 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
               }}
             >
               {bots.length === 0 && (
-                <p className="label">这个项目还没有 Bot：先到项目页创建一个 Bot 及其版本，再回来分工。</p>
+                <p className="label">
+                  这个项目还没有 Bot：点下面「就地新建 Bot」建一个，建好会自动回填到 Bot 下拉框。
+                </p>
               )}
-              <Field label="Bot">
-                <Select
-                  aria-label="分工的 Bot"
-                  value={form.botId}
-                  onChange={(ev) => setForm({ ...form, botId: ev.target.value })}
-                >
-                  <option value="">选择 Bot</option>
-                  {bots.map((bot) => (
-                    <option key={bot.id} value={bot.id}>
-                      {bot.name}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-              <Field label="绑定（可选）">
-                <Select
-                  aria-label="分工的绑定"
-                  value={form.bindingId}
-                  onChange={(ev) => setForm({ ...form, bindingId: ev.target.value })}
-                >
-                  <option value="">不绑定</option>
-                  {bindings.map((binding) => (
-                    <option key={binding.id} value={binding.id}>
-                      {binding.canonical_path}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
+              <div className="form-row" style={{ alignItems: "flex-end" }}>
+                <Field label="Bot">
+                  <Select
+                    aria-label="分工的 Bot"
+                    value={form.botId}
+                    onChange={(ev) => setForm({ ...form, botId: ev.target.value })}
+                  >
+                    <option value="">选择 Bot</option>
+                    {bots.map((bot) => (
+                      <option key={bot.id} value={bot.id}>
+                        {bot.name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                {canCreateBot && (
+                  <button
+                    type="button"
+                    className="button button--sm button--quiet"
+                    onClick={() => setBotQuickOpen(true)}
+                  >
+                    <IconPlus size={14} />
+                    就地新建 Bot
+                  </button>
+                )}
+              </div>
+              <div className="form-row" style={{ alignItems: "flex-end" }}>
+                <Field label="绑定（可选）">
+                  <Select
+                    aria-label="分工的绑定"
+                    value={form.bindingId}
+                    onChange={(ev) => setForm({ ...form, bindingId: ev.target.value })}
+                  >
+                    <option value="">不绑定</option>
+                    {bindings.map((binding) => (
+                      <option key={binding.id} value={binding.id}>
+                        {binding.canonical_path}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                {canCreateBinding && (
+                  <button
+                    type="button"
+                    className="button button--sm button--quiet"
+                    onClick={() => setBindingQuickOpen(true)}
+                  >
+                    <IconPlus size={14} />
+                    就地登记绑定
+                  </button>
+                )}
+              </div>
               <Field label="这条分工要做什么">
                 <TextInput
                   aria-label="分工目标"
@@ -375,6 +428,50 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           )}
         </section>
       )}
+
+      {/* 缺前置资源就地补齐：建好的 Bot / 绑定自动回填进分工表单。 */}
+      <BotQuickCreateDialog
+        client={client}
+        projectId={task.project_id}
+        open={botQuickOpen}
+        onClose={() => setBotQuickOpen(false)}
+        onCreated={async (created) => {
+          setBotQuickOpen(false);
+          await refresh();
+          setBots((prev) => (prev.some((bot) => bot.id === created.id) ? prev : [...prev, created]));
+          setForm((prev) => ({ ...prev, botId: created.id }));
+        }}
+      />
+      <BindingQuickCreateDialog
+        client={client}
+        projectId={task.project_id}
+        open={bindingQuickOpen}
+        repositories={repositories}
+        onClose={() => setBindingQuickOpen(false)}
+        onRepositoryCreated={(repo) =>
+          setRepositories((prev) => (prev.some((item) => item.id === repo.id) ? prev : [...prev, repo]))
+        }
+        onCreated={async (created) => {
+          setBindingQuickOpen(false);
+          await refresh();
+          setBindings((prev) => (prev.some((item) => item.id === created.id) ? prev : [...prev, created]));
+          setForm((prev) => ({ ...prev, bindingId: created.id }));
+        }}
+      />
+
+      <EntityPeekDrawer
+        client={client}
+        target={peekTarget}
+        onClose={() => setPeekTarget(null)}
+        onChanged={refresh}
+      />
     </div>
+  );
+
+  if (props.hideTerminalDock) return panel;
+  return (
+    <TerminalDock client={client} taskId={task.id} onPendingBlocksChanged={props.onPendingBlocksChanged}>
+      {panel}
+    </TerminalDock>
   );
 }

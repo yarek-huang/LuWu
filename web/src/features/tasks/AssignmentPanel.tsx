@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AssignmentView,
   BindingView,
+  BotView,
   DispatchView,
   IsolationResultView,
   LuWuClient,
@@ -24,15 +25,32 @@ import type {
   RepositoryView,
   RunView,
 } from "../../api/client";
-import { Alert, Field, Facts, Select, TextArea, TextInput, describeError, formatTime, useAction } from "../ui/controls";
+import type { PeekTarget } from "../peek/EntityPeekDrawer";
+import {
+  Alert,
+  CopyButton,
+  EntityChip,
+  Field,
+  Facts,
+  Select,
+  TextArea,
+  TextInput,
+  describeError,
+  formatTime,
+  useAction,
+} from "../ui/controls";
 
 export type AssignmentPanelProps = {
   client: LuWuClient;
   assignmentId: string;
+  /** 本项目 Bot 列表：把分工的 bot_id 解析成可读的 Bot 名字。 */
+  bots: BotView[];
   repositories: RepositoryView[];
   bindings: BindingView[];
   /** 写动作成功后通知外层刷新任务（修订会变）。 */
   onChanged: () => Promise<void>;
+  /** 点击 Bot / 绑定 / 节点芯片时就地滑出速览抽屉。 */
+  onPeek?: (target: PeekTarget) => void;
 };
 
 type Step = 1 | 2 | 3 | 4;
@@ -60,7 +78,7 @@ const stepButtonStyle: React.CSSProperties = {
 type DeliveryDraft = { id: string; summary: string; oid: string; reviewState: string | null };
 
 export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
-  const { client, assignmentId, repositories, bindings, onChanged } = props;
+  const { client, assignmentId, bots, repositories, bindings, onChanged, onPeek } = props;
   const [assignment, setAssignment] = useState<AssignmentView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ReadinessView | null>(null);
@@ -133,8 +151,8 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             ["目标", assignment.goal],
             ["期望交付", assignment.expected_delivery || "—"],
             ["必需", assignment.required ? "是" : "否"],
-            ["Bot", <span className="mono">{assignment.bot_id}</span>],
-            ["绑定", assignment.binding_id ? <span className="mono">{bindingLabel(bindings, assignment.binding_id)}</span> : "未绑定"],
+            ["Bot", botRow(assignment, bots, onPeek)],
+            ["绑定", assignment.binding_id ? bindingRow(assignment, bindings, onPeek) : "未绑定"],
             [
               "前置条件",
               assignment.prerequisites.length === 0
@@ -204,7 +222,14 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <p className="result__headline">已登记派发意图（202）· 远端尚未被证明</p>
           <Facts
             rows={[
-              ["运行 ID", <span className="mono">{dispatchResult.run_id}</span>],
+              ["运行 ID", <EntityChip kind="run" id={dispatchResult.run_id} copyable />],
+              [
+                "请求 ID",
+                <span className="entity-chip-group">
+                  <span className="mono">{dispatchResult.request_id}</span>
+                  <CopyButton value={dispatchResult.request_id} label="复制请求 ID" />
+                </span>,
+              ],
               ["第几次尝试", <span className="mono">{dispatchResult.attempt_no}</span>],
               ["阶段", dispatchResult.phase],
               ["分支", <span className="mono">{dispatchResult.branch}</span>],
@@ -268,7 +293,15 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               <BlockerList blockers={readiness.blockers} />
             </div>
           )}
-          {preflight && <PreflightSummary client={client} preflight={preflight} onRefresh={setPreflight} />}
+          {preflight && (
+            <PreflightSummary
+              client={client}
+              preflight={preflight}
+              projectId={assignment?.project_id}
+              onRefresh={setPreflight}
+              onPeek={onPeek}
+            />
+          )}
         </section>
       )}
 
@@ -292,10 +325,10 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               </p>
               <Facts
                 rows={[
-                  ["预检 ID", <span className="mono">{preflight.preflight_id}</span>],
-                  ["计划摘要", <span className="mono">{preflight.plan_digest}</span>],
-                  ["计划里的节点", preflight.plan.node ? preflight.plan.node.display_name : "计划里没有节点"],
-                  ["计划里的绑定", preflight.plan.binding ? preflight.plan.binding.canonical_path : "计划里没有绑定"],
+                  ["预检 ID", <IdWithCopy id={preflight.preflight_id} label="复制预检 ID" />],
+                  ["计划摘要", <IdWithCopy id={preflight.plan_digest} label="复制计划摘要" />],
+                  ["计划里的节点", planNodeRow(preflight.plan.node, onPeek)],
+                  ["计划里的绑定", planBindingRow(preflight.plan.binding, assignment?.project_id, onPeek)],
                   [
                     "计划里的 Bot 版本",
                     preflight.plan.bot ? `第 ${preflight.plan.bot.version_number} 版（${preflight.plan.bot.role}）` : "计划里没有 Bot",
@@ -604,7 +637,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                     <Facts
                       rows={[
                         ["摘要", delivery.summary],
-                        ["提交", <span className="mono">{delivery.oid}</span>],
+                        ["提交", <IdWithCopy id={delivery.oid} label="复制提交对象 ID" />],
                       ]}
                     />
                     {reviewForm?.deliveryId === delivery.id && (
@@ -681,9 +714,11 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 function PreflightSummary(props: {
   client: LuWuClient;
   preflight: PreflightView;
+  projectId?: string;
   onRefresh: (next: PreflightView) => void;
+  onPeek?: (target: PeekTarget) => void;
 }): JSX.Element {
-  const { client, preflight, onRefresh } = props;
+  const { client, preflight, projectId, onRefresh, onPeek } = props;
   const action = useAction();
   const plan = preflight.plan;
   return (
@@ -693,14 +728,14 @@ function PreflightSummary(props: {
       </p>
       <Facts
         rows={[
-          ["预检 ID", <span className="mono">{preflight.preflight_id}</span>],
-          ["计划摘要", <span className="mono">{preflight.plan_digest}</span>],
+          ["预检 ID", <IdWithCopy id={preflight.preflight_id} label="复制预检 ID" />],
+          ["计划摘要", <IdWithCopy id={preflight.plan_digest} label="复制计划摘要" />],
           ["到期时间", formatTime(preflight.expires_at)],
           ["需要重新确认", preflight.reconfirmation_required ? "是" : "否"],
           ["自动派发", preflight.auto_dispatch ? "是" : "否"],
           ["已用于请求", preflight.consumed_by_request ? <span className="mono">{preflight.consumed_by_request}</span> : "还没有"],
-          ["计划里的节点", plan.node ? plan.node.display_name : "计划里没有节点"],
-          ["计划里的绑定", plan.binding ? plan.binding.canonical_path : "计划里没有绑定"],
+          ["计划里的节点", planNodeRow(plan.node, onPeek)],
+          ["计划里的绑定", planBindingRow(plan.binding, projectId, onPeek)],
           ["计划里的 Bot 版本", plan.bot ? `第 ${plan.bot.version_number} 版（${plan.bot.role}）` : "计划里没有 Bot"],
           ["基线", plan.baseline ? `${plan.baseline.algorithm} ${plan.baseline.oid}` : "—"],
         ]}
@@ -754,7 +789,7 @@ function RunFacts(props: { run: RunView }): JSX.Element {
       </p>
       <Facts
         rows={[
-          ["运行 ID", <span className="mono">{run.run_id}</span>],
+          ["运行 ID", <EntityChip kind="run" id={run.run_id} copyable />],
           ["修订", <span className="mono">{run.revision}</span>],
           ["Bot", <span className="mono">{run.bot_id}</span>],
           ["Bot 版本", <span className="mono">{run.bot_version_id}</span>],
@@ -816,8 +851,96 @@ export function reviewStateLabel(state: string): string {
   }
 }
 
-/** bindingLabel 用项目里的绑定目录说明这条分工绑到哪儿；查不到就显示原 id。 */
-function bindingLabel(bindings: BindingView[], bindingId: string): string {
-  const found = bindings.find((binding) => binding.id === bindingId);
-  return found ? `${found.canonical_path}（${found.state === "confirmed" ? "已确认" : "待确认"}）` : bindingId;
+/** IdWithCopy 显示一段等宽 ID，旁边带一键复制按钮。 */
+function IdWithCopy(props: { id: string; label: string }): JSX.Element {
+  return (
+    <span className="entity-chip-group">
+      <span className="mono">{props.id}</span>
+      <CopyButton value={props.id} label={props.label} />
+    </span>
+  );
+}
+
+/** botRow 把分工里的 bot_id 解析成可读的 Bot 名字；点击芯片滑出 Bot 速览。 */
+function botRow(assignment: AssignmentView, bots: BotView[], onPeek?: (target: PeekTarget) => void): JSX.Element {
+  const found = bots.find((bot) => bot.id === assignment.bot_id);
+  return (
+    <EntityChip
+      kind="bot"
+      id={assignment.bot_id}
+      name={found ? found.name : null}
+      subtitle={found ? `Bot · ${found.name}` : undefined}
+      copyable
+      onPeek={
+        onPeek
+          ? () => onPeek({ kind: "bot", projectId: assignment.project_id, botId: assignment.bot_id })
+          : undefined
+      }
+    />
+  );
+}
+
+/** bindingRow 把 binding_id 解析成绑定目录与确认状态；点击芯片滑出绑定速览。 */
+function bindingRow(
+  assignment: AssignmentView,
+  bindings: BindingView[],
+  onPeek?: (target: PeekTarget) => void,
+): JSX.Element {
+  const found = bindings.find((binding) => binding.id === assignment.binding_id);
+  const state = found ? (found.state === "confirmed" ? "已确认" : "待确认") : null;
+  return (
+    <EntityChip
+      kind="binding"
+      id={assignment.binding_id ?? ""}
+      name={found ? found.canonical_path : null}
+      subtitle={found ? `${found.canonical_path} · ${state}` : `绑定 ${assignment.binding_id}（本地列表里没有它）`}
+      copyable
+      onPeek={
+        onPeek
+          ? () => onPeek({ kind: "binding", projectId: assignment.project_id, bindingId: assignment.binding_id ?? "" })
+          : undefined
+      }
+    />
+  );
+}
+
+/** planNodeRow 显示预检计划里的节点芯片；点击滑出节点速览。 */
+function planNodeRow(
+  node: PreflightView["plan"]["node"],
+  onPeek?: (target: PeekTarget) => void,
+): JSX.Element | string {
+  if (!node) return "计划里没有节点";
+  return (
+    <EntityChip
+      kind="node"
+      id={node.node_id}
+      name={node.display_name}
+      subtitle={`节点 · ${node.display_name}${node.identity_trusted ? "" : "（身份未确认）"}`}
+      copyable
+      onPeek={onPeek ? () => onPeek({ kind: "node", nodeId: node.node_id }) : undefined}
+    />
+  );
+}
+
+/** planBindingRow 显示预检计划里的绑定芯片；点击滑出绑定速览。 */
+function planBindingRow(
+  binding: PreflightView["plan"]["binding"],
+  projectId: string | undefined,
+  onPeek?: (target: PeekTarget) => void,
+): JSX.Element | string {
+  if (!binding) return "计划里没有绑定";
+  return (
+    <EntityChip
+      kind="binding"
+      id={binding.binding_id}
+      name={binding.canonical_path}
+      subtitle={`绑定 · ${binding.canonical_path}`}
+      copyable
+      onPeek={
+        onPeek && projectId
+          ? () => onPeek({ kind: "binding", projectId, bindingId: binding.binding_id })
+          : undefined
+      }
+    />
+  );
 }

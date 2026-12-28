@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { FactView, FactsView, InboxItem, LuWuClient, TaskView, TerminalSessionView } from "../api/client";
@@ -10,13 +10,21 @@ import { TaskDetailPage } from "./tasks/TaskDetailPage";
 // 真实 task_id，而不是 session_id，也不能从别的任务的绑定借一个任务来过页。
 // xterm 需要 canvas 与布局，jsdom 里没有，因此与 pages.test.tsx 一样用替身。
 
+// #54：观察终端组件有没有被卸载（dispose 计数）。替身的行为不变，只是多记一笔。
+const dockXtermSpy = vi.hoisted(() => ({ created: 0, disposed: 0 }));
+
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
+    constructor() {
+      dockXtermSpy.created += 1;
+    }
     loadAddon(): void {}
     open(): void {}
     reset(): void {}
     write(): void {}
-    dispose(): void {}
+    dispose(): void {
+      dockXtermSpy.disposed += 1;
+    }
     onData(): { dispose: () => void } {
       return { dispose: () => undefined };
     }
@@ -367,5 +375,61 @@ describe("任务详情未传 sessionId 时的自动发现边界", () => {
     expect(screen.queryByText("本任务的合法终端")).toBeNull();
     expect(screen.queryByText("四类状态")).toBeNull();
     expect(screen.queryByRole("group", { name: "本任务的终端会话" })).toBeNull();
+  });
+});
+
+// 以下为 #54 追加：常驻终端停靠栏在任务详情里不断连，且沿用同一条绑定隔离边界。
+describe("常驻终端停靠栏在任务详情里不断连（#54）", () => {
+  it("切到「分工与验收」与切换停靠形态都不卸载终端：dispose 不增、票据只取一次", async () => {
+    dockXtermSpy.created = 0;
+    dockXtermSpy.disposed = 0;
+    const { client } = detailClient(sessionView("中文任务终端", "task-9"));
+    const terminalTicket = (client as unknown as { terminalTicket: ReturnType<typeof vi.fn> }).terminalTicket;
+    const { container } = render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+
+    await waitFor(() => expect(screen.getByLabelText("终端")).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("group", { name: "终端停靠位置" })).toBeTruthy());
+    await waitFor(() => expect(terminalTicket).toHaveBeenCalledTimes(1));
+    expect(dockXtermSpy.created).toBe(1);
+
+    // 切到「分工与验收」：终端停靠栏留在页面上，内嵌工作台不再重复挂第二个停靠栏。
+    fireEvent.click(screen.getByRole("button", { name: "分工与验收" }));
+    expect(await screen.findByLabelText("任务 跨模块任务")).toBeTruthy();
+    expect(screen.getAllByLabelText("终端")).toHaveLength(1);
+    expect(screen.getByText("四类状态")).toBeTruthy();
+    expect(dockXtermSpy.disposed).toBe(0);
+    expect(dockXtermSpy.created).toBe(1);
+    expect(terminalTicket).toHaveBeenCalledTimes(1);
+
+    // 停靠形态切换（右侧分屏 / 折叠终端）只换外层类名，不卸载终端。
+    const modeGroup = screen.getByRole("group", { name: "终端停靠位置" });
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "右侧分屏" }));
+    expect((container.querySelector(".workbench-with-dock") as HTMLElement).className).toContain(
+      "workbench-with-dock--right",
+    );
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "折叠终端" }));
+    expect((container.querySelector(".terminal-dock") as HTMLElement).className).toContain(
+      "terminal-dock--minimized",
+    );
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(dockXtermSpy.disposed).toBe(0);
+    expect(dockXtermSpy.created).toBe(1);
+    expect(terminalTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it("未绑定 / 绑定不符的显式会话不出现停靠栏工具条，也不挂载终端", async () => {
+    dockXtermSpy.created = 0;
+    dockXtermSpy.disposed = 0;
+    const { client, getTerminalSession } = detailClient(sessionView("还没绑定的终端"));
+    const terminalTicket = (client as unknown as { terminalTicket: ReturnType<typeof vi.fn> }).terminalTicket;
+    render(<TaskDetailPage client={client} taskId="task-9" sessionId="ses-a" />);
+
+    await waitFor(() => expect(screen.getByText("跨模块任务")).toBeTruthy());
+    await waitFor(() => expect(getTerminalSession).toHaveBeenCalledWith("ses-a"));
+    expect(screen.queryByRole("group", { name: "终端停靠位置" })).toBeNull();
+    expect(screen.getByText("这个任务还没有终端会话")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "本任务的终端会话" })).toBeNull();
+    expect(terminalTicket).not.toHaveBeenCalled();
+    expect(dockXtermSpy.created).toBe(0);
   });
 });
