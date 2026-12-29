@@ -631,3 +631,120 @@ describe("盲审修复（二）#72：节点表单的脏守卫与 region 角色",
     expect(result.getAttribute("role")).toBe("region");
   });
 });
+
+describe("节点页生命周期操作闭环（#83）", () => {
+  it("默认只调 listNodes() 不带参；「显示已归档」打开后才带 true 并给归档节点加徽标", async () => {
+    const archivedNode = node({
+      id: "node-2",
+      display_name: "归档机",
+      archived_at: 1700000000000,
+      endpoints: [{ id: "ep-2", connection_ref: "tcp://10.0.0.9:7000", state: "verified", revision: 1 }],
+    });
+    const listNodes = vi.fn(async (includeArchived?: boolean) =>
+      includeArchived ? [node(), archivedNode] : [node()],
+    );
+    const client = makeClient({ listNodes });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    // 默认关闭：首屏只调 listNodes()，不带任何参数，归档节点不显示。
+    expect(listNodes.mock.calls[0]).toEqual([]);
+    expect(screen.queryByText("归档机")).toBeNull();
+    const toggle = screen.getByRole("button", { name: "显示已归档" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(listNodes).toHaveBeenCalledWith(true));
+    const archivedRow = (await screen.findByText("归档机")).closest("li");
+    if (!archivedRow) throw new Error("缺少归档节点行");
+    expect(archivedRow.textContent).toContain("已归档");
+    expect(screen.getByRole("button", { name: "显示已归档" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("移除节点要二次确认并带修订调 removeNode，确认后刷新节点列表", async () => {
+    const removeNode = vi.fn(async () => ({ mode: "archived", node_id: "node-1", node: node({ archived_at: 1 }) }));
+    const listNodes = vi.fn(async () => [node()]);
+    const client = makeClient({ removeNode, listNodes });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除节点" }));
+    const dialog = screen.getByRole("dialog", { name: "移除节点" });
+    expect(dialog.textContent).toContain("未产生观测快照或作业记录的节点将直接彻底删除");
+    expect(dialog.textContent).toContain("不会删除节点磁盘上的任何文件");
+
+    // 取消不发请求。
+    fireEvent.click(within(dialog).getByRole("button", { name: "先不移除" }));
+    expect(removeNode).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除节点" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "移除节点" })).getByRole("button", { name: "确认移除" }));
+    await waitFor(() => expect(removeNode).toHaveBeenCalledWith("node-1", 2));
+    await waitFor(() => expect(listNodes.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // 归档结果如实回显：已有历史记录 → 归档收起，不是彻底删除。
+    expect(await screen.findByText(/已转为归档收起/)).toBeTruthy();
+  });
+
+  it("已归档节点详情给「恢复节点」而不是「移除节点」，点击调 restoreNode 并刷新", async () => {
+    const archived = node({ archived_at: 1700000000000 });
+    const restoreNode = vi.fn(async () => node({ revision: 3, archived_at: null }));
+    const listNodes = vi.fn(async () => [archived]);
+    const client = makeClient({ restoreNode, listNodes });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    expect(screen.queryByRole("button", { name: "移除节点" })).toBeNull();
+    const restore = screen.getByRole("button", { name: "恢复节点" });
+    fireEvent.click(restore);
+    await waitFor(() => expect(restoreNode).toHaveBeenCalledWith("node-1", 2));
+    await waitFor(() => expect(listNodes.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("节点有多个端点时可移除多余端点（二次确认），只有一个端点时不出现移除入口", async () => {
+    const multi = node({
+      endpoints: [
+        { id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "verified", revision: 1 },
+        { id: "ep-2", connection_ref: "tcp://10.0.0.2:7000", state: "pending", revision: 1 },
+      ],
+    });
+    const deleteNodeEndpoint = vi.fn(async () =>
+      node({ endpoints: [{ id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "verified", revision: 1 }] }),
+    );
+    const client = makeClient({
+      listNodes: vi.fn(async () => [multi]),
+      deleteNodeEndpoint,
+    });
+    const { unmount } = render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除端点 tcp://10.0.0.2:7000" }));
+    const dialog = screen.getByRole("dialog", { name: "移除端点" });
+    expect(dialog.textContent).toContain("tcp://10.0.0.2:7000");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+    await waitFor(() => expect(deleteNodeEndpoint).toHaveBeenCalledWith("node-1", "ep-2"));
+    // 确认操作完成后列表刷新（刷新后该节点只剩一个端点）。
+    await waitFor(() => expect(client.listNodes).toHaveBeenCalledTimes(2));
+    unmount();
+
+    // 只有一个端点时不出现移除入口（默认替身节点只有一个端点）。
+    const single = makeClient({
+      deleteNodeEndpoint: vi.fn(async () => node()),
+    });
+    render(<NodesPage client={single} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    expect(screen.queryByRole("button", { name: /移除端点/ })).toBeNull();
+  });
+
+  it("客户端没有 removeNode / restoreNode 时不出现对应入口（老替身保持原样）", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    expect(screen.queryByRole("button", { name: "移除节点" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "恢复节点" })).toBeNull();
+  });
+});

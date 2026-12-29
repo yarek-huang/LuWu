@@ -35,6 +35,7 @@ import type { PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
   CheckField,
+  ConfirmDialog,
   CopyButton,
   Drawer,
   EntityChip,
@@ -58,6 +59,8 @@ export type AssignmentPanelProps = {
   bindings: BindingView[];
   /** 本任务的其他分工：给「分工前置条件」上游下拉提供候选。 */
   siblingAssignments?: { id: string; goal?: string; required?: boolean }[];
+  /** 所属任务的状态：已归档的任务不允许再移除分工（#83）。 */
+  taskState?: string;
   /** 写动作成功后通知外层刷新任务（修订会变）。 */
   onChanged: () => Promise<void>;
   /** 点击 Bot / 绑定 / 节点芯片时就地滑出速览抽屉。 */
@@ -345,7 +348,7 @@ function mergeDeliveries(
 }
 
 export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
-  const { client, assignmentId, bots, repositories, bindings, siblingAssignments, onChanged, onPeek } = props;
+  const { client, assignmentId, bots, repositories, bindings, siblingAssignments, taskState, onChanged, onPeek } = props;
   const [assignment, setAssignment] = useState<AssignmentView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ReadinessView | null>(null);
@@ -367,6 +370,9 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const [slotReleased, setSlotReleased] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  // 移除分工（#83）：确认后退役这条分工，历史执行记录保留可查。
+  const [retireOpen, setRetireOpen] = useState(false);
+  const retireAction = useAction();
   const [editForm, setEditForm] = useState<{
     botId: string;
     bindingId: string;
@@ -443,6 +449,13 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const show = (key: Step) => expanded || step === key;
   const runs: AssignmentRunSummaryView[] = Array.isArray(assignment?.runs) ? assignment?.runs ?? [] : [];
   const canEditAssignment = typeof client.updateAssignment === "function";
+  // 移除分工：任务未归档、分工没有活跃运行、且客户端实现了 retireAssignment 时才给入口（#83）。
+  const hasActiveRun = runs.some((item) => item.active) || run?.active === true;
+  const canRetireAssignment =
+    typeof client.retireAssignment === "function" &&
+    taskState !== "archived" &&
+    assignment !== null &&
+    !hasActiveRun;
   const canReleaseBotSlot = typeof client.releaseBotSlot === "function";
   const runIsIsolated = run?.isolated === true || isolation !== null;
   const slotAlreadyReleased = slotReleased || isolation?.bot_slot_released === true || Boolean(run?.bot_slot_release);
@@ -476,6 +489,18 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
   const editDirty =
     editBaseline !== null && JSON.stringify(editForm) !== JSON.stringify(editBaseline);
+
+  /** 确认移除分工：只发一次退役请求，成功后刷新这条分工与所属任务。 */
+  const submitRetire = () => {
+    const current = assignment;
+    if (!current || retireAction.busy) return;
+    void retireAction.run(async () => {
+      await client.retireAssignment(current.id, current.revision);
+      setRetireOpen(false);
+      await refreshAssignment();
+      await onChanged();
+    });
+  };
 
   /** 生成 / 重新生成预检：顶部按钮、过期提示与可行动阻塞共用同一段逻辑。 */
   const generatePreflight = useCallback(async () => {
@@ -645,6 +670,18 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             onClick={openEditAssignment}
           >
             编辑分工
+          </button>
+        )}
+        {canRetireAssignment && (
+          <button
+            type="button"
+            className="button button--sm button--danger"
+            onClick={() => {
+              retireAction.clear();
+              setRetireOpen(true);
+            }}
+          >
+            移除分工
           </button>
         )}
       </div>
@@ -1646,6 +1683,24 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           </div>
         </form>
       </Drawer>
+
+      <ConfirmDialog
+        open={retireOpen}
+        danger
+        title="移除分工"
+        description="移除后这条分工从当前任务的分工列表退役，历史执行记录保留可查；不会停止远端进程，也不会清理任何现场。"
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={retireAction.busy}
+        onCancel={() => {
+          if (retireAction.busy) return;
+          setRetireOpen(false);
+          retireAction.clear();
+        }}
+        onConfirm={submitRetire}
+      >
+        <Alert message={retireAction.error} />
+      </ConfirmDialog>
     </div>
   );
 }

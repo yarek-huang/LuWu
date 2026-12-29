@@ -434,8 +434,8 @@ export function CredentialPicker(props: CredentialPickerProps): JSX.Element {
   );
 }
 
-/** NewSSHKeyDialog 在托管目录生成一把新 SSH 钥匙；成功后自动选中并关闭。 */
-function NewSSHKeyDialog(props: {
+/** NewSSHKeyDialog 在托管目录生成一把新 SSH 钥匙；成功后自动选中并关闭（管理抽屉复用）。 */
+export function NewSSHKeyDialog(props: {
   client: LuWuClient;
   existingNames: string[];
   onClose: () => void;
@@ -503,8 +503,8 @@ function NewSSHKeyDialog(props: {
   );
 }
 
-/** SaveTokenDialog 保存一条 HTTPS 令牌引用：令牌正文只写不回显。 */
-function SaveTokenDialog(props: {
+/** SaveTokenDialog 保存一条 HTTPS 令牌引用：令牌正文只写不回显（管理抽屉复用）。 */
+export function SaveTokenDialog(props: {
   client: LuWuClient;
   existingNames: string[];
   onClose: () => void;

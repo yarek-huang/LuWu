@@ -172,10 +172,13 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [cancelReason, setCancelReason] = useState("");
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelled, setCancelled] = useState<TaskCancelView | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const loadRef = useRef(0);
   const createAssignment = useAction();
   const cancelAction = useAction();
   const editTaskAction = useAction();
+  const archiveAction = useAction();
+  const restoreTaskAction = useAction();
 
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
@@ -316,6 +319,28 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const canCreateBinding = typeof client.createBinding === "function";
   const canEditTask =
     typeof client.updateTask === "function" && task.state !== "accepted" && task.state !== "archived";
+  const archivedTask = task.state === "archived";
+  // 归档任务：只在客户端实现了 archiveTask、任务尚未归档、且没有活跃执行时给出入口（#83）。
+  const canArchiveTask =
+    typeof client.archiveTask === "function" && !archivedTask && (task.active_run_count ?? 0) === 0;
+  const canRestoreTask = typeof client.restoreTask === "function" && archivedTask;
+
+  const submitRestoreTask = () => {
+    if (restoreTaskAction.busy) return;
+    void restoreTaskAction.run(async () => {
+      await client.restoreTask(task.id, task.revision);
+      await refresh();
+    });
+  };
+
+  const submitArchiveTask = () => {
+    if (archiveAction.busy) return;
+    void archiveAction.run(async () => {
+      await client.archiveTask(task.id, task.revision);
+      setConfirmArchive(false);
+      await refresh();
+    });
+  };
 
   const panel = (
     <div className="panel" role="region" aria-label={`任务 ${task.title}`}>
@@ -350,6 +375,16 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           <p className="task__goal">{task.goal}</p>
         </div>
         <div className="row__actions">
+          {canRestoreTask && (
+            <button
+              type="button"
+              className="button button--primary"
+              disabled={restoreTaskAction.busy}
+              onClick={() => void submitRestoreTask()}
+            >
+              恢复任务（取消归档）
+            </button>
+          )}
           {props.onOpenDetail && (
             <button type="button" className="button button--quiet" onClick={() => props.onOpenDetail?.(task.id)}>
               打开任务详情与终端
@@ -363,6 +398,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           ["项目", <EntityChip kind="project" id={task.project_id} copyable />],
         ]}
       />
+      <Alert message={restoreTaskAction.error} />
 
       <div className="form-row" style={{ marginTop: 12, alignItems: "center" }}>
         <SegmentedTabs<WorkbenchTab>
@@ -412,6 +448,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                       repositories={repositories}
                       bindings={bindings}
                       siblingAssignments={task.assignments}
+                      taskState={task.state}
                       onChanged={refresh}
                       onPeek={setPeekTarget}
                     />
@@ -607,6 +644,56 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       {/* ------------------------------------------------------ 风险操作 */}
       {tab === "cancel" && (
         <section className="section" aria-label="取消任务">
+          {typeof client.archiveTask === "function" && !archivedTask && (
+            <section className="section" aria-label="归档任务">
+              <h4 className="section__title">归档任务（从列表收起，历史保留）</h4>
+              <p className="label section__note">
+                归档后任务从任务列表的「全部」视图收起，可在「已归档」筛选里找回并恢复；不会删除现场文件或历史记录。
+              </p>
+              {canArchiveTask ? (
+                <div className="form-row">
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={archiveAction.busy}
+                    onClick={() => {
+                      archiveAction.clear();
+                      setConfirmArchive(true);
+                    }}
+                  >
+                    归档任务
+                  </button>
+                </div>
+              ) : (
+                <p className="label">任务还有活跃执行：先结束或核对运行后才能归档。</p>
+              )}
+              <Alert message={archiveAction.error} />
+            </section>
+          )}
+
+          {archivedTask && typeof client.restoreTask === "function" && (
+            <p className="label section__note">
+              这个任务已归档：可在工作台头部点「恢复任务（取消归档）」重新启用。
+            </p>
+          )}
+
+          <ConfirmDialog
+            open={confirmArchive}
+            title="归档任务"
+            description="归档后任务从任务列表的「全部」视图收起，历史记录与验收快照保留可查，不会删除任何现场文件；之后可在「已归档」筛选里找回并恢复。"
+            confirmLabel="确认归档"
+            cancelLabel="先不归档"
+            busy={archiveAction.busy}
+            onCancel={() => {
+              if (archiveAction.busy) return;
+              setConfirmArchive(false);
+              archiveAction.clear();
+            }}
+            onConfirm={submitArchiveTask}
+          >
+            <Alert message={archiveAction.error} />
+          </ConfirmDialog>
+
           <div className="danger-zone">
             <h4 className="danger-zone__title">取消任务（不会释放或清理现场）</h4>
             <p className="label section__note">

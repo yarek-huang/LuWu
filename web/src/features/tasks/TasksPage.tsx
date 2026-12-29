@@ -55,6 +55,7 @@ const STATE_FILTERS: { value: string; label: string }[] = [
   { value: "accepted", label: "已验收" },
   { value: "rejected", label: "已打回" },
   { value: "cancelled", label: "已取消" },
+  { value: "archived", label: "已归档" },
 ];
 
 type SituationFilter = "" | "blocked" | "running" | "review";
@@ -263,9 +264,17 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     }
   };
 
-  const visibleTasks = (tasks ?? []).filter(
-    (task) => (!stateFilter || task.state === stateFilter) && matchesSituation(task),
-  );
+  // 「全部」视图自动收起已归档任务（历史保留，可在状态筛选选「已归档」找回）；
+  // 选中具体状态（含「已归档」）时按状态精确筛选（#83）。
+  const archivedCount = (tasks ?? []).filter((task) => task.state === "archived").length;
+  const visibleTasks = (tasks ?? []).filter((task) => {
+    if (stateFilter !== "") {
+      if (task.state !== stateFilter) return false;
+    } else if (task.state === "archived") {
+      return false;
+    }
+    return matchesSituation(task);
+  });
   const hasProjects = projects !== null && projects.length > 0;
 
   return (
@@ -389,8 +398,17 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                 </div>
               )}
 
-              {tasks !== null && tasks.length > 0 && visibleTasks.length === 0 && (
-                <p className="label">没有符合当前筛选的任务。</p>
+              {tasks !== null &&
+                tasks.length > 0 &&
+                visibleTasks.length === 0 &&
+                !(stateFilter === "" && archivedCount > 0) && (
+                  <p className="label">没有符合当前筛选的任务。</p>
+                )}
+
+              {tasks !== null && stateFilter === "" && archivedCount > 0 && (
+                <p className="label" role="note">
+                  另有 {archivedCount} 个已归档任务已收起：在状态筛选里选「已归档」可查看并恢复。
+                </p>
               )}
 
               {tasks !== null && tasks.length > 0 && visibleTasks.length > 0 && (

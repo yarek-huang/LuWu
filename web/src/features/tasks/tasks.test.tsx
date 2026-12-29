@@ -2602,3 +2602,140 @@ describe("盲审修复（二）#72：任务列表空态文案", () => {
     expect(screen.getByText("没有符合当前筛选的任务。")).toBeTruthy();
   });
 });
+
+describe("任务归档与分工移除闭环（#83）", () => {
+  it("「全部」视图默认收起已归档任务，状态筛选选「已归档」即可查看", async () => {
+    const client = makeClient({
+      listTasks: vi.fn(async () => [
+        task(),
+        task({ id: "task-2", title: "已经归档的任务", state: "archived" }),
+      ]),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    expect(screen.queryByText("已经归档的任务")).toBeNull();
+    expect(screen.getByText(/另有 1 个已归档任务已收起/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "archived" } });
+    await waitFor(() => expect(screen.getByText("已经归档的任务")).toBeTruthy());
+    expect(screen.queryByText("把派发做成人工确认")).toBeNull();
+    expect(screen.queryByText(/另有 1 个已归档任务已收起/)).toBeNull();
+  });
+
+  it("工作台风险操作区可归档任务：要二次确认，带修订调 archiveTask", async () => {
+    const archiveTask = vi.fn(async () => task({ state: "archived", revision: 4 }));
+    const getTask = vi.fn(async () => task());
+    const client = makeClient({ archiveTask, getTask });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "任务风险操作（取消任务）" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "归档任务" }));
+    const dialog = screen.getByRole("dialog", { name: "归档任务" });
+    expect(dialog.textContent).toContain("从任务列表的「全部」视图收起");
+
+    // 先取消：不发请求。
+    fireEvent.click(within(dialog).getByRole("button", { name: "先不归档" }));
+    expect(archiveTask).not.toHaveBeenCalled();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "归档任务" }));
+    fireEvent.click(
+      within(screen.getByRole("dialog", { name: "归档任务" })).getByRole("button", { name: "确认归档" }),
+    );
+    await waitFor(() => expect(archiveTask).toHaveBeenCalledWith("task-1", 3));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("还有活跃执行的任务不提供「归档任务」入口", async () => {
+    const client = makeClient({
+      getTask: vi.fn(async () => task({ active_run_count: 2 })),
+      archiveTask: vi.fn(async () => task()),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+    fireEvent.click(within(panel).getByRole("button", { name: "任务风险操作（取消任务）" }));
+
+    expect(within(panel).queryByRole("button", { name: "归档任务" })).toBeNull();
+    expect(within(panel).getByText(/任务还有活跃执行/)).toBeTruthy();
+  });
+
+  it("已归档任务在工作台醒目展示「恢复任务（取消归档）」，点击调 restoreTask 并刷新", async () => {
+    const restoreTask = vi.fn(async () => task({ state: "draft", revision: 8 }));
+    const getTask = vi.fn(async () => task({ state: "archived", revision: 7 }));
+    const client = makeClient({ getTask, restoreTask });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    const restore = await within(panel).findByRole("button", { name: "恢复任务（取消归档）" });
+    fireEvent.click(restore);
+    await waitFor(() => expect(restoreTask).toHaveBeenCalledWith("task-1", 7));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("分工可「移除分工」：二次确认后带修订调 retireAssignment 并刷新工作台", async () => {
+    const retireAssignment = vi.fn(async () => ({ retired: true, assignment_id: "asg-1" }));
+    const getAssignment = vi.fn(async () => assignment({ runs: [] }));
+    const getTask = vi.fn(async () => task());
+    const client = makeClient({ retireAssignment, getAssignment, getTask });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+    const region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+
+    const remove = await within(region).findByRole("button", { name: "移除分工" });
+    fireEvent.click(remove);
+    const dialog = screen.getByRole("dialog", { name: "移除分工" });
+    expect(dialog.textContent).toContain("历史执行记录保留可查");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+    await waitFor(() => expect(retireAssignment).toHaveBeenCalledWith("asg-1", 2));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("分工有活跃运行或任务已归档时不提供「移除分工」入口", async () => {
+    const activeRuns = [
+      {
+        run_id: "run-1",
+        attempt_no: 1,
+        active: true,
+        phase: "running",
+        isolated: false,
+        bot_slot_released: false,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ];
+    const retireAssignment = vi.fn(async () => ({ retired: true, assignment_id: "asg-1" }));
+    const activeClient = makeClient({
+      retireAssignment,
+      getAssignment: vi.fn(async () => assignment({ runs: activeRuns })),
+    });
+    const first = render(<TasksPage client={activeClient} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    let panel = await openWorkbench();
+    let region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+    await within(region).findByText("实现工作台");
+    expect(within(region).queryByRole("button", { name: "移除分工" })).toBeNull();
+    first.unmount();
+
+    // 已归档任务同样不给移除分工入口（要在「已归档」筛选里才看得到它）。
+    const archivedClient = makeClient({
+      retireAssignment,
+      listTasks: vi.fn(async () => [task({ state: "archived" })]),
+      getTask: vi.fn(async () => task({ state: "archived" })),
+      getAssignment: vi.fn(async () => assignment({ runs: [] })),
+    });
+    render(<TasksPage client={archivedClient} />);
+    // 「全部」视图里已归档任务被收起，先切到「已归档」筛选。
+    await waitFor(() => expect(screen.getByText(/另有 1 个已归档任务已收起/)).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "archived" } });
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    panel = await openWorkbench();
+    region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+    await within(region).findByText("实现工作台");
+    expect(within(region).queryByRole("button", { name: "移除分工" })).toBeNull();
+  });
+});

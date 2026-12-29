@@ -22,13 +22,16 @@ import type {
   ManagedNodeScanResult,
   ManagedNodesView,
   NodeCheckResult,
+  NodeEndpointView,
   NodeView,
   ProvisionJobView,
 } from "../../api/client";
 import { CredentialPicker } from "../credentials/CredentialPicker";
+import { CredentialsManagerDrawer } from "../credentials/CredentialsManagerDrawer";
 import {
   Alert,
   CheckField,
+  ConfirmDialog,
   CopyButton,
   Drawer,
   Facts,
@@ -57,6 +60,7 @@ import {
   IconAlertTriangle,
   IconCheck,
   IconEye,
+  IconKey,
   IconPlus,
   IconServer,
   IconShieldWarning,
@@ -262,16 +266,19 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   // 手工登记的旧流程一行都不变。
   const [managed, setManaged] = useState<ManagedNodesView | null>(null);
   const [managedOpen, setManagedOpen] = useState<ManagedOpenTarget | null>(null);
+  // 已归档节点默认收起：默认路径只调 listNodes() 不带参，与既有列表契约一致（#83）。
+  const [showArchived, setShowArchived] = useState(false);
+  const [managerOpen, setManagerOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      const list = await client.listNodes();
+      const list = showArchived ? await client.listNodes(true) : await client.listNodes();
       setNodes(list);
       setLoadError(null);
     } catch (err) {
       setLoadError(describeError(err));
     }
-  }, [client]);
+  }, [client, showArchived]);
 
   const loadManaged = useCallback(async () => {
     if (!hasClientMethod(client, "getManagedNodes")) return;
@@ -396,6 +403,12 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
               style={{ width: 220 }}
             />
           )}
+          {managedEnabled && hasClientMethod(client, "getManagedCredentials") && (
+            <button type="button" className="button" onClick={() => setManagerOpen(true)}>
+              <IconKey size={14} />
+              钥匙与主机信任
+            </button>
+          )}
           {managedEnabled && (
             <button type="button" className="button" onClick={() => openManaged({})}>
               <IconServer size={14} />
@@ -448,6 +461,20 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
         </div>
       )}
 
+      {nodes !== null && nodes.length > 0 && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+          <button
+            type="button"
+            className={`button button--sm${showArchived ? " button--primary" : ""}`}
+            aria-pressed={showArchived}
+            onClick={() => setShowArchived((value) => !value)}
+          >
+            显示已归档
+          </button>
+          {showArchived && <span className="label">已一并列出归档节点（行内带「已归档」徽标，可在详情里恢复）。</span>}
+        </div>
+      )}
+
       {visible.length > 0 && (
         <div className="master-detail">
           <ul className="rows master-detail__list" aria-label="节点列表">
@@ -467,6 +494,7 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
                       <IconServer size={14} />
                       <span className="row__title">{node.display_name}</span>
                       {identityBadge(node.identity_state)}
+                      {node.archived_at != null && <span className="badge">已归档</span>}
                       <span className="badge">修订 {node.revision}</span>
                     </div>
                     <p className="label mono row__id">{node.id}</p>
@@ -598,6 +626,13 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
           onChanged={refreshAll}
         />
       )}
+
+      <CredentialsManagerDrawer
+        client={client}
+        open={managerOpen}
+        onClose={() => setManagerOpen(false)}
+        onChanged={refreshAll}
+      />
     </section>
   );
 }
@@ -627,7 +662,38 @@ function NodeDetail(props: {
   const [editName, setEditName] = useState(node.display_name);
   const [editRoot, setEditRoot] = useState(node.allowed_root);
   const edit = useAction();
-  const canEditNode = hasClientMethod(client, "updateNode");
+  const archived = node.archived_at != null;
+  const canEditNode = hasClientMethod(client, "updateNode") && !archived;
+  // 移除 / 恢复节点：客户端实现了对应方法才出现；归档节点给「恢复节点」。
+  const canRemoveNode = hasClientMethod(client, "removeNode") && !archived;
+  const canRestoreNode = hasClientMethod(client, "restoreNode") && archived;
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removedNotice, setRemovedNotice] = useState<string | null>(null);
+  const removeAction = useAction();
+  const restoreAction = useAction();
+
+  const submitRemoveNode = () => {
+    if (removeAction.busy) return;
+    void removeAction.run(async () => {
+      const result = await client.removeNode(node.id, node.revision);
+      setConfirmRemove(false);
+      setRemovedNotice(
+        result.mode === "deleted"
+          ? "节点没有历史记录，已彻底删除。"
+          : "节点已有历史记录，已转为归档收起；节点磁盘上的任何文件都没有被删除。",
+      );
+      await onChanged();
+    });
+  };
+
+  const submitRestoreNode = () => {
+    if (restoreAction.busy) return;
+    void restoreAction.run(async () => {
+      await client.restoreNode(node.id, node.revision);
+      setRemovedNotice(null);
+      await onChanged();
+    });
+  };
 
   const openEdit = () => {
     edit.clear();
@@ -697,17 +763,42 @@ function NodeDetail(props: {
           </h3>
           <div className="row__headline" style={{ marginTop: 6 }}>
             {identityBadge(node.identity_state)}
+            {archived && <span className="badge">已归档</span>}
             <span className="badge">修订 {node.revision}</span>
           </div>
         </div>
-        {canEditNode && (
-          <div className="row__actions">
+        <div className="row__actions">
+          {canEditNode && (
             <button type="button" className="button button--sm" onClick={openEdit}>
               编辑节点
             </button>
-          </div>
-        )}
+          )}
+          {canRemoveNode && (
+            <button
+              type="button"
+              className="button button--sm button--danger"
+              onClick={() => {
+                removeAction.clear();
+                setConfirmRemove(true);
+              }}
+            >
+              移除节点
+            </button>
+          )}
+          {canRestoreNode && (
+            <button
+              type="button"
+              className="button button--sm button--primary"
+              disabled={restoreAction.busy}
+              onClick={() => void submitRestoreNode()}
+            >
+              恢复节点
+            </button>
+          )}
+        </div>
       </div>
+      <Alert message={removedNotice} />
+      <Alert message={restoreAction.error} />
       <Facts
         rows={[
           ["节点 ID", <CopyableValue value={node.id} label="复制节点 ID" />],
@@ -814,6 +905,24 @@ function NodeDetail(props: {
           <Alert message={edit.error} />
         </ModalDialog>
       )}
+
+      <ConfirmDialog
+        open={confirmRemove}
+        danger
+        title="移除节点"
+        description="未产生观测快照或作业记录的节点将直接彻底删除；已有历史记录的节点将转为归档收起，不会删除节点磁盘上的任何文件。"
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={removeAction.busy}
+        onCancel={() => {
+          if (removeAction.busy) return;
+          setConfirmRemove(false);
+          removeAction.clear();
+        }}
+        onConfirm={submitRemoveNode}
+      >
+        <Alert message={removeAction.error} />
+      </ConfirmDialog>
     </>
   );
 }
@@ -827,6 +936,10 @@ function EndpointSection(props: {
   const [open, setOpen] = useState(false);
   const [endpointRef, setEndpointRef] = useState("");
   const addEndpoint = useAction();
+  // 移除端点：只在至少还有一个别的入口、且客户端实现了 deleteNodeEndpoint 时才出现（#83）。
+  const canRemoveEndpoint = hasClientMethod(client, "deleteNodeEndpoint") && node.endpoints.length > 1;
+  const [removingEndpoint, setRemovingEndpoint] = useState<NodeEndpointView | null>(null);
+  const removeEndpoint = useAction();
 
   const openDialog = () => {
     addEndpoint.clear();
@@ -850,6 +963,15 @@ function EndpointSection(props: {
       setOpen(false);
       addEndpoint.clear();
     }
+  };
+  const submitRemove = () => {
+    const target = removingEndpoint;
+    if (!target || removeEndpoint.busy) return;
+    void removeEndpoint.run(async () => {
+      await client.deleteNodeEndpoint(node.id, target.id);
+      setRemovingEndpoint(null);
+      await onChanged();
+    });
   };
 
   return (
@@ -899,10 +1021,43 @@ function EndpointSection(props: {
                   ]}
                 />
               </div>
+              {canRemoveEndpoint && (
+                <div className="row__actions">
+                  <button
+                    type="button"
+                    className="button button--sm button--danger"
+                    aria-label={`移除端点 ${ep.connection_ref}`}
+                    onClick={() => {
+                      removeEndpoint.clear();
+                      setRemovingEndpoint(ep);
+                    }}
+                  >
+                    移除端点
+                  </button>
+                </div>
+              )}
             </li>
           ))}
         </ul>
       )}
+
+      <ConfirmDialog
+        open={removingEndpoint !== null}
+        danger
+        title="移除端点"
+        description={`移除端点「${removingEndpoint?.connection_ref ?? ""}」后，这个连接地址不再指向该节点，也不会再被检查或派发使用。节点至少要保留一个入口。`}
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={removeEndpoint.busy}
+        onCancel={() => {
+          if (removeEndpoint.busy) return;
+          setRemovingEndpoint(null);
+          removeEndpoint.clear();
+        }}
+        onConfirm={submitRemove}
+      >
+        <Alert message={removeEndpoint.error} />
+      </ConfirmDialog>
 
       <ModalDialog
         open={open}
@@ -1281,6 +1436,32 @@ function ManagedAccessSection(props: {
   // 取消与重试只在这个客户端真有这两个方法时才给出按钮：缺失时不装作能取消。
   const canCancel = hasClientMethod(client, "cancelProvisionJob");
   const canRetry = hasClientMethod(client, "retryProvisionJob");
+  // 更换凭据：为已托管节点轮换 SSH 凭据引用（#83）；方法缺失时不出现入口。
+  const canUpdateCredential = hasClientMethod(client, "updateManagedNodeCredential");
+  const [credTarget, setCredTarget] = useState<ManagedNodeProfileView | null>(null);
+  const [credRef, setCredRef] = useState("");
+  const credAction = useAction();
+
+  const openCredDialog = (profile: ManagedNodeProfileView) => {
+    credAction.clear();
+    setCredRef(profile.credential_ref);
+    setCredTarget(profile);
+  };
+  const closeCredDialog = () => {
+    if (credAction.busy) return;
+    setCredTarget(null);
+    credAction.clear();
+  };
+  const submitCredential = () => {
+    const target = credTarget;
+    const ref = credRef.trim();
+    if (!target || ref === "" || credAction.busy) return;
+    void credAction.run(async () => {
+      await client.updateManagedNodeCredential(target.node_id, ref);
+      setCredTarget(null);
+      await onChanged();
+    });
+  };
 
   const runJobAction = async (jobId: string, run: () => Promise<ProvisionJobView>) => {
     setBusyJobId(jobId);
@@ -1345,6 +1526,15 @@ function ManagedAccessSection(props: {
                 />
               </div>
               <div className="row__actions">
+                {canUpdateCredential && (
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() => openCredDialog(profile)}
+                  >
+                    更换凭据
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button button--sm"
@@ -1400,6 +1590,47 @@ function ManagedAccessSection(props: {
       )}
 
       <Alert message={error} />
+
+      <ModalDialog
+        open={credTarget !== null}
+        title="更换凭据"
+        subtitle="只为这个已托管节点换一个 SSH 凭据引用；界面只发引用名，不读取也不发送任何私钥内容。"
+        onClose={closeCredDialog}
+        dirty={credTarget !== null && credRef !== credTarget.credential_ref}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeCredDialog}
+              disabled={credAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={submitCredential}
+              disabled={credAction.busy || credRef.trim() === ""}
+            >
+              保存凭据
+            </button>
+          </>
+        }
+      >
+        <CredentialPicker
+          client={client}
+          mode="ssh"
+          usageTarget="node"
+          label="凭据引用"
+          inputAriaLabel="凭据引用"
+          hint="选一把受管 SSH 钥匙，或填外部密钥名 / agent；不要粘贴私钥正文。"
+          value={credRef}
+          onChange={setCredRef}
+          disabled={credAction.busy}
+        />
+        <Alert message={credAction.error} />
+      </ModalDialog>
     </section>
   );
 }
