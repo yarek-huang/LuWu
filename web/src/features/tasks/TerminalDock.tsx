@@ -30,7 +30,7 @@ import {
 import type { BlockView, FactHistoryRecord, LuWuClient, TerminalSessionView } from "../../api/client";
 import { TerminalPane } from "../../terminal/TerminalPane";
 import { useBusinessEvents } from "../events/eventBus";
-import { FactsBlock, statusText, tickOf } from "../facts/FactsSummary";
+import { FactsBlock, FactsSummary, statusText, tickOf } from "../facts/FactsSummary";
 import { BlockResolveDialog, describeError, formatTime, useAction } from "../ui/controls";
 import { IconArrowsIn, IconArrowsOut, IconDockBottom, IconDockRight, IconMinimize } from "../ui/icons";
 
@@ -46,6 +46,28 @@ const BOTTOM_PX_MIN = 240;
 const BOTTOM_PX_MAX = 680;
 const BOTTOM_PX_DEFAULT = 380;
 const BOTTOM_PX_STEP = 24;
+
+// 分隔条的命中区（WCAG 2.2 · 2.5.8 最小 24×24）：视觉上仍是 10px 的细条（背景只画
+// 在 content-box），命中区用透明内边距扩到 24px，再用负外边距把版面占位收回 10px。
+const GUTTER_HIT_VERTICAL: CSSProperties = {
+  position: "relative",
+  width: 24,
+  padding: "0 7px",
+  marginLeft: -7,
+  marginRight: -7,
+  backgroundClip: "content-box",
+  justifySelf: "center",
+};
+
+const GUTTER_HIT_HORIZONTAL: CSSProperties = {
+  position: "relative",
+  height: 24,
+  padding: "7px 0",
+  marginTop: -7,
+  marginBottom: -7,
+  backgroundClip: "content-box",
+  alignSelf: "center",
+};
 
 function clampNumber(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -126,6 +148,8 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
   const [history, setHistory] = useState<FactHistoryRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<DockMode>("bottom");
+  // 专注全屏下状态与阻塞默认收起，点顶条「显示状态」才展开（不整块删掉，只是可呼出）。
+  const [showStatus, setShowStatus] = useState(false);
   const [resolveTarget, setResolveTarget] = useState<BlockView | null>(null);
   // 每次读取带一个序号：换了任务或会话之后，晚到的旧响应不许再写回来。
   const loadRef = useRef(0);
@@ -206,6 +230,7 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
   useEffect(() => {
     setResolveTarget(null);
     setMode("bottom");
+    setShowStatus(false);
     blockAction.clear();
     void refresh();
     return () => {
@@ -282,6 +307,7 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
       if (dock && dock.querySelector(".terminal--writable")) return;
       // 有模态层（如解除阻塞弹窗）开着时，Escape 先归模态层。
       if (typeof document !== "undefined" && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      setShowStatus(false);
       setMode("bottom");
     };
     document.addEventListener("keydown", onKeyDown);
@@ -398,13 +424,23 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
     [bottomPx, commitBottomPx],
   );
 
+  /** 切停靠形态：离开专注全屏就把状态面板收回，下次进入仍是收起的。 */
+  const chooseMode = useCallback((next: DockMode) => {
+    setMode(next);
+    if (next !== "focus") setShowStatus(false);
+  }, []);
+
   const minimized = mode === "minimized";
   const focused = mode === "focus";
-  // 折叠与专注只留终端本体：状态面板仍在 DOM 里（不卸载），只是不占画面。
-  const compact = minimized || focused;
+  // 折叠只藏状态详情（顶条改显紧凑的四格状态与待处理阻塞徽标）；专注全屏下
+  // 状态面板默认收起，由顶条「显示状态」按钮呼出。两种形态都不卸载终端。
+  const showStatusPanel = minimized ? false : focused ? showStatus : true;
 
   const pendingBlocks = (session?.blocks ?? []).filter((b) => b.pending);
   const resolvedBlocks = (session?.blocks ?? []).filter((b) => !b.pending);
+  // 折叠顶条的待处理阻塞数：以本会话重新读到的阻塞列表为准，列表还没到手时
+  // 退回会话视图里服务端给的 pending_blocks（不把「未知」说成 0）。
+  const pendingCount = Math.max(pendingBlocks.length, session?.pending_blocks ?? 0);
   const canMarkRead = typeof client.markBlockRead === "function";
   const canResolve = typeof client.resolveBlock === "function";
 
@@ -445,9 +481,26 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           aria-valuenow={rightPct}
           tabIndex={0}
           className="dock-gutter dock-gutter--vertical"
+          style={GUTTER_HIT_VERTICAL}
           onPointerDown={onPointerDownRight}
           onKeyDown={onKeyDownRight}
-        />
+        >
+          <DockGutterButtons
+            vertical
+            steps={[
+              {
+                text: "收窄",
+                ariaLabel: "收窄终端宽度（分隔条右移）",
+                onClick: () => commitRightPct(rightPct - RIGHT_PCT_STEP),
+              },
+              {
+                text: "放宽",
+                ariaLabel: "放宽终端宽度（分隔条左移）",
+                onClick: () => commitRightPct(rightPct + RIGHT_PCT_STEP),
+              },
+            ]}
+          />
+        </div>
       )}
 
       {session && mode === "bottom" && (
@@ -460,9 +513,25 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           aria-valuenow={bottomPx}
           tabIndex={0}
           className="dock-gutter dock-gutter--horizontal"
+          style={GUTTER_HIT_HORIZONTAL}
           onPointerDown={onPointerDownBottom}
           onKeyDown={onKeyDownBottom}
-        />
+        >
+          <DockGutterButtons
+            steps={[
+              {
+                text: "收窄",
+                ariaLabel: "收窄终端高度（分隔条下移）",
+                onClick: () => commitBottomPx(bottomPx - BOTTOM_PX_STEP),
+              },
+              {
+                text: "放宽",
+                ariaLabel: "放宽终端高度（分隔条上移）",
+                onClick: () => commitBottomPx(bottomPx + BOTTOM_PX_STEP),
+              },
+            ]}
+          />
+        </div>
       )}
 
       {session ? (
@@ -477,7 +546,7 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
                   className={`terminal__button${active ? " terminal__button--active" : ""}`}
                   aria-pressed={active}
                   title={item.label}
-                  onClick={() => setMode(item.key)}
+                  onClick={() => chooseMode(item.key)}
                 >
                   {item.icon}
                   <span>{item.label}</span>
@@ -488,14 +557,57 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
               <button
                 type="button"
                 className="terminal__button"
+                aria-expanded={showStatus}
+                title={showStatus ? "隐藏终端状态与阻塞" : "显示终端状态与阻塞"}
+                onClick={() => setShowStatus((value) => !value)}
+              >
+                <span>{showStatus ? "隐藏状态" : "显示状态"}</span>
+              </button>
+            )}
+            {focused && (
+              <button
+                type="button"
+                className="terminal__button"
                 title="退出停靠全屏"
-                onClick={() => setMode("bottom")}
+                onClick={() => chooseMode("bottom")}
               >
                 <IconArrowsIn size={13} />
                 <span>退出停靠全屏</span>
               </button>
             )}
           </div>
+
+          {minimized && (
+            <div
+              className="terminal-dock__summary"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "6px 10px",
+                padding: "6px 10px",
+                borderBottom: "1px solid var(--terminal-rule)",
+                background: "var(--terminal-bg)",
+                color: "var(--terminal-ink)",
+                fontSize: 12.5,
+              }}
+            >
+              <span
+                className={`tick tick--${processTick(session)}`}
+                aria-hidden="true"
+              />
+              <span>{session.display_name}</span>
+              <FactsSummary facts={session.facts} />
+              <span
+                className={`badge${pendingCount > 0 ? " badge--danger" : ""}`}
+                title={
+                  pendingCount > 0 ? `待处理阻塞 ${pendingCount} 条` : "没有待处理阻塞"
+                }
+              >
+                {pendingCount > 0 ? `待处理阻塞 ${pendingCount}` : "无待处理阻塞"}
+              </span>
+            </div>
+          )}
 
           {siblings.length > 1 && (
             <div className="chip-row" role="group" aria-label="本任务的终端会话" style={{ padding: "6px 10px" }}>
@@ -543,9 +655,8 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
             className="terminal-dock__status"
             aria-label="终端状态与阻塞"
             style={
-              compact
-                ? { display: "none" }
-                : {
+              showStatusPanel
+                ? {
                     display: "flex",
                     flexDirection: "column",
                     gap: 12,
@@ -553,7 +664,9 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
                     background: "var(--surface-card)",
                     color: "var(--text-primary)",
                     borderTop: "1px solid var(--terminal-rule)",
+                    ...(focused ? { maxHeight: "42vh", overflowY: "auto" } : null),
                   }
+                : { display: "none" }
             }
           >
             <section className="section" aria-label="四类状态">
@@ -697,6 +810,67 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           });
         }}
       />
+    </div>
+  );
+}
+
+type GutterStep = {
+  /** 可见文字；aria-label 必须原样包含它（WCAG 2.5.3 Label in Name）。 */
+  text: string;
+  /** 带方向的完整可访问名，例如「收窄终端宽度（分隔条右移）」。 */
+  ariaLabel: string;
+  onClick: () => void;
+};
+
+/**
+ * DockGutterButtons 给分隔条补一对「收窄 / 放宽」按钮：不靠拖拽、单指针点按就能
+ * 调整尺寸（WCAG 2.2 · 2.5.7 Dragging Movements），步进与键盘方向键完全一致。
+ * 按钮自己吃掉 pointerdown，免得按一下就被当成开始拖拽。
+ */
+function DockGutterButtons(props: { vertical?: boolean; steps: [GutterStep, GutterStep] }): JSX.Element {
+  return (
+    <div
+      style={{
+        position: "absolute",
+        inset: 0,
+        display: "flex",
+        flexDirection: props.vertical ? "column" : "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 4,
+        pointerEvents: "none",
+      }}
+    >
+      {props.steps.map((step) => (
+        <button
+          key={step.text}
+          type="button"
+          className="terminal__button terminal__button--view"
+          aria-label={step.ariaLabel}
+          title={step.ariaLabel}
+          style={{
+            pointerEvents: "auto",
+            boxSizing: "border-box",
+            width: 24,
+            height: 24,
+            minWidth: 24,
+            minHeight: 24,
+            padding: 0,
+            fontSize: 11,
+            lineHeight: 1,
+            color: "var(--text-primary)",
+            background: "var(--surface-card)",
+            borderColor: "var(--border-strong)",
+          }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            step.onClick();
+          }}
+        >
+          {step.text}
+        </button>
+      ))}
     </div>
   );
 }

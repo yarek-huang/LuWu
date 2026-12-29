@@ -14,12 +14,15 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import type { InboxItem, LuWuClient } from "../../api/client";
+import { useBusinessEvents } from "../events/eventBus";
 import { FactsSummary } from "../facts/FactsSummary";
 import {
   BlockResolveDialog,
   InfoTip,
+  describeError,
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
+  pushToast,
   type InfoContent,
 } from "../ui/controls";
 import { IconCheck, IconEye, IconTerminal } from "../ui/icons";
@@ -71,13 +74,14 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   // 按真实 task_id 过滤：只看某个任务的阻塞，或看全部未绑定任务之外的所有项。
   const [taskFilter, setTaskFilter] = useState<string>("");
-  const [cursor, setCursor] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // 正在解除的那一条：非空时打开解除阻塞模态框。
   const [resolving, setResolving] = useState<InboxItem | null>(null);
   // 右侧快处面板正在处理的那条阻塞；初始为 null，不自动展开，页面初始 DOM 保持原样。
   const [triageBlockId, setTriageBlockId] = useState<string | null>(null);
+  // j/k 选中后的读屏播报文本（只在有播报时挂 role=status，避免空状态区占位）。
+  const [announce, setAnnounce] = useState("");
   // 任务标题缓存：只用于把下拉选项写得更可读，读不到就退回只显示任务 ID。
   const [taskTitles, setTaskTitles] = useState<Record<string, string>>({});
   const requestedTaskIds = useRef<Set<string>>(new Set());
@@ -86,11 +90,10 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     try {
       const page = await client.inbox();
       setItems(page.items);
-      setCursor(page.cursor);
       setError(null);
       return page.items;
     } catch (err) {
-      setError(describe(err));
+      setError(describeError(err));
       return null;
     }
   }, [client]);
@@ -104,26 +107,11 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     if (items !== null) onPendingCount?.(items.length);
   }, [items, onPendingCount]);
 
-  // 业务事件有新增就刷新一次：只按服务端游标读增量，不猜。
-  useEffect(() => {
-    let stop = false;
-    const timer = window.setInterval(() => {
-      if (stop) return;
-      void client
-        .eventsAfter(cursor)
-        .then((page) => {
-          if (stop) return;
-          if (page.cursor !== cursor) void refresh();
-        })
-        .catch(() => {
-          /* 事件流暂时读不到时保持当前视图，下一次再试 */
-        });
-    }, 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [client, cursor, refresh]);
+  // 阻塞 / 终端有业务事件就重读一次列表：只走 EventBus 这一条事件通道（不再自带
+  // 5 秒 eventsAfter 轮询）。没有 Provider 时订阅是安全的空操作，仍只加载一次。
+  useBusinessEvents(() => {
+    void refresh();
+  }, ["block.", "terminal."]);
 
   // 每个任务一行：task_id 来自终端绑定的执行，未绑定的会话没有任务可比对，
   // 因此它们只在「全部任务」里出现，也永远不会被当作某个任务的终端。
@@ -183,6 +171,18 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     setTriageBlockId(blockId);
   }, []);
 
+  // 把 DOM 焦点移到某条阻塞行：j/k 选中后焦点跟着走（读屏与键盘用户都知道选的是哪条）。
+  const focusRow = useCallback((blockId: string) => {
+    if (typeof document === "undefined") return;
+    const rows = document.querySelectorAll<HTMLElement>(".ledger__row[data-block-id]");
+    for (const row of Array.from(rows)) {
+      if (row.getAttribute("data-block-id") === blockId && typeof row.focus === "function") {
+        row.focus();
+        return;
+      }
+    }
+  }, []);
+
   // 点行或「就地处理」：同一条再点一次收起，别的行就切过去。
   const toggleOrSelectTriage = useCallback((blockId: string) => {
     setError(null);
@@ -202,7 +202,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         await refresh();
         onBlocksChanged?.();
       } catch (err) {
-        setError(describe(err));
+        setError(describeError(err));
       } finally {
         setBusy(null);
       }
@@ -236,7 +236,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         await refresh();
         onBlocksChanged?.();
       } catch (err) {
-        setError(describe(err));
+        setError(describeError(err));
       } finally {
         setBusy(null);
       }
@@ -274,7 +274,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         }
         setTriageBlockId(next);
       } catch (err) {
-        setError(describe(err));
+        setError(describeError(err));
       } finally {
         setBusy(null);
       }
@@ -291,6 +291,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     triageItem,
     busy,
     selectTriage,
+    focusRow,
     markRead,
   });
   keyboardRef.current = {
@@ -299,6 +300,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     triageItem,
     busy,
     selectTriage,
+    focusRow,
     markRead,
   };
 
@@ -335,6 +337,11 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
         if (!nextItem) return;
         event.preventDefault();
         state.selectTriage(nextItem.block.block_id);
+        // 焦点跟到新选中的那一行，并播报「已选中第 N 条」。
+        state.focusRow(nextItem.block.block_id);
+        setAnnounce(
+          `已选中第 ${nextIndex + 1} 条：${nextItem.block.kind} · ${nextItem.session.display_name}`,
+        );
         return;
       }
 
@@ -349,7 +356,11 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
           targetItem = state.visible.find((item) => item.block.block_id === blockId) ?? null;
         }
       }
-      if (!targetItem) return;
+      if (!targetItem) {
+        // 没有选中项：别静默吞掉这次按键，明说先选中一条阻塞。
+        pushToast({ kind: "info", text: "先选中一条阻塞再按 m" });
+        return;
+      }
       if (targetItem.block.state === "read") return;
       if (state.busy !== null) return;
       event.preventDefault();
@@ -365,6 +376,12 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
       <p className="label page__hint">
         每一条都是某个终端里等待人处理的原因。看一眼会记成已读，但不会把它移走；只有确认它不再阻塞，才从这里消失。
       </p>
+
+      {announce && (
+        <p className="sr-only" role="status">
+          {announce}
+        </p>
+      )}
 
       {error && !resolving && triageItem === null && (
         <p role="alert" className="ledger__detail ledger__error">
@@ -538,11 +555,4 @@ function formatTime(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-
-function describe(err: unknown): string {
-  const failure = err as { error?: { message?: string; code?: string }; message?: string };
-  if (failure?.error?.message) return `${failure.error.message}（${failure.error.code ?? ""}）`;
-  if (failure?.message) return failure.message;
-  return String(err);
 }

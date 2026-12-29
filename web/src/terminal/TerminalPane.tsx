@@ -20,6 +20,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 
 import type { LuWuClient } from "../api/client";
+import { describeError } from "../features/ui/controls";
 import {
   TerminalConnection,
   type ConnectionStatus,
@@ -74,6 +75,35 @@ const closedNotice: Notice = {
   text: "连接已断开。重新连接只取一次新的画面，不重放断线前的输出与输入。",
 };
 
+// 读屏镜像（#73 P1-07）：xterm 画布不进无障碍树，这里旁路记下最近若干行可读文本，
+// 放进 aria-live 区域播报。不改连接、epoch 与接管逻辑，只读这些字节的副本。
+const MIRROR_MAX_LINES = 20;
+const MIRROR_MAX_CHARS = 2000;
+const MIRROR_BUF_CHARS = 8000;
+
+// CSI（ESC [ … 终止字节）、OSC（ESC ] … BEL / ST）与其它两字节转义序列。
+const ANSI_SEQUENCE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+
+/** stripAnsiText 剥掉 ANSI 控制序列与控制字符，只留下人能读的文字。 */
+function stripAnsiText(raw: string): string {
+  return raw
+    .replace(ANSI_SEQUENCE, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+}
+
+/** tailLines 只保留最近若干行并限制总长，供读屏摘要区播报。 */
+function tailLines(buffer: string): string {
+  const joined = buffer.split("\n").slice(-MIRROR_MAX_LINES).join("\n").trim();
+  return joined.length > MIRROR_MAX_CHARS ? joined.slice(-MIRROR_MAX_CHARS) : joined;
+}
+
+/** describeFailure 走统一的 describeError（保留错误码）；信封缺内容时退回通用说明。 */
+function describeFailure(err: unknown, fallback: string): string {
+  const text = describeError(err).trim();
+  return text === "" || text === "[object Object]" ? fallback : text;
+}
+
 export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const { client, sessionId, displayName, control } = props;
   const now = props.now ?? (() => Date.now());
@@ -114,6 +144,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const [notice, setNotice] = useState<Notice>(connectingNotice);
   const [busy, setBusy] = useState(false);
   const [viewport, setViewport] = useState<Viewport>("standard");
+  // 读屏镜像区的内容：最近若干行去 ANSI 的可读文本（只用于 aria-live，不参与终端逻辑）。
+  const [mirror, setMirror] = useState("");
+  const mirrorBufRef = useRef("");
   // 换会话那一帧里上一条连接的写权还没被清掉：连接号对不上就按只读看
   // （服务端会把我们送上去的 connection_id 原样回报回来，见 attached）。
   const live: ControlState =
@@ -133,6 +166,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       cursorBlink: false,
       disableStdin: true,
       convertEol: false,
+      // 读屏模式：xterm 把缓冲区与辅助文本暴露进无障碍树（#73 P1-07）。
+      screenReaderMode: true,
       theme: {
         // 与 styles.css 的 --terminal-* 令牌一致：明暗主题下都是同一块深色专注面。
         background: "#0B101B",
@@ -154,6 +189,23 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     // 卸载（或换会话）之后，xterm 迟到的写入回调一律不再作数。
     let disposed = false;
 
+    // 读屏镜像：解的是一份副本（流式解码跨帧的多字节字符），只更新 aria-live 文本；
+    // 换会话 / 重连时清空，免得把上一条会话的输出当成这一条的。
+    const mirrorDecoder = new TextDecoder();
+    mirrorBufRef.current = "";
+    setMirror("");
+    const writeMirror = (bytes: Uint8Array, reset: boolean) => {
+      if (reset) mirrorBufRef.current = "";
+      if (bytes.length > 0) {
+        const text = stripAnsiText(mirrorDecoder.decode(bytes, { stream: true }));
+        mirrorBufRef.current = reset ? text : mirrorBufRef.current + text;
+        if (mirrorBufRef.current.length > MIRROR_BUF_CHARS) {
+          mirrorBufRef.current = mirrorBufRef.current.slice(-MIRROR_BUF_CHARS);
+        }
+      }
+      setMirror(tailLines(mirrorBufRef.current));
+    };
+
     const conn = new TerminalConnection(
       {
         sessionId,
@@ -172,6 +224,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       {
         onScreen: (chunk, historyMissing) => {
           if (disposed) return;
+          writeMirror(chunk.bytes, true);
           term.reset();
           if (chunk.bytes.length > 0) {
             // 字节按原样写入 xterm：UTF-8 的多字节序列不会在中间被重编码。
@@ -186,6 +239,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         },
         onOutput: (chunk) => {
           if (disposed) return;
+          writeMirror(chunk.bytes, false);
           const epoch = conn.attachEpoch;
           term.write(chunk.bytes, () => {
             if (disposed) return;
@@ -298,11 +352,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         setNotice({ kind: "info", text: `${grant.note}。现在可以输入。` });
       } catch (err) {
         if (!current()) return;
-        const failure = err as { error?: { code?: string; message?: string } };
-        setNotice({
-          kind: "refused",
-          text: `${failure.error?.message ?? "接管失败"}（${failure.error?.code ?? "ERROR"}）`,
-        });
+        setNotice({ kind: "refused", text: describeFailure(err, "接管失败") });
       } finally {
         // 只有还是最后一次请求才由它复位 busy：换连接那一帧已经复位过了。
         if (requestSeqRef.current === sent.seq) setBusy(false);
@@ -326,8 +376,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       setNotice({ kind: "info", text: "已释放输入权，回到只读。" });
     } catch (err) {
       if (!current()) return;
-      const failure = err as { error?: { message?: string } };
-      setNotice({ kind: "refused", text: failure.error?.message ?? "释放失败" });
+      setNotice({ kind: "refused", text: describeFailure(err, "释放失败") });
     } finally {
       if (requestSeqRef.current === sent.seq) setBusy(false);
     }
@@ -341,6 +390,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   }, []);
 
   const writable = live.writable && status === "writable";
+
+  // 读屏聚焦到终端的隐藏输入框时，说清这是哪个会话、现在是只读还是可写（#73 P1-07）。
+  useEffect(() => {
+    const textarea = hostRef.current?.querySelector(".xterm-helper-textarea");
+    if (!textarea) return;
+    textarea.setAttribute("aria-label", `终端会话 ${displayName}，${writable ? "可写" : "只读"}`);
+  }, [displayName, writable, connectionId]);
 
   // 每次切换视口档位都重新量一次：xterm 只在布局变化后才知道新的 cols/rows。
   useEffect(() => {
@@ -456,6 +512,16 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           </div>
         </div>
         <div className="terminal__surface" ref={hostRef} />
+        {/* 读屏镜像：xterm 画布不进无障碍树，这里播报最近若干行可读输出（#73 P1-07）。 */}
+        <div
+          className="sr-only"
+          role="log"
+          aria-live="polite"
+          aria-atomic="false"
+          aria-label="终端最近输出"
+        >
+          {mirror}
+        </div>
         <div
           className={`terminal__notice${notice.kind === "refused" ? " terminal__notice--refused" : ""}`}
           role="status"
