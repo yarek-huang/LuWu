@@ -542,4 +542,59 @@ describe("节点页：托管接入（显式启用）", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "已核对，结束此作业" }));
     await waitFor(() => expect(client.cancelProvisionJob).toHaveBeenCalledWith("job-1"));
   });
+
+  it("凭据引用接入受管 SSH 钥匙：点选 luwu-default 看到免密授权命令；粘贴 user@host:port 自动拆填", async () => {
+    const client = makeClient({
+      getManagedCredentials: vi.fn(async () => ({
+        enabled: true,
+        keys: [
+          {
+            name: "luwu-default",
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefaultkey",
+            fingerprint: "SHA256:defaultkeyfingerprint",
+            authorized_keys_cmd:
+              "mkdir -p ~/.ssh && echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefaultkey' >> ~/.ssh/authorized_keys",
+            managed: true,
+          },
+        ],
+        tokens: [],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    // 点开抽屉后立刻进入 findByRole（不先 await 中间步骤），避免替身 Promise 在 act 之外落地。
+    fireEvent.click(screen.getByRole("button", { name: /托管接入节点/ }));
+    const drawer = screen.getByRole("dialog", { name: "托管接入节点" });
+    const keyButton = await within(drawer).findByRole("button", {
+      name: "luwu-default（默认钥匙）",
+    });
+    fireEvent.click(keyButton);
+
+    // 点选钥匙后凭据引用回填钥匙名，并展示节点上可执行的免密授权命令。
+    expect((within(drawer).getByLabelText("凭据引用") as HTMLInputElement).value).toBe("luwu-default");
+    const keyCard = within(drawer).getByLabelText("SSH 公钥与免密授权");
+    expect(keyCard.textContent).toContain("authorized_keys");
+    expect(within(keyCard).getByRole("button", { name: "复制节点免密授权命令" })).toBeTruthy();
+
+    // 粘贴 user@host:port：一次拆填用户名、主机与端口。
+    fireEvent.change(within(drawer).getByLabelText("SSH 主机"), {
+      target: { value: "ubuntu@10.0.0.9:2222" },
+    });
+    expect((within(drawer).getByLabelText("SSH 主机") as HTMLInputElement).value).toBe("10.0.0.9");
+    expect((within(drawer).getByLabelText("SSH 用户") as HTMLInputElement).value).toBe("ubuntu");
+    expect((within(drawer).getByLabelText("SSH 端口") as HTMLInputElement).value).toBe("2222");
+
+    // ssh:// 前缀同样支持；普通主机名保持原样输入。
+    fireEvent.change(within(drawer).getByLabelText("SSH 主机"), {
+      target: { value: "ssh://admin@build.example.com" },
+    });
+    expect((within(drawer).getByLabelText("SSH 主机") as HTMLInputElement).value).toBe("build.example.com");
+    expect((within(drawer).getByLabelText("SSH 用户") as HTMLInputElement).value).toBe("admin");
+    fireEvent.change(within(drawer).getByLabelText("SSH 主机"), {
+      target: { value: "10.0.0.2" },
+    });
+    expect((within(drawer).getByLabelText("SSH 主机") as HTMLInputElement).value).toBe("10.0.0.2");
+    expect((within(drawer).getByLabelText("SSH 用户") as HTMLInputElement).value).toBe("admin");
+  });
 });

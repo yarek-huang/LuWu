@@ -452,4 +452,141 @@ describe("项目页：分发到节点", () => {
     });
     expect(within(drawer).queryByRole("alert")).toBeNull();
   });
+
+  it("分发抽屉：#74 已登记远程来源一键点选；#75 未知 Git 主机先核对指纹信任，再自动拉出分支/Tag 芯片并回填 ref", async () => {
+    const gitRemote = "git@github.com:org/luwu.git";
+    let trustedHost = false;
+    const alias = {
+      id: "alias-1",
+      repo_id: "repo-1",
+      project_id: "proj-1",
+      trusted_remote: gitRemote,
+      confirmed_by: "act-1",
+      confirmed_at: 1,
+    };
+    const untrusted = Object.assign(new Error("未知的 Git 主机 github.com"), {
+      error: { code: "GIT_HOST_UNTRUSTED", message: "未知的 Git 主机 github.com", retryable: false },
+    });
+    const hostKey = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIgithubhostkey";
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [repository({ aliases: [alias] })]),
+      listDistributionRefs: vi.fn(async () => {
+        if (!trustedHost) throw untrusted;
+        return {
+          remote: gitRemote,
+          refs: [
+            { name: "main", kind: "branch", oid: "0123456789abcdef0123456789abcdef01234567" },
+            { name: "v1.0.0", kind: "tag", oid: "89abcdef0123456789abcdef0123456789abcdef" },
+          ],
+        };
+      }),
+      scanGitKnownHost: vi.fn(async () => ({
+        host: "github.com",
+        port: 22,
+        host_key: hostKey,
+        fingerprint: "SHA256:githubhostfingerprint",
+        already_trusted: false,
+      })),
+      trustGitKnownHost: vi.fn(async () => {
+        trustedHost = true;
+        return {
+          host: "github.com",
+          port: 22,
+          host_key: hostKey,
+          fingerprint: "SHA256:githubhostfingerprint",
+          already_trusted: true,
+          trusted: true,
+        };
+      }),
+      getManagedCredentials: vi.fn(async () => ({
+        enabled: true,
+        keys: [
+          {
+            name: "luwu-default",
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefaultkey",
+            fingerprint: "SHA256:defaultkeyfingerprint",
+            authorized_keys_cmd: "echo 'ssh-ed25519 AAAA' >> ~/.ssh/authorized_keys",
+            managed: true,
+          },
+        ],
+        tokens: [],
+      })),
+    });
+    await openRepos(client);
+    // 打开抽屉后立刻进入异步查找（不先 await 中间步骤），避免替身 Promise 在 act 之外落地。
+    fireEvent.click(within(screen.getByLabelText("逻辑仓库")).getByRole("button", { name: /分发到节点/ }));
+    const drawer = screen.getByRole("dialog", { name: "分发到节点：luwu-core" });
+
+    // 打开抽屉不自动改写远程来源（此时按 Esc 不算脏表单）。
+    expect((within(drawer).getByLabelText("远程来源") as HTMLInputElement).value).toBe("");
+
+    // 一键点选已登记远程来源芯片。
+    const aliasGroup = await within(drawer).findByRole("group", { name: "已登记远程来源" });
+    fireEvent.click(within(aliasGroup).getByRole("button", { name: gitRemote }));
+    expect((within(drawer).getByLabelText("远程来源") as HTMLInputElement).value).toBe(gitRemote);
+
+    // 选一把受管 SSH 钥匙。
+    await waitFor(() =>
+      expect(within(drawer).getByRole("button", { name: /luwu-default/ })).toBeTruthy(),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: /luwu-default/ }));
+
+    // 测试连接：遇到未知 Git 主机，自动扫描并就地展示指纹与公钥等待核对。
+    fireEvent.click(within(drawer).getByRole("button", { name: "测试连接并获取分支" }));
+    await waitFor(() =>
+      expect(client.listDistributionRefs).toHaveBeenCalledWith("proj-1", {
+        remote: gitRemote,
+        credential_ref: "luwu-default",
+      }),
+    );
+    await waitFor(() =>
+      expect(client.scanGitKnownHost).toHaveBeenCalledWith({ remote: gitRemote }),
+    );
+    const trustCard = await within(drawer).findByLabelText("信任 Git 主机公钥");
+    expect(trustCard.textContent).toContain("github.com:22");
+    expect(trustCard.textContent).toContain("SHA256:githubhostfingerprint");
+    expect(trustCard.textContent).toContain(hostKey);
+
+    // 点击信任：写入主机公钥后自动重新探测，信任卡收起并拉出分支 / 标签芯片。
+    fireEvent.click(within(trustCard).getByRole("button", { name: "信任主机并继续探测" }));
+    await waitFor(() =>
+      expect(client.trustGitKnownHost).toHaveBeenCalledWith({
+        host: "github.com",
+        port: 22,
+        host_key: hostKey,
+      }),
+    );
+    await waitFor(() => expect(client.listDistributionRefs).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(drawer).queryByLabelText("信任 Git 主机公钥")).toBeNull());
+    const refsGroup = await within(drawer).findByRole("group", { name: "远端分支与标签" });
+    expect(refsGroup.textContent).toContain("main");
+    expect(refsGroup.textContent).toContain("v1.0.0");
+    expect(refsGroup.textContent).toContain("标签");
+
+    // 点击分支芯片把引用回填到「引用（ref）」输入框。
+    fireEvent.click(within(refsGroup).getByRole("button", { name: /main/ }));
+    expect((within(drawer).getByLabelText("引用（ref）") as HTMLInputElement).value).toBe("main");
+
+    // 改远程来源后，旧分支列表与旧提示作废。
+    fireEvent.change(within(drawer).getByLabelText("远程来源"), {
+      target: { value: "https://github.com/org/other.git" },
+    });
+    expect(within(drawer).queryByRole("group", { name: "远端分支与标签" })).toBeNull();
+  });
+
+  it("分发抽屉：SSH 来源没选凭据时先友好提示，不贸然发起探测", async () => {
+    const client = makeClient({
+      listDistributionRefs: vi.fn(async () => ({ remote: "git@github.com:org/luwu.git", refs: [] })),
+    });
+    await openRepos(client);
+    const drawer = await openDistributionDrawer();
+    fireEvent.change(within(drawer).getByLabelText("远程来源"), {
+      target: { value: "git@github.com:org/luwu.git" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "测试连接并获取分支" }));
+    await waitFor(() =>
+      expect(within(drawer).getByRole("alert").textContent).toContain("SSH"),
+    );
+    expect(client.listDistributionRefs).not.toHaveBeenCalled();
+  });
 });

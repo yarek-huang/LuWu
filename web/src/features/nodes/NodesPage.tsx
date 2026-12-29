@@ -25,6 +25,7 @@ import type {
   NodeView,
   ProvisionJobView,
 } from "../../api/client";
+import { CredentialPicker } from "../credentials/CredentialPicker";
 import {
   Alert,
   CheckField,
@@ -1404,6 +1405,33 @@ function ManagedAccessSection(props: {
 }
 
 /**
+ * parseSSHHostInput 把粘贴进来的 user@host[:port] 或 ssh://user@host[:port] 拆成
+ * 用户、主机与可选端口；不含 @ 的普通主机名 / IP 返回 null（保持原样输入）。
+ */
+function parseSSHHostInput(raw: string): { host: string; user: string; port?: string } | null {
+  if (!raw.includes("@")) return null;
+  const trimmed = raw.trim().replace(/^ssh:\/\//i, "");
+  const at = trimmed.lastIndexOf("@");
+  if (at < 0) return null;
+  const user = trimmed.slice(0, at).trim();
+  let rest = trimmed.slice(at + 1).trim().replace(/\/.*$/, "");
+  if (rest === "") return null;
+  let host = rest;
+  let port: string | undefined;
+  const colon = rest.lastIndexOf(":");
+  if (colon > 0) {
+    const maybePort = rest.slice(colon + 1);
+    const parsedPort = Number(maybePort);
+    if (/^\d+$/.test(maybePort) && Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+      port = maybePort;
+      host = rest.slice(0, colon);
+    }
+  }
+  if (host === "") return null;
+  return { host, user, ...(port === undefined ? {} : { port }) };
+}
+
+/**
  * ManagedNodeDrawer 是托管接入的三步流程：
  *   1. 填 SSH 主机 / 端口 / 用户 / 外部密钥引用或 agent；
  *   2. 首次扫描得到主机公钥与指纹，必须带外核对并显式勾选；
@@ -1594,9 +1622,22 @@ function ManagedNodeDrawer(props: {
           <TextInput
             aria-label="SSH 主机"
             mono
-            placeholder="例如：10.0.0.2"
+            placeholder="例如：10.0.0.2，也可粘贴 ubuntu@10.0.0.2:2222"
             value={form.host}
-            onChange={(ev) => updateForm({ host: ev.target.value })}
+            onChange={(ev) => {
+              const raw = ev.target.value;
+              const parsed = parseSSHHostInput(raw);
+              if (parsed === null) {
+                updateForm({ host: raw });
+                return;
+              }
+              // 粘贴了 user@host[:port]：一次拆填用户、主机与端口，省得逐个字段再敲。
+              updateForm({
+                host: parsed.host,
+                ...(parsed.user !== "" ? { user: parsed.user } : {}),
+                ...(parsed.port === undefined ? {} : { port: parsed.port }),
+              });
+            }}
           />
         </Field>
         <Field label="SSH 端口" info={MANAGED_PORT_INFO}>
@@ -1618,19 +1659,19 @@ function ManagedNodeDrawer(props: {
             onChange={(ev) => updateForm({ user: ev.target.value })}
           />
         </Field>
-        <Field
+        <CredentialPicker
+          client={client}
+          mode="ssh"
+          usageTarget="node"
           label="凭据引用"
-          hint="外部密钥引用或 SSH agent 的名字；不要粘贴私钥"
+          inputAriaLabel="凭据引用"
+          hint="选择受管 SSH 钥匙（复制下方一键授权命令到节点执行即可免密连通），或填外部密钥名 / agent；不要粘贴私钥"
           info={MANAGED_CREDENTIAL_INFO}
-        >
-          <TextInput
-            aria-label="凭据引用"
-            mono
-            placeholder="例如：agent 或 deploy_key"
-            value={form.credentialRef}
-            onChange={(ev) => updateForm({ credentialRef: ev.target.value })}
-          />
-        </Field>
+          placeholder="例如：luwu-default、agent 或 deploy_key"
+          value={form.credentialRef}
+          onChange={(next) => updateForm({ credentialRef: next })}
+          disabled={busy}
+        />
         <p className="label" style={{ margin: 0 }}>
           改了主机、端口、用户或凭据引用，上一次扫描就作废，需要重新扫描并核对主机公钥。
         </p>

@@ -1676,3 +1676,118 @@ describe("盲审修复（二）#72：项目材料表单的脏守卫", () => {
     expect(authorizeMaterialVersion).not.toHaveBeenCalled();
   });
 });
+
+describe("项目页：#74 逻辑仓库远程来源", () => {
+  it("登记逻辑仓库选填默认远程来源：填了才带第四个参数；该项纳入脏表单守卫", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
+    const dialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
+    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-cli" } });
+    fireEvent.change(within(dialog).getByLabelText("默认远程来源"), {
+      target: { value: " git@github.com:org/luwu.git " },
+    });
+
+    // 只填远程来源也属于未保存改动：Escape 先弹确认条，而不是直接丢弃。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑" }));
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "登记仓库" }));
+    await waitFor(() =>
+      expect(client.createRepository).toHaveBeenCalledWith(
+        "proj-1",
+        "luwu-cli",
+        "",
+        "git@github.com:org/luwu.git",
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记逻辑仓库" })).toBeNull());
+
+    // 重新打开：远程来源不残留上次草稿。
+    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
+    const again = screen.getByRole("dialog", { name: "登记逻辑仓库" });
+    expect((within(again).getByLabelText("默认远程来源") as HTMLInputElement).value).toBe("");
+  });
+
+  it("仓库行展示已登记远程来源并可追加别名；逻辑仓库速览也列出远程来源", async () => {
+    const firstAlias = {
+      id: "alias-1",
+      repo_id: "repo-1",
+      project_id: "proj-1",
+      trusted_remote: "git@github.com:org/luwu.git",
+      confirmed_by: "act-1",
+      confirmed_at: 1,
+    };
+    const base = repository({ aliases: [firstAlias] });
+    let repos = [base];
+    const client = makeClient({
+      listRepositories: vi.fn(async () => repos),
+      createRepositoryAlias: vi.fn(async (_projectId: string, _repoId: string, trustedRemote: string) => {
+        const created = {
+          id: "alias-2",
+          repo_id: "repo-1",
+          project_id: "proj-1",
+          trusted_remote: trustedRemote,
+          confirmed_by: "act-1",
+          confirmed_at: 2,
+        };
+        repos = [{ ...base, aliases: [firstAlias, created] }];
+        return created;
+      }),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+
+    const reposSection = screen.getByLabelText("逻辑仓库");
+    await waitFor(() => expect(within(reposSection).getByText("git@github.com:org/luwu.git")).toBeTruthy());
+    expect(
+      within(reposSection).getByRole("button", { name: "复制远程来源 git@github.com:org/luwu.git" }),
+    ).toBeTruthy();
+
+    // 打开追加别名弹窗：没输入就 Escape 直接关，不留脏态。
+    fireEvent.click(within(reposSection).getByRole("button", { name: "添加远程来源" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "添加远程来源" })).toBeNull();
+
+    fireEvent.click(within(reposSection).getByRole("button", { name: "添加远程来源" }));
+    const dialog = screen.getByRole("dialog", { name: "添加远程来源" });
+    fireEvent.change(within(dialog).getByLabelText("可信远程来源"), {
+      target: { value: " https://github.com/org/luwu.git " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存远程来源" }));
+
+    await waitFor(() =>
+      expect(client.createRepositoryAlias).toHaveBeenCalledWith(
+        "proj-1",
+        "repo-1",
+        "https://github.com/org/luwu.git",
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加远程来源" })).toBeNull());
+    await waitFor(() =>
+      expect(
+        within(screen.getByLabelText("逻辑仓库")).getByText("https://github.com/org/luwu.git"),
+      ).toBeTruthy(),
+    );
+
+    // 逻辑仓库速览抽屉也展示远程来源。
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+    await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
+    const bindingSection = screen.getByLabelText("仓库绑定");
+    const repoChip = within(bindingSection)
+      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
+      .find((button) => button.className.includes("entity-chip"))!;
+    fireEvent.click(repoChip);
+    const repoDrawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    await waitFor(() => expect(within(repoDrawer).getByText("远程来源")).toBeTruthy());
+    expect(repoDrawer.textContent).toContain("git@github.com:org/luwu.git");
+    expect(repoDrawer.textContent).toContain("https://github.com/org/luwu.git");
+  });
+});
