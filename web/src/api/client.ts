@@ -205,9 +205,16 @@ export type TaskView = {
   }[];
   /** 尚未确认结束的执行数（只读计数）；老服务端不返回时省略。 */
   active_run_count?: number;
+  /** 归档时间（#80 生命周期）；未归档或老服务端不返回时省略。 */
+  archived_at?: number | null;
   created_at?: number;
   updated_at?: number;
 };
+
+// --------------------------------------------------------------- 生命周期
+
+/** 删除一个对象的实际结果：没有历史记录就直接删除，有历史记录就归档收起。 */
+export type RemovalMode = "deleted" | "archived";
 
 // --------------------------------------------------------------- 项目与仓库
 
@@ -241,6 +248,7 @@ export type RepositoryView = {
   /** 已登记的可信远端别名；老服务未返回时为空。 */
   aliases?: RepositoryAliasView[];
   revision: number;
+  archived_at?: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -265,6 +273,7 @@ export type NodeView = {
   allowed_root: string;
   trusted_capability_snapshot_id?: string | null;
   revision: number;
+  archived_at?: number | null;
   created_at: number;
   updated_at: number;
   endpoints: NodeEndpointView[];
@@ -434,6 +443,23 @@ export type GitHostTrustInput = {
   host_key: string;
 };
 
+/** 已信任 Git 主机的一条 known_hosts 记录（#81）。 */
+export type GitKnownHostEntryView = {
+  pattern: string;
+  host: string;
+  port: number;
+  algorithm: string;
+  host_key: string;
+  fingerprint: string;
+  builtin: boolean;
+};
+
+/** GET /api/v1/git-known-hosts 的读模型：enabled 只有服务端明确给出 true 才启用。 */
+export type GitKnownHostsView = {
+  enabled: boolean;
+  hosts: GitKnownHostEntryView[];
+};
+
 export type RemoteRefView = {
   name: string;
   kind: "branch" | "tag";
@@ -488,6 +514,7 @@ export type BindingView = {
   observed_dirty?: boolean | null;
   observed_at?: number | null;
   revision: number;
+  archived_at?: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -527,6 +554,7 @@ export type BotView = {
   current_version_id?: string | null;
   revision: number;
   current_version?: BotVersionView;
+  archived_at?: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -1123,6 +1151,7 @@ export type MaterialView = {
   sensitivity: string;
   current_revision: number;
   version?: MaterialVersionView | null;
+  archived_at?: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -1418,8 +1447,12 @@ export class LuWuClient {
 
   // ------------------------------------------------------------------ 项目
 
-  async listProjects(): Promise<{ projects: ProjectView[]; workspaceId: string }> {
-    const data = await this.request<{ projects: ProjectView[]; workspace_id: string }>("GET", "/api/v1/projects");
+  async listProjects(includeArchived = false): Promise<{ projects: ProjectView[]; workspaceId: string }> {
+    const query = includeArchived ? "?include_archived=1" : "";
+    const data = await this.request<{ projects: ProjectView[]; workspace_id: string }>(
+      "GET",
+      `/api/v1/projects${query}`,
+    );
     return { projects: data.projects ?? [], workspaceId: data.workspace_id ?? "" };
   }
 
@@ -1439,10 +1472,39 @@ export class LuWuClient {
     return data.project;
   }
 
-  async listRepositories(projectId: string): Promise<RepositoryView[]> {
+  /**
+   * removeProject 移除项目（#81）：没有历史记录时彻底删除，有历史记录时归档收起。
+   * 返回服务端实际给出的方式，界面按 mode 如实显示。
+   */
+  async removeProject(
+    projectId: string,
+    revision: number,
+  ): Promise<{ mode: RemovalMode; project_id: string; project?: ProjectView }> {
+    const data = await this.request<{ mode?: RemovalMode; project_id?: string; project?: ProjectView }>(
+      "DELETE",
+      `/api/v1/projects/${encodeURIComponent(projectId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return { mode: data.mode ?? "archived", project_id: data.project_id ?? projectId, ...(data.project ? { project: data.project } : {}) };
+  }
+
+  /** restoreProject 恢复已归档的项目：必须带上页面读到的修订。 */
+  async restoreProject(projectId: string, revision: number): Promise<ProjectView> {
+    const data = await this.request<{ project: ProjectView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/restore`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.project;
+  }
+
+  async listRepositories(projectId: string, includeArchived = false): Promise<RepositoryView[]> {
+    const query = includeArchived ? "?include_archived=1" : "";
     const data = await this.request<{ repositories: RepositoryView[] }>(
       "GET",
-      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories${query}`,
     );
     return data.repositories ?? [];
   }
@@ -1479,11 +1541,125 @@ export class LuWuClient {
     return data.alias;
   }
 
+  /** deleteRepositoryAlias 移除一条可信远端别名（#81）。 */
+  async deleteRepositoryAlias(
+    projectId: string,
+    repoId: string,
+    aliasId: string,
+  ): Promise<{ deleted: boolean; alias_id: string }> {
+    const data = await this.request<{ deleted?: boolean; alias_id?: string }>(
+      "DELETE",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}/aliases/${encodeURIComponent(aliasId)}`,
+    );
+    return { deleted: data.deleted === true, alias_id: data.alias_id ?? aliasId };
+  }
+
+  /** updateRepository 改逻辑仓库的 key 或默认基线：必须带页面读到的修订。 */
+  async updateRepository(
+    projectId: string,
+    repoId: string,
+    input: { logical_key: string; default_baseline?: string },
+    revision: number,
+  ): Promise<RepositoryView> {
+    const data = await this.request<{ repository: RepositoryView }>(
+      "PATCH",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
+      input,
+      { ifMatch: revision },
+    );
+    return data.repository;
+  }
+
+  /** removeRepository 移除逻辑仓库（#81）：无历史直接删除，有历史转为归档。 */
+  async removeRepository(
+    projectId: string,
+    repoId: string,
+    revision: number,
+  ): Promise<{ mode: RemovalMode; repository_id: string; repository?: RepositoryView }> {
+    const data = await this.request<{ mode?: RemovalMode; repository_id?: string; repository?: RepositoryView }>(
+      "DELETE",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return {
+      mode: data.mode === "deleted" ? "deleted" : "archived",
+      repository_id: data.repository_id ?? repoId,
+      ...(data.repository ? { repository: data.repository } : {}),
+    };
+  }
+
+  /** restoreRepository 恢复已归档的逻辑仓库：必须带页面读到的修订。 */
+  async restoreRepository(projectId: string, repoId: string, revision: number): Promise<RepositoryView> {
+    const data = await this.request<{ repository: RepositoryView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}/restore`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.repository;
+  }
+
   // ------------------------------------------------------------------ 节点
 
-  async listNodes(): Promise<NodeView[]> {
-    const data = await this.request<{ nodes: NodeView[] }>("GET", "/api/v1/nodes");
+  async listNodes(includeArchived = false): Promise<NodeView[]> {
+    const query = includeArchived ? "?include_archived=1" : "";
+    const data = await this.request<{ nodes: NodeView[] }>("GET", `/api/v1/nodes${query}`);
     return data.nodes ?? [];
+  }
+
+  /**
+   * removeNode 移除节点（#80）：没有历史记录时彻底删除，有历史记录时归档收起。
+   * 节点磁盘上的任何文件都不会被动。
+   */
+  async removeNode(
+    nodeId: string,
+    revision: number,
+  ): Promise<{ mode: RemovalMode; node_id: string; node?: NodeView }> {
+    const data = await this.request<{ mode?: RemovalMode; node_id?: string; node?: NodeView }>(
+      "DELETE",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return {
+      mode: data.mode === "deleted" ? "deleted" : "archived",
+      node_id: data.node_id ?? nodeId,
+      ...(data.node ? { node: data.node } : {}),
+    };
+  }
+
+  /** restoreNode 恢复已归档的节点：必须带页面读到的修订。 */
+  async restoreNode(nodeId: string, revision: number): Promise<NodeView> {
+    const data = await this.request<{ node: NodeView }>(
+      "POST",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/restore`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.node;
+  }
+
+  /** deleteNodeEndpoint 移除一个多余的连接端点（#81）；节点至少要保留一个入口。 */
+  async deleteNodeEndpoint(nodeId: string, endpointId: string): Promise<NodeView> {
+    const data = await this.request<{ node: NodeView }>(
+      "DELETE",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/endpoints/${encodeURIComponent(endpointId)}`,
+    );
+    return data.node;
+  }
+
+  /** updateManagedNodeCredential 为已托管节点更换凭据引用（#81）；只发引用名，不发密钥。 */
+  async updateManagedNodeCredential(
+    nodeId: string,
+    credentialRef: string,
+  ): Promise<ManagedNodeProfileView> {
+    const data = await this.request<{ profile: ManagedNodeProfileView }>(
+      "PATCH",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/managed-profile`,
+      { credential_ref: credentialRef.trim() },
+    );
+    return data.profile;
   }
 
   async createNode(input: {
@@ -1674,6 +1850,54 @@ export class LuWuClient {
     return data.token;
   }
 
+  /** deleteManagedSSHKey 从托管目录撤销一把 SSH 钥匙（#81）；正被托管节点引用时由服务端拒绝。 */
+  async deleteManagedSSHKey(name: string): Promise<{ deleted: boolean; name: string }> {
+    const data = await this.request<{ deleted?: boolean; name?: string }>(
+      "DELETE",
+      `/api/v1/managed-credentials/ssh-keys/${encodeURIComponent(name)}`,
+    );
+    return { deleted: data.deleted === true, name: data.name ?? name };
+  }
+
+  /** deleteManagedToken 从托管目录撤销一条 HTTPS 令牌引用（#81）。 */
+  async deleteManagedToken(name: string): Promise<{ deleted: boolean; name: string }> {
+    const data = await this.request<{ deleted?: boolean; name?: string }>(
+      "DELETE",
+      `/api/v1/managed-credentials/tokens/${encodeURIComponent(name)}`,
+    );
+    return { deleted: data.deleted === true, name: data.name ?? name };
+  }
+
+  /** listGitKnownHosts 读取已信任的 Git 主机指纹清单（#81）；enabled 只在服务端明确给 true 时启用。 */
+  async listGitKnownHosts(): Promise<GitKnownHostsView> {
+    const data = await this.request<{ enabled?: boolean; hosts?: GitKnownHostEntryView[] }>(
+      "GET",
+      "/api/v1/git-known-hosts",
+    );
+    return {
+      enabled: data.enabled === true,
+      hosts: Array.isArray(data.hosts) ? data.hosts : [],
+    };
+  }
+
+  /** removeGitKnownHost 从 known_hosts 移除一个主机的信任记录（#81）。 */
+  async removeGitKnownHost(input: {
+    host: string;
+    port: number;
+    algorithm?: string;
+  }): Promise<{ removed: number; host: string; port: number }> {
+    const data = await this.request<{ removed?: number; host?: string; port?: number }>(
+      "POST",
+      "/api/v1/git-known-hosts/remove",
+      input,
+    );
+    return {
+      removed: typeof data.removed === "number" ? data.removed : 0,
+      host: data.host ?? input.host,
+      port: data.port ?? input.port,
+    };
+  }
+
   /** scanGitKnownHost 扫描 Git 远端主机的公钥与指纹；必须带外核对后才能信任。 */
   async scanGitKnownHost(input: { remote?: string; host?: string; port?: number }): Promise<GitHostScanResult> {
     const data = await this.request<Partial<GitHostScanResult>>(
@@ -1725,10 +1949,11 @@ export class LuWuClient {
 
   // ------------------------------------------------------------- 绑定与 Bot
 
-  async listBindings(projectId: string): Promise<BindingView[]> {
+  async listBindings(projectId: string, includeArchived = false): Promise<BindingView[]> {
+    const query = includeArchived ? "?include_archived=1" : "";
     const data = await this.request<{ bindings: BindingView[] }>(
       "GET",
-      `/api/v1/projects/${encodeURIComponent(projectId)}/bindings`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bindings${query}`,
     );
     return data.bindings ?? [];
   }
@@ -1755,10 +1980,51 @@ export class LuWuClient {
     return data.binding;
   }
 
-  async listBots(projectId: string): Promise<BotView[]> {
+  /** updateBindingPath 改绑定的规范路径：必须带页面读到的绑定修订（#81）。 */
+  async updateBindingPath(bindingId: string, path: string, revision: number): Promise<BindingView> {
+    const data = await this.request<{ binding: BindingView }>(
+      "PATCH",
+      `/api/v1/bindings/${encodeURIComponent(bindingId)}`,
+      { path: path.trim() },
+      { ifMatch: revision },
+    );
+    return data.binding;
+  }
+
+  /** removeBinding 移除绑定（#81）：无历史直接删除，有历史转为归档。 */
+  async removeBinding(
+    bindingId: string,
+    revision: number,
+  ): Promise<{ mode: RemovalMode; binding_id: string; binding?: BindingView }> {
+    const data = await this.request<{ mode?: RemovalMode; binding_id?: string; binding?: BindingView }>(
+      "DELETE",
+      `/api/v1/bindings/${encodeURIComponent(bindingId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return {
+      mode: data.mode === "deleted" ? "deleted" : "archived",
+      binding_id: data.binding_id ?? bindingId,
+      ...(data.binding ? { binding: data.binding } : {}),
+    };
+  }
+
+  /** restoreBinding 恢复已归档的绑定：必须带页面读到的绑定修订（#81）。 */
+  async restoreBinding(bindingId: string, revision: number): Promise<BindingView> {
+    const data = await this.request<{ binding: BindingView }>(
+      "POST",
+      `/api/v1/bindings/${encodeURIComponent(bindingId)}/restore`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.binding;
+  }
+
+  async listBots(projectId: string, includeArchived = false): Promise<BotView[]> {
+    const query = includeArchived ? "?include_archived=1" : "";
     const data = await this.request<{ bots: BotView[] }>(
       "GET",
-      `/api/v1/projects/${encodeURIComponent(projectId)}/bots`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/bots${query}`,
     );
     return data.bots ?? [];
   }
@@ -1790,15 +2056,17 @@ export class LuWuClient {
     return { version: data.version, currentVersionId: data.current_version ?? null };
   }
 
-  /** updateBot 切换 Bot 启用状态或调整并发名额上限：只影响未来派发，必须带修订。 */
+  /** updateBot 切换 Bot 启用状态、调整并发名额上限或改名：只影响未来派发，必须带修订。 */
   async updateBot(
     botId: string,
-    input: { enabled?: boolean; max_concurrency?: number },
+    input: { enabled?: boolean; max_concurrency?: number; name?: string },
     revision: number,
   ): Promise<BotView> {
     const body: Record<string, unknown> = {};
     if (input.enabled !== undefined) body["enabled"] = input.enabled;
     if (input.max_concurrency !== undefined) body["max_concurrency"] = input.max_concurrency;
+    // name 只在调用方提供时才发：既有调用（启用 / 名额）的请求体保持原样。
+    if (input.name !== undefined) body["name"] = input.name;
     const data = await this.request<{ bot: BotView }>(
       "PATCH",
       `/api/v1/bots/${encodeURIComponent(botId)}`,
@@ -1808,12 +2076,35 @@ export class LuWuClient {
     return data.bot;
   }
 
+  /** archiveBot 归档一个 Bot（#81）；必须带页面读到的修订。 */
+  async archiveBot(botId: string, revision: number): Promise<BotView> {
+    const data = await this.request<{ bot: BotView }>(
+      "DELETE",
+      `/api/v1/bots/${encodeURIComponent(botId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return data.bot;
+  }
+
+  /** restoreBot 恢复已归档的 Bot（#81）；必须带页面读到的修订。 */
+  async restoreBot(botId: string, revision: number): Promise<BotView> {
+    const data = await this.request<{ bot: BotView }>(
+      "POST",
+      `/api/v1/bots/${encodeURIComponent(botId)}/restore`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.bot;
+  }
+
   // ---------------------------------------------------------------- 项目材料
 
-  async listMaterials(projectId: string): Promise<MaterialView[]> {
+  async listMaterials(projectId: string, includeArchived = false): Promise<MaterialView[]> {
+    const query = includeArchived ? "?include_archived=1" : "";
     const data = await this.request<{ materials: MaterialView[] }>(
       "GET",
-      `/api/v1/projects/${encodeURIComponent(projectId)}/materials`,
+      `/api/v1/projects/${encodeURIComponent(projectId)}/materials${query}`,
     );
     return data.materials ?? [];
   }
@@ -1864,6 +2155,38 @@ export class LuWuClient {
     );
   }
 
+  /** updateMaterial 改材料名或来源引用（#81）；内容本身仍走新版本追加。 */
+  async updateMaterial(
+    materialId: string,
+    input: { name: string; source_ref?: string },
+  ): Promise<MaterialView> {
+    const data = await this.request<{ material: MaterialView }>(
+      "PATCH",
+      `/api/v1/materials/${encodeURIComponent(materialId)}`,
+      input,
+    );
+    return data.material;
+  }
+
+  /** archiveMaterial 归档一个材料（#81）。 */
+  async archiveMaterial(materialId: string): Promise<MaterialView> {
+    const data = await this.request<{ material: MaterialView }>(
+      "DELETE",
+      `/api/v1/materials/${encodeURIComponent(materialId)}`,
+    );
+    return data.material;
+  }
+
+  /** restoreMaterial 恢复已归档的材料（#81）。 */
+  async restoreMaterial(materialId: string): Promise<MaterialView> {
+    const data = await this.request<{ material: MaterialView }>(
+      "POST",
+      `/api/v1/materials/${encodeURIComponent(materialId)}/restore`,
+      {},
+    );
+    return data.material;
+  }
+
   // ------------------------------------------------------------------ 任务
 
   async listTasks(projectId: string): Promise<TaskView[]> {
@@ -1902,6 +2225,28 @@ export class LuWuClient {
       "PATCH",
       `/api/v1/tasks/${encodeURIComponent(taskId)}`,
       input,
+      { ifMatch: revision },
+    );
+    return data.task;
+  }
+
+  /** archiveTask 归档任务（#82）：从「全部」列表收起，历史保留；必须带页面读到的任务修订。 */
+  async archiveTask(taskId: string, revision: number): Promise<TaskView> {
+    const data = await this.request<{ task: TaskView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/archive`,
+      {},
+      { ifMatch: revision },
+    );
+    return data.task;
+  }
+
+  /** restoreTask 恢复已归档的任务（#82）；必须带页面读到的任务修订。 */
+  async restoreTask(taskId: string, revision: number): Promise<TaskView> {
+    const data = await this.request<{ task: TaskView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/restore`,
+      {},
       { ifMatch: revision },
     );
     return data.task;
@@ -1946,6 +2291,23 @@ export class LuWuClient {
       { ifMatch: revision },
     );
     return data.assignment;
+  }
+
+  /**
+   * retireAssignment 让一条分工退役（#82）：从当前任务的分工列表移除，历史执行记录保留可查。
+   * 必须带页面读到的分工修订；仍有活跃执行时由服务端拒绝。
+   */
+  async retireAssignment(
+    assignmentId: string,
+    revision: number,
+  ): Promise<{ retired: boolean; assignment_id: string }> {
+    const data = await this.request<{ retired?: boolean; assignment_id?: string }>(
+      "DELETE",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}`,
+      undefined,
+      { ifMatch: revision },
+    );
+    return { retired: data.retired === true, assignment_id: data.assignment_id ?? assignmentId };
   }
 
   async getAssignment(assignmentId: string): Promise<AssignmentView> {

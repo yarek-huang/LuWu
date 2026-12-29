@@ -598,3 +598,139 @@ describe("节点页：托管接入（显式启用）", () => {
     expect((within(drawer).getByLabelText("SSH 用户") as HTMLInputElement).value).toBe("admin");
   });
 });
+
+describe("节点页：凭据与 Git 主机信任入口（#83）", () => {
+  it("托管启用且客户端有 getManagedCredentials 时，页头「钥匙与主机信任」打开管理抽屉", async () => {
+    const client = makeClient({
+      getManagedCredentials: vi.fn(async () => ({
+        enabled: true,
+        keys: [
+          {
+            name: "luwu-default",
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefault",
+            fingerprint: "SHA256:defaultfingerprint",
+            authorized_keys_cmd: "echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefault' >> ~/.ssh/authorized_keys",
+            managed: true,
+          },
+        ],
+        tokens: [{ name: "github_ro", username: "x-access-token" }],
+      })),
+      listGitKnownHosts: vi.fn(async () => ({
+        enabled: true,
+        hosts: [
+          {
+            pattern: "github.com",
+            host: "github.com",
+            port: 22,
+            algorithm: "ssh-ed25519",
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIgithub",
+            fingerprint: "SHA256:githubbuiltin",
+            builtin: true,
+          },
+        ],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: /钥匙与主机信任/ }));
+    const drawer = await screen.findByRole("dialog", { name: "SSH 钥匙与 Git 主机信任" });
+    expect(await within(drawer).findByText("luwu-default（默认钥匙）")).toBeTruthy();
+    expect(within(drawer).getByText("github_ro")).toBeTruthy();
+    const hostList = await within(drawer).findByLabelText("已信任 Git 主机列表");
+    expect(within(hostList).getByText("github.com:22").closest("li")?.textContent).toContain("内置官方");
+  });
+
+  it("客户端没有 getManagedCredentials 时不出现「钥匙与主机信任」入口", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await waitFor(() => expect(client.getManagedNodes).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: /托管接入节点/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /钥匙与主机信任/ })).toBeNull();
+  });
+
+  it("已托管连接画像可「更换凭据」：选 SSH 钥匙提交后调 updateManagedNodeCredential 并刷新", async () => {
+    const updateManagedNodeCredential = vi.fn(async (nodeId: string, credentialRef: string) => ({
+      node_id: nodeId,
+      host: "10.0.0.2",
+      port: 22,
+      user: "ubuntu",
+      credential_ref: credentialRef,
+      host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+    }));
+    const getManagedNodes = vi.fn(async (): Promise<ManagedNodesView> => ({
+      enabled: true,
+      profiles: [
+        {
+          node_id: "node-1",
+          host: "10.0.0.2",
+          port: 22,
+          user: "ubuntu",
+          credential_ref: "agent",
+          host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+        },
+      ],
+      jobs: [],
+      packages: ["hc", "git", "codex"],
+    }));
+    const client = makeClient({
+      getManagedNodes,
+      updateManagedNodeCredential,
+      getManagedCredentials: vi.fn(async () => ({
+        enabled: true,
+        keys: [
+          {
+            name: "luwu-default",
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefault",
+            fingerprint: "SHA256:defaultfingerprint",
+            authorized_keys_cmd: "echo key >> ~/.ssh/authorized_keys",
+            managed: true,
+          },
+        ],
+        tokens: [],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getAllByText("本机").length).toBeGreaterThan(0));
+
+    const managed = await screen.findByLabelText("托管接入");
+    fireEvent.click(within(managed).getByRole("button", { name: "更换凭据" }));
+    const dialog = screen.getByRole("dialog", { name: "更换凭据" });
+    const input = within(dialog).getByLabelText("凭据引用") as HTMLInputElement;
+    expect(input.value).toBe("agent");
+    // 受管钥匙芯片可点选；只发引用名，不读取或发送私钥。
+    fireEvent.click(await within(dialog).findByRole("button", { name: "luwu-default（默认钥匙）" }));
+    expect((within(dialog).getByLabelText("凭据引用") as HTMLInputElement).value).toBe("luwu-default");
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存凭据" }));
+
+    await waitFor(() => expect(updateManagedNodeCredential).toHaveBeenCalledWith("node-1", "luwu-default"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "更换凭据" })).toBeNull());
+    await waitFor(() => expect(getManagedNodes.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("客户端没有 updateManagedNodeCredential 时，已托管画像不出现「更换凭据」", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async () => ({
+        enabled: true,
+        profiles: [
+          {
+            node_id: "node-1",
+            host: "10.0.0.2",
+            port: 22,
+            user: "ubuntu",
+            credential_ref: "agent",
+            host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
+          },
+        ],
+        jobs: [],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getAllByText("本机").length).toBeGreaterThan(0));
+    const managed = await screen.findByLabelText("托管接入");
+    expect(within(managed).queryByRole("button", { name: "更换凭据" })).toBeNull();
+    expect(within(managed).getByRole("button", { name: "重新装配" })).toBeTruthy();
+  });
+});
