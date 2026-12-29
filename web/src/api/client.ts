@@ -223,11 +223,23 @@ export type ProjectView = {
   archived_at?: number | null;
 };
 
+/** 逻辑仓库的可信远端别名（#74）：同一个物理仓库可由来宾确认的多个远端地址指向。 */
+export type RepositoryAliasView = {
+  id: string;
+  repo_id: string;
+  project_id: string;
+  trusted_remote: string;
+  confirmed_by: string;
+  confirmed_at: number;
+};
+
 export type RepositoryView = {
   id: string;
   project_id: string;
   logical_key: string;
   default_baseline?: string | null;
+  /** 已登记的可信远端别名；老服务未返回时为空。 */
+  aliases?: RepositoryAliasView[];
   revision: number;
   created_at: number;
   updated_at: number;
@@ -382,6 +394,55 @@ export type DistributionInput = {
   remote: string;
   ref: string;
   credential_ref: string;
+};
+
+// ------------------------------------------- 托管凭据与 Git 主机信任（#75 #77 #78）
+
+/** 中央服务托管目录里的一把 SSH 钥匙：界面只看公钥与指纹，从不接触私钥。 */
+export type ManagedSSHKeyView = {
+  name: string;
+  public_key: string;
+  fingerprint: string;
+  authorized_keys_cmd: string;
+  managed: boolean;
+};
+
+/** 托管目录里的一条 HTTPS 令牌引用：只带回引用名与用户名，令牌正文永不回显。 */
+export type ManagedTokenView = {
+  name: string;
+  username: string;
+};
+
+export type ManagedCredentialsView = {
+  enabled: boolean;
+  keys: ManagedSSHKeyView[];
+  tokens: ManagedTokenView[];
+};
+
+/** 一次 Git 主机公钥扫描的结果：必须带外核对指纹后才能加入 known_hosts。 */
+export type GitHostScanResult = {
+  host: string;
+  port: number;
+  host_key: string;
+  fingerprint: string;
+  already_trusted: boolean;
+};
+
+export type GitHostTrustInput = {
+  host: string;
+  port: number;
+  host_key: string;
+};
+
+export type RemoteRefView = {
+  name: string;
+  kind: "branch" | "tag";
+  oid: string;
+};
+
+export type RemoteRefsResult = {
+  remote: string;
+  refs: RemoteRefView[];
 };
 
 /** normalizeProvisionJob 只补齐类型，不改写服务端给出的状态与步骤。 */
@@ -1386,15 +1447,36 @@ export class LuWuClient {
     return data.repositories ?? [];
   }
 
-  async createRepository(projectId: string, logicalKey: string, defaultBaseline: string): Promise<RepositoryView> {
+  async createRepository(
+    projectId: string,
+    logicalKey: string,
+    defaultBaseline: string,
+    trustedRemote = "",
+  ): Promise<RepositoryView> {
     const body: Record<string, unknown> = { logical_key: logicalKey };
     if (defaultBaseline.trim() !== "") body["default_baseline"] = defaultBaseline.trim();
+    // 第四个参数省略或为空时请求体保持原样（兼容既有调用与测试）。
+    if (trustedRemote.trim() !== "") body["trusted_remote"] = trustedRemote.trim();
     const data = await this.request<{ repository: RepositoryView }>(
       "POST",
       `/api/v1/projects/${encodeURIComponent(projectId)}/repositories`,
       body,
     );
     return data.repository;
+  }
+
+  /** createRepositoryAlias 为已登记的仓库补一条经确认的可信远端别名（#74）。 */
+  async createRepositoryAlias(
+    projectId: string,
+    repoId: string,
+    trustedRemote: string,
+  ): Promise<RepositoryAliasView> {
+    const data = await this.request<{ alias: RepositoryAliasView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}/aliases`,
+      { trusted_remote: trustedRemote.trim() },
+    );
+    return data.alias;
   }
 
   // ------------------------------------------------------------------ 节点
@@ -1554,6 +1636,91 @@ export class LuWuClient {
     );
     if (data?.job) return normalizeProvisionJob(data.job);
     return this.getProvisionJob(jobId);
+  }
+
+  // ----------------------------------------- 托管凭据与 Git 主机信任（#75 #77 #78）
+
+  /** getManagedCredentials 读托管目录里的 SSH 钥匙与 HTTPS 令牌引用；只回公钥与引用名。 */
+  async getManagedCredentials(): Promise<ManagedCredentialsView> {
+    const data = await this.request<{
+      enabled?: boolean;
+      keys?: ManagedSSHKeyView[];
+      tokens?: ManagedTokenView[];
+    }>("GET", "/api/v1/managed-credentials");
+    return {
+      enabled: data.enabled === true,
+      keys: Array.isArray(data.keys) ? data.keys : [],
+      tokens: Array.isArray(data.tokens) ? data.tokens : [],
+    };
+  }
+
+  /** createManagedSSHKey 在托管目录生成一把新的 SSH 钥匙，返回公钥、指纹与授权命令。 */
+  async createManagedSSHKey(name: string): Promise<ManagedSSHKeyView> {
+    const data = await this.request<{ key: ManagedSSHKeyView }>(
+      "POST",
+      "/api/v1/managed-credentials/ssh-keys",
+      { name: name.trim() },
+    );
+    return data.key;
+  }
+
+  /** saveManagedToken 保存一条 HTTPS 令牌引用；令牌正文只写一次，服务端不再回显。 */
+  async saveManagedToken(input: { name: string; username: string; token: string }): Promise<ManagedTokenView> {
+    const data = await this.request<{ token: ManagedTokenView }>(
+      "POST",
+      "/api/v1/managed-credentials/tokens",
+      { name: input.name.trim(), username: input.username.trim(), token: input.token },
+    );
+    return data.token;
+  }
+
+  /** scanGitKnownHost 扫描 Git 远端主机的公钥与指纹；必须带外核对后才能信任。 */
+  async scanGitKnownHost(input: { remote?: string; host?: string; port?: number }): Promise<GitHostScanResult> {
+    const data = await this.request<Partial<GitHostScanResult>>(
+      "POST",
+      "/api/v1/git-known-hosts/scan",
+      input,
+    );
+    return {
+      host: data.host ?? "",
+      port: data.port ?? 0,
+      host_key: data.host_key ?? "",
+      fingerprint: data.fingerprint ?? "",
+      already_trusted: data.already_trusted === true,
+    };
+  }
+
+  /** trustGitKnownHost 把核对过的主机公钥写入 known_hosts。 */
+  async trustGitKnownHost(input: GitHostTrustInput): Promise<GitHostScanResult & { trusted?: boolean }> {
+    const data = await this.request<Partial<GitHostScanResult> & { trusted?: boolean }>(
+      "POST",
+      "/api/v1/git-known-hosts",
+      input,
+    );
+    return {
+      host: data.host ?? "",
+      port: data.port ?? 0,
+      host_key: data.host_key ?? "",
+      fingerprint: data.fingerprint ?? "",
+      already_trusted: data.already_trusted === true,
+      ...(data.trusted === undefined ? {} : { trusted: data.trusted === true }),
+    };
+  }
+
+  /** listDistributionRefs 让中央服务用给定凭据列一次远端分支与标签（只返回引用名与 OID）。 */
+  async listDistributionRefs(
+    projectId: string,
+    input: { remote: string; credential_ref: string },
+  ): Promise<RemoteRefsResult> {
+    const data = await this.request<{ remote?: string; refs?: RemoteRefView[] }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/distributions/refs`,
+      input,
+    );
+    return {
+      remote: data.remote ?? input.remote,
+      refs: Array.isArray(data.refs) ? data.refs : [],
+    };
   }
 
   // ------------------------------------------------------------- 绑定与 Bot
