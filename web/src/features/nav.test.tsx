@@ -831,3 +831,314 @@ describe("只读恢复模式诊断与显式激活舱（#64）", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
+
+// ------------------------------------------------------------------ #69 实时同步与快捷键速查
+
+type FakeEventSocket = {
+  url: string;
+  closed: boolean;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  close: () => void;
+};
+
+/** eventSocketHarness 记录 App 打开的每条业务事件流 socket，测试用它推服务端帧。 */
+function eventSocketHarness() {
+  const sockets: FakeEventSocket[] = [];
+  const factory = (url: string): FakeEventSocket => {
+    const socket: FakeEventSocket = {
+      url,
+      closed: false,
+      onopen: null,
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+      close: () => {
+        socket.closed = true;
+      },
+    };
+    sockets.push(socket);
+    return socket;
+  };
+  return { sockets, factory };
+}
+
+function pushFrame(socket: FakeEventSocket, frame: Record<string, unknown>): void {
+  act(() => {
+    socket.onmessage?.({ data: JSON.stringify(frame) });
+  });
+}
+
+describe("顶栏同步刻度与实时业务事件流（#69）", () => {
+  it("替身客户端没有 eventsTicket 时静默走增量轮询：顶栏刻度显示「轮询」", async () => {
+    const client = shellClient();
+    render(<App client={client} />);
+    const badge = await waitFor(() => screen.getByTitle("增量轮询同步中"));
+    expect(badge.className).toContain("badge");
+    expect(badge.getAttribute("data-sync-mode")).toBe("polling");
+    expect(badge.textContent).toContain("轮询");
+    expect(badge.querySelector(".tick--readonly")).toBeTruthy();
+    // 节点页也保留同一枚刻度（它挂在顶栏，不属于任何子页面）。
+    fireEvent.click(screen.getByRole("button", { name: "节点" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
+    expect(screen.getByTitle("增量轮询同步中")).toBeTruthy();
+  });
+
+  it("票据握手 ready 后刻度变「实时」，业务事件到达即刷新收件箱与项目列表；断线转「重连中」并关闭 socket", async () => {
+    const harness = eventSocketHarness();
+    const inbox = vi.fn(async () => ({ items: [], cursor: 0 }));
+    const listProjects = vi.fn(async () => ({ projects: projectRows(), workspaceId: "ws-1" }));
+    const eventsTicket = vi.fn(async () => ({
+      ticket_id: "tk-1",
+      ticket: "tk-1",
+      kind: "events",
+      expires_at: 1,
+      path: "/api/v1/events/ws",
+    }));
+    const client = shellClient({ eventsTicket, inbox, listProjects });
+
+    const view = render(<App client={client} eventSocketFactory={harness.factory as never} />);
+
+    // 还没收到 ready：绝不冒充「实时」，而是「重连中」并已降级轮询。
+    await waitFor(() => expect(screen.getByTitle("实时流重连中，已自动降级增量轮询")).toBeTruthy());
+    expect(screen.getByTitle("实时流重连中，已自动降级增量轮询").getAttribute("data-sync-mode")).toBe("reconnecting");
+    await waitFor(() => expect(harness.sockets).toHaveLength(1));
+    expect(harness.sockets[0]!.url).toMatch(/\/api\/v1\/events\/ws\?ticket=tk-1&after=0$/);
+    expect(eventsTicket).toHaveBeenCalledTimes(1);
+
+    pushFrame(harness.sockets[0]!, { type: "ready", cursor: 0 });
+    const live = await waitFor(() => screen.getByTitle("业务事件流实时连接中"));
+    expect(live.getAttribute("data-sync-mode")).toBe("live");
+    expect(live.textContent).toContain("实时");
+    expect(live.querySelector(".tick--ok")).toBeTruthy();
+
+    const inboxBefore = inbox.mock.calls.length;
+    const projectsBefore = listProjects.mock.calls.length;
+    // block.* 事件：只刷新收件箱角标，不刷项目列表。
+    pushFrame(harness.sockets[0]!, {
+      type: "event",
+      seq: 1,
+      event: { seq: 1, kind: "block.opened", object_id: "blk-1" },
+    });
+    await waitFor(() => expect(inbox.mock.calls.length).toBeGreaterThan(inboxBefore));
+    expect(listProjects.mock.calls.length).toBe(projectsBefore);
+
+    // project.* 事件：收件箱与项目列表都刷新。
+    pushFrame(harness.sockets[0]!, {
+      type: "event",
+      seq: 2,
+      event: { seq: 2, kind: "project.updated", object_id: "proj-1" },
+    });
+    await waitFor(() => expect(listProjects.mock.calls.length).toBeGreaterThan(projectsBefore));
+    expect(inbox.mock.calls.length).toBeGreaterThan(inboxBefore);
+
+    // 断线：刻度立刻转「重连中」，等待重连（退避 1s 后重新取票）。
+    act(() => {
+      harness.sockets[0]!.onclose?.({});
+    });
+    await waitFor(() => expect(screen.getByTitle("实时流重连中，已自动降级增量轮询")).toBeTruthy());
+    expect(screen.getByTitle("实时流重连中，已自动降级增量轮询").querySelector(".tick--pending")).toBeTruthy();
+
+    view.unmount();
+    expect(harness.sockets[0]!.closed).toBe(true);
+  });
+
+  it("取票被拒（空票据）时不打开 socket，刻度停在「重连中」", async () => {
+    const harness = eventSocketHarness();
+    const eventsTicket = vi.fn(async () => ({ ticket_id: "tk-1", kind: "events", expires_at: 1, path: "/api/v1/events/ws" }));
+    const client = shellClient({ eventsTicket });
+    const view = render(<App client={client} eventSocketFactory={harness.factory as never} />);
+    await waitFor(() => expect(eventsTicket).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTitle("实时流重连中，已自动降级增量轮询")).toBeTruthy());
+    expect(harness.sockets).toHaveLength(0);
+    view.unmount();
+  });
+});
+
+describe("项目材料子导航与地址栏双向同步（#69）", () => {
+  function materialsClient() {
+    return shellClient({
+      listProjects: vi.fn(async () => ({ projects: projectRows(), workspaceId: "ws-1" })),
+      listTasks: vi.fn(async () => []),
+      listRepositories: vi.fn(async () => []),
+      listBindings: vi.fn(async () => []),
+      listBots: vi.fn(async () => []),
+    });
+  }
+
+  it("?view=projects&tab=materials 直达项目材料子入口：侧栏高亮、面包屑与当前项目已同步", async () => {
+    window.history.replaceState({}, "", "/?view=projects&project=proj-1&tab=materials");
+    const client = materialsClient();
+    render(<App client={client} />);
+    const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
+    const materials = await waitFor(() => within(nav).getByRole("button", { name: "项目材料" }));
+    await waitFor(() => expect(materials.getAttribute("aria-current")).toBe("page"));
+    expect(materials.className).toContain("nav-item--scoped");
+    expect(materials.className).toContain("nav-item--current");
+    const crumbs = screen.getByRole("navigation", { name: "面包屑" });
+    expect(within(crumbs).getByText("项目材料")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "项目" })).toBeTruthy();
+  });
+
+  it("侧栏点「项目材料」把地址栏写成 tab=materials，切去别的子入口再点回来、popstate 回放都同步", async () => {
+    const client = materialsClient();
+    render(<App client={client} />);
+    const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
+    const materials = await waitFor(() => within(nav).getByRole("button", { name: "项目材料" }));
+    await waitFor(() => expect(within(nav).getByRole("button", { name: "逻辑仓库" })).toBeTruthy());
+
+    fireEvent.click(materials);
+    await waitFor(() => expect(window.location.search).toContain("view=projects"));
+    expect(window.location.search).toContain("tab=materials");
+    expect(materials.getAttribute("aria-current")).toBe("page");
+    expect(within(screen.getByRole("navigation", { name: "面包屑" })).getByText("项目材料")).toBeTruthy();
+
+    // 切去「仓库绑定」：当前高亮离开项目材料，地址栏换成 tab=bindings。
+    fireEvent.click(within(nav).getByRole("button", { name: "仓库绑定" }));
+    await waitFor(() => expect(window.location.search).toContain("tab=bindings"));
+    expect(materials.getAttribute("aria-current")).toBeNull();
+
+    // 切回「项目材料」：地址栏重新写成 tab=materials。
+    fireEvent.click(materials);
+    await waitFor(() => expect(window.location.search).toContain("tab=materials"));
+    expect(materials.getAttribute("aria-current")).toBe("page");
+
+    // 浏览器后退 / 前进：popstate 按查询参数回放。
+    window.history.replaceState({}, "", "/?view=projects&project=proj-1&tab=repos");
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() => expect(window.location.search).toContain("tab=repos"));
+    window.history.replaceState({}, "", "/?view=projects&project=proj-1&tab=materials");
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() => expect(materials.getAttribute("aria-current")).toBe("page"));
+  });
+});
+
+describe("? 快捷键速查弹窗（#69）", () => {
+  it("顶栏按钮与 ? 键都能打开速查面板，四组快捷键齐全，Escape 关闭并把焦点还给触发按钮", async () => {
+    const client = shellClient();
+    render(<App client={client} />);
+    const trigger = await waitFor(() => screen.getByRole("button", { name: "键盘快捷键速查" }));
+    expect(trigger.getAttribute("title")).toBe("键盘快捷键速查（?）");
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "键盘快捷键速查" });
+    expect(within(dialog).getByRole("heading", { name: "全局外壳" })).toBeTruthy();
+    expect(within(dialog).getByRole("heading", { name: "主从列表" })).toBeTruthy();
+    expect(within(dialog).getByRole("heading", { name: "收件箱与快处" })).toBeTruthy();
+    expect(within(dialog).getByRole("heading", { name: "终端安全边界" })).toBeTruthy();
+    for (const text of [
+      "打开命令面板",
+      "折叠或展开侧边栏",
+      "打开键盘快捷键速查",
+      "关闭当前最上层浮层或弹窗",
+      "切换行并跟随详情",
+      "选中当前行",
+      "上下切换阻塞并展开快处",
+      "选择快捷解除原因",
+      "标记已读",
+      "确认解除并自动推进下一条",
+    ]) {
+      expect(within(dialog).getByText(text)).toBeTruthy();
+    }
+    // 终端安全红线：可写终端里的一切按键归终端程序。
+    expect(
+      within(dialog).getByText("可写终端（已接管输入）内的一切按键（含 Esc、?、Ctrl+K）100% 归终端程序所有，界面绝不拦截。"),
+    ).toBeTruthy();
+    // 按键用 <kbd> 标出，零 Emoji。
+    expect(within(dialog).getAllByText("⌘K").length).toBeGreaterThan(0);
+    expect(dialog.querySelectorAll("kbd").length).toBeGreaterThan(8);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // 全局 `?` 键直接打开；焦点在 body 时也能呼出。
+    (document.activeElement as HTMLElement | null)?.blur();
+    const ev = fireEvent.keyDown(document.body, { key: "?" });
+    expect(ev).toBe(false);
+    expect(screen.getByRole("dialog", { name: "键盘快捷键速查" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
+  });
+
+  it("输入框、帮助浮层与可写终端里按 ? 不误触发", async () => {
+    const client = shellClient();
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "打开命令面板" })).toBeTruthy());
+
+    // 输入控件：`?` 是控件自己的字符。
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    expect(fireEvent.keyDown(input, { key: "?" })).toBe(true);
+    expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
+
+    const textarea = document.createElement("textarea");
+    document.body.appendChild(textarea);
+    textarea.focus();
+    expect(fireEvent.keyDown(textarea, { key: "?" })).toBe(true);
+
+    // contenteditable 同理。
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    editable.tabIndex = -1;
+    document.body.appendChild(editable);
+    editable.focus();
+    expect(fireEvent.keyDown(editable, { key: "?" })).toBe(true);
+
+    // 字段帮助浮层（.info-tip__popover）里按 ? 不抢。
+    const popover = document.createElement("div");
+    popover.className = "info-tip__popover";
+    popover.tabIndex = -1;
+    document.body.appendChild(popover);
+    popover.focus();
+    expect(fireEvent.keyDown(popover, { key: "?" })).toBe(true);
+
+    // 可写终端：一切按键 100% 归终端程序所有。
+    const term = document.createElement("div");
+    term.className = "terminal terminal--writable";
+    term.tabIndex = -1;
+    document.body.appendChild(term);
+    try {
+      term.focus();
+      expect(document.activeElement).toBe(term);
+      expect(fireEvent.keyDown(term, { key: "?" })).toBe(true);
+      expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
+    } finally {
+      input.remove();
+      textarea.remove();
+      editable.remove();
+      popover.remove();
+      term.remove();
+    }
+  });
+
+  it("已有模态层（命令面板）打开时按 ? 不叠加速查弹窗", async () => {
+    const client = shellClient({
+      listProjects: vi.fn(async () => ({ projects: projectRows(), workspaceId: "ws-1" })),
+      listTasks: vi.fn(async () => []),
+    });
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "打开命令面板" })).toBeTruthy());
+
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+    // 等命令面板自己的异步数据加载落定，免得断言之后才来一次状态更新。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // 焦点在命令面板输入框里、或直接落在 body 上：都不该叠开速查弹窗。
+    fireEvent.keyDown(document.body, { key: "?" });
+    expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+  });
+});

@@ -9,16 +9,26 @@
 //
 // 路由状态与地址栏查询参数双向同步（历史栈可回跳）：?task=&session= 是任务详情
 // 的深链，其余视图走 ?view=inbox|projects|nodes|tasks|terminals&project=&tab=；
-// 回到默认收件箱时地址恢复为干净的 pathname。外壳自己轮询收件箱待处理计数，
-// 无论人在哪个页面，侧栏角标都保持实时准确。
+// 回到默认收件箱时地址恢复为干净的 pathname。外壳的收件箱待处理计数与项目列表
+// 走全站共享的实时业务事件总线（/api/v1/events/ws 一次性票据 WebSocket；替身
+// 客户端或断线时无缝降级为 5 秒增量轮询），无论人在哪个页面，侧栏角标都保持
+// 实时准确；`?` 打开全局快捷键速查。
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { LuWuClient, type ProjectView, type SessionInfo } from "./api/client";
+import {
+  EventBusProvider,
+  useEventStreamMode,
+  type BusinessEventBatch,
+  type EventSocketFactory,
+  type EventStreamMode,
+} from "./features/events/eventBus";
 import { InboxPage } from "./features/inbox/InboxPage";
 import { NodesPage } from "./features/nodes/NodesPage";
 import { ProjectsPage } from "./features/projects/ProjectsPage";
 import { CommandPalette } from "./features/shell/CommandPalette";
+import { ShortcutHelpDialog } from "./features/shell/ShortcutHelpDialog";
 import { SessionControls } from "./features/session/SessionControls";
 import { TaskDetailPage } from "./features/tasks/TaskDetailPage";
 import { TasksPage } from "./features/tasks/TasksPage";
@@ -56,7 +66,7 @@ import {
   IconTerminal,
 } from "./features/ui/icons";
 
-export type ProjectTab = "repos" | "bindings" | "bots";
+export type ProjectTab = "repos" | "bindings" | "bots" | "materials";
 
 export type Route =
   | { name: "inbox" }
@@ -85,6 +95,7 @@ const TAB_LABELS: Record<ProjectTab, string> = {
   repos: "逻辑仓库",
   bindings: "仓库绑定",
   bots: "Bot 成员",
+  materials: "项目材料",
 };
 
 const ACTIVE_PROJECT_KEY = "luwu.activeProjectId";
@@ -110,7 +121,7 @@ function writeStorage(key: string, value: string | null): void {
 }
 
 function isProjectTab(value: string | null): value is ProjectTab {
-  return value === "repos" || value === "bindings" || value === "bots";
+  return value === "repos" || value === "bindings" || value === "bots" || value === "materials";
 }
 
 function currentPathname(): string {
@@ -188,7 +199,12 @@ function initialActiveProjectId(): string {
   return readStorage(ACTIVE_PROJECT_KEY) ?? "";
 }
 
-export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.Element {
+export function App(props: {
+  client?: LuWuClient;
+  autoRestore?: boolean;
+  /** eventSocketFactory 只在测试里注入假 WebSocket；不传就用浏览器的 WebSocket。 */
+  eventSocketFactory?: EventSocketFactory;
+}): JSX.Element {
   const client = useMemo(() => props.client ?? new LuWuClient(), [props.client]);
   // 注入 client 的用例默认直接进入已就绪状态；autoRestore 显式打开时才去问
   // GET /session，用来验证刷新恢复这条路径。
@@ -212,6 +228,7 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
   const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<boolean>(() => readStorage(SIDEBAR_COLLAPSED_KEY) === "1");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [quickCreateOpen, setQuickCreateOpen] = useState(false);
   const [quickProjectName, setQuickProjectName] = useState("");
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
@@ -395,27 +412,17 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     void refreshShellInbox();
   }, [auth, refreshShellInbox]);
 
-  // 事件流有新增就增量刷新一次收件箱（只按服务端游标读，不猜）。
-  useEffect(() => {
-    if (auth !== "ready") return;
-    if (typeof client.eventsAfter !== "function") return;
-    let stop = false;
-    const timer = window.setInterval(() => {
-      if (stop) return;
-      const cursor = inboxCursorRef.current;
-      void Promise.resolve()
-        .then(() => client.eventsAfter(cursor))
-        .then((page) => {
-          if (stop) return;
-          if (page && page.cursor !== cursor) void refreshShellInbox();
-        })
-        .catch(() => undefined);
-    }, 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [auth, client, refreshShellInbox]);
+  // 收到业务事件批次（实时流立到即广播；降级时来自 5 秒增量轮询）：
+  // 一律刷新外壳收件箱角标，带 project.* 前缀的批次顺带刷新项目列表。
+  const handleBusinessEvents = useCallback(
+    (batch: BusinessEventBatch) => {
+      void refreshShellInbox();
+      if (batch.kinds.some((kind) => kind === "project" || kind.startsWith("project."))) {
+        void refreshProjects();
+      }
+    },
+    [refreshProjects, refreshShellInbox],
+  );
 
   // commit 切换视图、同步地址栏，并按调用方要求更新返回来源。
   const commit = useCallback(
@@ -566,8 +573,9 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     writeStorage(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
   }, []);
 
-  // 全局快捷键：⌘K / Ctrl+K 打开命令面板，⌘B / Ctrl+B 折叠侧栏。
-  // 输入控件里的 Ctrl+K / Ctrl+B 属于控件本身；可写终端里的一切按键归终端程序。
+  // 全局快捷键：⌘K / Ctrl+K 打开命令面板，⌘B / Ctrl+B 折叠侧栏，? 打开快捷键速查。
+  // 输入控件里的 Ctrl+K / Ctrl+B 属于控件本身；可写终端里的一切按键归终端程序；
+  // 帮助浮层、已打开的模态层里按 ? 也不抢占（`?` 是浮层内容的一部分）。
   useEffect(() => {
     if (auth !== "ready" || typeof window === "undefined") return;
     const isWritableTerminal = (el: HTMLElement | null): boolean =>
@@ -578,16 +586,29 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
       if (el.isContentEditable) return true;
       return typeof el.closest === "function" && Boolean(el.closest('[contenteditable="true"]'));
     };
+    const inInfoTip = (el: HTMLElement | null): boolean =>
+      Boolean(el && typeof el.closest === "function" && el.closest(".info-tip__popover"));
+    const anyModalOpen = (): boolean =>
+      typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.metaKey && !event.ctrlKey) return;
-      const key = event.key.toLowerCase();
-      if (key !== "k" && key !== "b") return;
+      if (event.isComposing) return;
       const target = event.target instanceof HTMLElement ? event.target : null;
       const active =
         typeof document !== "undefined" && document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
       if (isWritableTerminal(target) || isWritableTerminal(active)) return;
+      if (!event.metaKey && !event.ctrlKey) {
+        // `?`（Shift+/）打开键盘快捷键速查：输入控件、帮助浮层与已打开的模态层里不抢。
+        if (event.key !== "?" || event.altKey) return;
+        const editable = isEditable(target) || isEditable(active);
+        if (editable || inInfoTip(target) || inInfoTip(active) || anyModalOpen()) return;
+        event.preventDefault();
+        setHelpOpen(true);
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (key !== "k" && key !== "b") return;
       const editable = isEditable(target) || isEditable(active);
       if (key === "b") {
         // 输入控件里的 Ctrl+B / ⌘B 是光标移动，不能抢。
@@ -891,7 +912,13 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     route.name === "task" ? activeProjectId : route.name === "tasks" ? route.projectId ?? activeProjectId : "";
 
   return (
-    <div className={`app-shell${collapsed ? " app-shell--collapsed" : ""}`}>
+    <EventBusProvider
+      client={client}
+      socketFactory={props.eventSocketFactory}
+      cursorRef={inboxCursorRef}
+      onBatch={handleBusinessEvents}
+    >
+      <div className={`app-shell${collapsed ? " app-shell--collapsed" : ""}`}>
       <aside className="sidebar">
         <div className="sidebar__brand">
           <span className="brand-mark" aria-hidden="true">
@@ -1052,6 +1079,17 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
                   <IconBot size={14} />
                   <span className="nav-item__label">Bot 成员</span>
                 </button>
+                <button
+                  type="button"
+                  className={navItemClass(isSubTab("materials"), true)}
+                  aria-label="项目材料"
+                  title="项目材料"
+                  aria-current={isSubTab("materials") ? "page" : undefined}
+                  onClick={() => openProjectTab("materials")}
+                >
+                  <IconListChecks size={14} />
+                  <span className="nav-item__label">项目材料</span>
+                </button>
               </>
             )}
 
@@ -1132,6 +1170,7 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             )}
           </div>
           <div className="topbar__tools">
+            <SyncModeBadge />
             <button
               type="button"
               className="cmdk-trigger"
@@ -1141,6 +1180,17 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
               <IconSearch size={14} />
               <span className="cmdk-trigger__label">搜索与命令</span>
               <kbd>⌘K</kbd>
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="键盘快捷键速查"
+              title="键盘快捷键速查（?）"
+              onClick={() => setHelpOpen(true)}
+            >
+              <span aria-hidden="true" style={{ fontFamily: "var(--mono)", fontSize: 13, fontWeight: 600 }}>
+                ?
+              </span>
             </button>
             <ThemeSwitcher mode={theme.mode} onChange={theme.setMode} />
             <SessionControls
@@ -1158,6 +1208,7 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
                 setPasswordEnabled(false);
                 setPendingCount(0);
                 setPaletteOpen(false);
+                setHelpOpen(false);
                 setProjects([]);
                 setActiveProjectId("");
                 setQuickCreateOpen(false);
@@ -1190,7 +1241,9 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
             <ProjectsPage
               client={client}
               activeProjectId={activeProjectId || undefined}
-              initialTab={route.tab}
+              // 外壳的 ProjectTab 已含 "materials"；项目页在本次合入前只认旧三项，
+              // 这里做一次类型兼容断言，合入项目材料页签后即无缝打通。
+              initialTab={route.tab as Parameters<typeof ProjectsPage>[0]["initialTab"]}
               onSelectProject={applyActiveProject}
               onProjectsChanged={refreshProjects}
               onOpenTasks={openTasksFromProject}
@@ -1373,7 +1426,29 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         </Field>
         <Alert message={recoveryError} />
       </ModalDialog>
+      <ShortcutHelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
       <ToastHost />
-    </div>
+      </div>
+    </EventBusProvider>
+  );
+}
+
+// ------------------------------------------------- 顶栏同步刻度（事件流连接状态）
+
+const SYNC_MODE_VIEW: Record<EventStreamMode, { tick: string; label: string; title: string }> = {
+  live: { tick: "tick--ok", label: "实时", title: "业务事件流实时连接中" },
+  reconnecting: { tick: "tick--pending", label: "重连中", title: "实时流重连中，已自动降级增量轮询" },
+  polling: { tick: "tick--readonly", label: "轮询", title: "增量轮询同步中" },
+};
+
+/** SyncModeBadge 是顶栏的只读同步刻度：live 实时 / polling 轮询 / reconnecting 重连中。 */
+function SyncModeBadge(): JSX.Element {
+  const mode = useEventStreamMode();
+  const view = SYNC_MODE_VIEW[mode];
+  return (
+    <span className="badge" data-sync-mode={mode} title={view.title}>
+      <span className={`tick ${view.tick}`} aria-hidden="true" style={{ marginRight: 0, transform: "none" }} />
+      {view.label}
+    </span>
   );
 }
