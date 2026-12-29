@@ -20,6 +20,7 @@ import type {
   BotConfigView,
   BotView,
   LuWuClient,
+  MaterialView,
   NodeView,
   ProjectView,
   ProvisionJobView,
@@ -37,6 +38,7 @@ import {
   ModalDialog,
   SegmentedTabs,
   Select,
+  TextArea,
   TextInput,
   describeError,
   formatTime,
@@ -60,8 +62,8 @@ export type ProjectsPageProps = {
   onOpenTasks?: (projectId: string) => void;
   /** 外壳里当前选中的项目：配合 initialTab 打开时自动选中它。 */
   activeProjectId?: string;
-  /** 从侧栏子入口进来时直接落到对应子页签（逻辑仓库 / 仓库绑定 / Bot 成员）。 */
-  initialTab?: ProjectTab;
+  /** 从侧栏子入口进来时直接落到对应子页签（逻辑仓库 / 仓库绑定 / Bot 成员 / 项目材料）。 */
+  initialTab?: string;
   /** 用户在本页选中某个项目时通知外壳记住。 */
   onSelectProject?: (projectId: string) => void;
   /** 项目列表发生写操作（新建 / 改名）后通知外壳刷新。 */
@@ -244,7 +246,108 @@ const BOT_COST_INFO: InfoContent = {
   summary: "执行成本的来源；无法确认时选「未知」，不会记成零成本。",
 };
 
-type ProjectTab = "repos" | "bindings" | "bots";
+const BOT_MAX_CONCURRENCY_EDIT_INFO: InfoContent = {
+  summary: "调整并发名额上限只影响之后的新派发；已经占用名额的执行会继续占用，直到它们结束或被确认释放。",
+  constraints: ["正整数，至少为 1"],
+  examples: [{ value: "1" }],
+};
+
+// 项目材料（Issue #68）：字段说明口径与 /projects/{id}/materials 接口一致。
+const MATERIAL_NAME_INFO: InfoContent = {
+  summary: "材料在本项目内的显示名，同一项目内不能重名。",
+  constraints: ["同一项目内唯一"],
+  examples: [{ label: "设计约定", value: "接口约定" }],
+};
+
+const MATERIAL_SCOPE_INFO: InfoContent = {
+  summary: "材料的使用边界：项目共用、仅供某个 Bot 使用，或仅供某条任务使用。",
+  examples: [{ value: "project" }, { value: "bot" }, { value: "task" }],
+};
+
+const MATERIAL_SENSITIVITY_INFO: InfoContent = {
+  summary: "敏感材料不会默认进入上下文：每个版本都要单独授予读取授权，授权不会自动延续到新版本。",
+  constraints: ["普通：默认可用", "敏感：逐版本显式授权"],
+};
+
+const MATERIAL_SOURCE_REF_INFO: InfoContent = {
+  summary: "材料出处的引用（例如设计文档路径或链接），只作记录，可为空。",
+};
+
+const MATERIAL_CONTENT_INFO: InfoContent = {
+  summary: "材料正文会存进服务端本地 blob，接口不会再把正文回传；页面只显示摘要与字节数。",
+};
+
+const MATERIAL_NOTE_INFO: InfoContent = {
+  summary: "只作记录的备注，可留空。",
+};
+
+const MATERIAL_VERSION_CONTENT_INFO: InfoContent = {
+  summary: "新版本正文会存成独立版本，旧版本与指向它的预检保持不变。",
+};
+
+const MATERIAL_AUTH_REASON_INFO: InfoContent = {
+  summary: "写下授予或撤回读取授权的依据，会记入审计。",
+};
+
+type ProjectTab = "repos" | "bindings" | "bots" | "materials";
+
+const PROJECT_TABS: readonly ProjectTab[] = ["repos", "bindings", "bots", "materials"];
+
+function isProjectTab(value: string | undefined): value is ProjectTab {
+  return value !== undefined && (PROJECT_TABS as readonly string[]).includes(value);
+}
+
+/** 常见编程工具预设：节点能力快照读不到时也能一键点选，不用手敲。 */
+const DEFAULT_TOOL_PRESETS = ["codex", "claude", "pi"];
+
+/** 合并探测到的工具名与预设工具名，保持顺序并去重。 */
+function mergeToolNames(detected: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of [...detected, ...DEFAULT_TOOL_PRESETS]) {
+    const name = raw.trim();
+    if (name !== "" && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+const RUNWAY_BOX: CSSProperties = {
+  marginTop: 14,
+  padding: "10px 12px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-card)",
+};
+const RUNWAY_HEAD: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 8,
+  flexWrap: "wrap",
+};
+const RUNWAY_LIST: CSSProperties = {
+  listStyle: "none",
+  margin: "10px 0 0",
+  padding: 0,
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+};
+const RUNWAY_STEP: CSSProperties = { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" };
+const RUNWAY_STEP_LABEL: CSSProperties = { fontWeight: 600, minWidth: 76 };
+
+// 渐进式 Bot 表单里的高级设置折叠区与工具快捷芯片。
+const ADVANCED_DETAILS: CSSProperties = {
+  marginTop: 10,
+  padding: "8px 10px",
+  border: "1px dashed var(--border-subtle)",
+  borderRadius: 4,
+};
+const ADVANCED_SUMMARY: CSSProperties = {
+  cursor: "pointer",
+  fontSize: 12.5,
+  fontWeight: 600,
+  color: "var(--text-secondary)",
+};
 
 export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   const { client } = props;
@@ -573,21 +676,25 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
 function ProjectDetail(props: {
   client: LuWuClient;
   project: ProjectView;
-  initialTab?: ProjectTab;
+  initialTab?: string;
   onRename: (project: ProjectView) => void;
   onOpenTasks?: (projectId: string) => void;
 }): JSX.Element {
   const { client, project, initialTab, onRename, onOpenTasks } = props;
-  const [tab, setTab] = useState<ProjectTab>(initialTab ?? "repos");
+  const [tab, setTab] = useState<ProjectTab>(() => (isProjectTab(initialTab) ? initialTab : "repos"));
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
+    if (isProjectTab(initialTab)) setTab(initialTab);
   }, [initialTab]);
   const [repositories, setRepositories] = useState<RepositoryView[] | null>(null);
   const [bindings, setBindings] = useState<BindingView[] | null>(null);
   const [bots, setBots] = useState<BotView[] | null>(null);
+  const [materials, setMaterials] = useState<MaterialView[] | null>(null);
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [error, setError] = useState<string | null>(null);
+  // 就绪跑道的收起 / 展开由用户决定；null 表示还没手动切过，按「未全齐就展开」走。
+  // 不写 localStorage：保持本页无存储的既有行为。
+  const [runwayOverride, setRunwayOverride] = useState<boolean | null>(null);
   // 分发属于显式启用的托管路径：null 表示这个客户端报不了托管状态（旧服务 / 替身），
   // 那时只看客户端有没有分发接口；服务端明确报了 enabled=false 就不出现分发入口。
   const [managedEnabled, setManagedEnabled] = useState<boolean | null>(null);
@@ -599,18 +706,24 @@ function ProjectDetail(props: {
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
     setError(null);
+    // 能力守卫：老替身客户端没实现 listMaterials 时按空清单处理，页签照常可用。
+    const materialList = hasClientMethod(client, "listMaterials")
+      ? client.listMaterials(project.id).catch(() => [] as MaterialView[])
+      : Promise.resolve([] as MaterialView[]);
     try {
-      const [repos, binds, botList, nodeList] = await Promise.all([
+      const [repos, binds, botList, nodeList, materialRows] = await Promise.all([
         client.listRepositories(project.id),
         client.listBindings(project.id),
         client.listBots(project.id),
         client.listNodes().catch(() => [] as NodeView[]),
+        materialList,
       ]);
       if (ticket !== loadRef.current) return;
       setRepositories(repos);
       setBindings(binds);
       setBots(botList);
       setNodes(nodeList);
+      setMaterials(materialRows);
     } catch (err) {
       if (ticket !== loadRef.current) return;
       setError(describeError(err));
@@ -634,8 +747,80 @@ function ProjectDetail(props: {
     };
   }, [refresh]);
 
+  // 换项目时把手动收起 / 展开重置回默认（按新项目的就绪状态决定）。
+  useEffect(() => {
+    setRunwayOverride(null);
+  }, [project.id]);
+
   const canDistribute =
     hasClientMethod(client, "distributeRepository") && (managedEnabled === null || managedEnabled);
+
+  // 四步就绪跑道：只按当前已读到的 nodes / repositories / bindings / bots 计算，绝不编造状态。
+  const runwayLoading = repositories === null || bindings === null || bots === null;
+  const confirmedNodes = nodes.filter((n) => n.identity_state === "confirmed").length;
+  const repoCount = repositories?.length ?? 0;
+  const bindingRows = bindings ?? [];
+  const confirmedBindings = bindingRows.filter((b) => b.state === "confirmed").length;
+  const botRows = bots ?? [];
+  const usableBots = botRows.filter((b) => b.enabled && Boolean(b.current_version)).length;
+  const runwaySteps: {
+    key: string;
+    label: string;
+    done: boolean;
+    summary: string;
+    action?: { label: string; onClick: () => void };
+    hint?: string;
+  }[] = [
+    {
+      key: "node",
+      label: "可信节点",
+      done: confirmedNodes > 0,
+      summary: nodes.length === 0 ? "还没有登记节点" : `${confirmedNodes}/${nodes.length} 台节点身份已确认`,
+      action:
+        confirmedNodes > 0
+          ? undefined
+          : { label: "刷新就绪状态", onClick: () => void refresh() },
+      hint:
+        confirmedNodes > 0
+          ? undefined
+          : nodes.length === 0
+            ? "先到「节点」页登记一台节点并发起观测检查。"
+            : "到「节点」页发起观测检查并确认身份后，再刷新这里。",
+    },
+    {
+      key: "repo",
+      label: "逻辑仓库",
+      done: repoCount > 0,
+      summary: repoCount > 0 ? `已登记 ${repoCount} 个逻辑仓库` : "还没有登记逻辑仓库",
+      action: repoCount > 0 ? undefined : { label: "去登记仓库", onClick: () => setTab("repos") },
+    },
+    {
+      key: "binding",
+      label: "已确认绑定",
+      done: confirmedBindings > 0,
+      summary:
+        bindingRows.length === 0
+          ? "还没有仓库绑定"
+          : `已确认 ${confirmedBindings}/${bindingRows.length} 条绑定`,
+      action:
+        confirmedBindings > 0
+          ? undefined
+          : { label: "去确认绑定", onClick: () => setTab("bindings") },
+    },
+    {
+      key: "bot",
+      label: "可用 Bot",
+      done: usableBots > 0,
+      summary:
+        botRows.length === 0
+          ? "还没有 Bot"
+          : `可用 Bot ${usableBots}/${botRows.length} 个`,
+      action: usableBots > 0 ? undefined : { label: "去准备 Bot", onClick: () => setTab("bots") },
+    },
+  ];
+  const readyCount = runwaySteps.filter((step) => step.done).length;
+  const allReady = readyCount === runwaySteps.length;
+  const runwayExpanded = runwayOverride ?? !allReady;
 
   return (
     <>
@@ -668,6 +853,71 @@ function ProjectDetail(props: {
       />
       <Alert message={error} />
 
+      <section aria-label="项目就绪进度" style={RUNWAY_BOX}>
+        {runwayLoading ? (
+          <p className="label loading-line" style={{ margin: 0 }}>
+            正在读取项目就绪状态……
+          </p>
+        ) : (
+          <>
+            <div style={RUNWAY_HEAD}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span
+                  className={`tick tick--${allReady ? "ok" : "pending"}`}
+                  style={{ marginRight: 0 }}
+                  aria-hidden="true"
+                />
+                <span style={{ fontWeight: 600 }}>项目就绪跑道</span>
+                <span className="label" style={{ margin: 0 }}>
+                  {allReady
+                    ? "四步就绪：可信节点、逻辑仓库、已确认绑定、可用 Bot 均已就绪"
+                    : `已完成 ${readyCount}/${runwaySteps.length} 步`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="button button--sm button--quiet"
+                aria-expanded={runwayExpanded}
+                onClick={() => setRunwayOverride(!runwayExpanded)}
+              >
+                {runwayExpanded ? "收起引导" : "展开就绪引导"}
+              </button>
+            </div>
+            {runwayExpanded && (
+              <ol aria-label="就绪步骤" style={RUNWAY_LIST}>
+                {runwaySteps.map((step) => (
+                  <li key={step.key} style={RUNWAY_STEP}>
+                    <span
+                      className={`tick tick--${step.done ? "ok" : "pending"}`}
+                      style={{ marginRight: 0 }}
+                      aria-hidden="true"
+                    />
+                    <span style={RUNWAY_STEP_LABEL}>{step.label}</span>
+                    <span className="label" style={{ margin: 0 }}>
+                      {step.summary}
+                    </span>
+                    {!step.done && step.action && (
+                      <button
+                        type="button"
+                        className="button button--sm"
+                        onClick={step.action.onClick}
+                      >
+                        {step.action.label}
+                      </button>
+                    )}
+                    {!step.done && step.hint && (
+                      <span className="label" style={{ margin: 0 }}>
+                        {step.hint}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+            )}
+          </>
+        )}
+      </section>
+
       <div style={{ marginTop: 14 }}>
         <SegmentedTabs<ProjectTab>
           label="项目子视图"
@@ -677,6 +927,7 @@ function ProjectDetail(props: {
             { value: "repos", label: "逻辑仓库", count: repositories?.length },
             { value: "bindings", label: "仓库绑定", count: bindings?.length },
             { value: "bots", label: "Bot 成员", count: bots?.length },
+            { value: "materials", label: "项目材料", count: materials?.length },
           ]}
         />
       </div>
@@ -705,7 +956,21 @@ function ProjectDetail(props: {
           />
         )}
         {tab === "bots" && (
-          <BotSection client={client} projectId={project.id} bots={bots} onChanged={refresh} />
+          <BotSection
+            client={client}
+            projectId={project.id}
+            bots={bots}
+            nodes={nodes}
+            onChanged={refresh}
+          />
+        )}
+        {tab === "materials" && (
+          <MaterialSection
+            client={client}
+            projectId={project.id}
+            materials={materials}
+            onChanged={refresh}
+          />
         )}
       </div>
 
@@ -1560,20 +1825,548 @@ function BindingConfirmDialog(props: {
   );
 }
 
+// ---------------------------------------------------------------- 项目材料
+
+function materialScopeLabel(scope: string): string {
+  switch (scope) {
+    case "project":
+      return "项目";
+    case "bot":
+      return "Bot";
+    case "task":
+      return "任务";
+    default:
+      return scope || "—";
+  }
+}
+
+const MATERIAL_LIST: CSSProperties = { marginTop: 10 };
+
+/**
+ * MaterialSection 是项目详情的第 4 个子页签：材料正文不回传，页面只展示摘要与大小；
+ * 敏感材料的读取授权按「材料 + 版本」生效，追加新版本或撤回后都要重新确认。
+ */
+function MaterialSection(props: {
+  client: LuWuClient;
+  projectId: string;
+  materials: MaterialView[] | null;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, projectId, materials, onChanged } = props;
+  const [createOpen, setCreateOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [scope, setScope] = useState("project");
+  const [sensitivity, setSensitivity] = useState("normal");
+  const [sourceRef, setSourceRef] = useState("");
+  const [content, setContent] = useState("");
+  const [note, setNote] = useState("");
+  const [versionTarget, setVersionTarget] = useState<MaterialView | null>(null);
+  const [versionContent, setVersionContent] = useState("");
+  const [versionNote, setVersionNote] = useState("");
+  const [authTarget, setAuthTarget] = useState<{ material: MaterialView; granted: boolean } | null>(
+    null,
+  );
+  const [authReason, setAuthReason] = useState("");
+  const create = useAction();
+  const versionAction = useAction();
+  const authAction = useAction();
+
+  const canCreate = hasClientMethod(client, "createMaterial");
+  const canVersion = hasClientMethod(client, "createMaterialVersion");
+  const canAuthorize = hasClientMethod(client, "authorizeMaterialVersion");
+
+  const openCreate = () => {
+    create.clear();
+    setName("");
+    setScope("project");
+    setSensitivity("normal");
+    setSourceRef("");
+    setContent("");
+    setNote("");
+    setCreateOpen(true);
+  };
+  const closeCreate = () => {
+    if (create.busy) return;
+    setCreateOpen(false);
+    create.clear();
+  };
+  const submitCreate = async () => {
+    const materialName = name.trim();
+    if (!materialName || content.trim() === "") return;
+    const ok = await create.run(async () => {
+      await client.createMaterial(projectId, {
+        name: materialName,
+        scope,
+        sensitivity,
+        source_ref: sourceRef.trim(),
+        content,
+        note: note.trim(),
+      });
+      await onChanged();
+    });
+    if (ok) {
+      setCreateOpen(false);
+      create.clear();
+    }
+  };
+
+  const openVersion = (material: MaterialView) => {
+    versionAction.clear();
+    setVersionContent("");
+    setVersionNote("");
+    setVersionTarget(material);
+  };
+  const closeVersion = () => {
+    if (versionAction.busy) return;
+    setVersionTarget(null);
+    versionAction.clear();
+  };
+  const submitVersion = async () => {
+    if (!versionTarget || versionContent.trim() === "") return;
+    const target = versionTarget;
+    const ok = await versionAction.run(async () => {
+      await client.createMaterialVersion(
+        target.id,
+        { content: versionContent, note: versionNote.trim() },
+        target.current_revision,
+      );
+      await onChanged();
+    });
+    if (ok) {
+      setVersionTarget(null);
+      versionAction.clear();
+    }
+  };
+
+  const openAuth = (material: MaterialView, granted: boolean) => {
+    authAction.clear();
+    setAuthReason("");
+    setAuthTarget({ material, granted });
+  };
+  const closeAuth = () => {
+    if (authAction.busy) return;
+    setAuthTarget(null);
+    authAction.clear();
+  };
+  const submitAuth = async () => {
+    if (!authTarget) return;
+    const { material, granted } = authTarget;
+    const ok = await authAction.run(async () => {
+      await client.authorizeMaterialVersion(material.id, material.current_revision, {
+        granted,
+        reason: authReason.trim(),
+      });
+      await onChanged();
+    });
+    if (ok) {
+      setAuthTarget(null);
+      authAction.clear();
+    }
+  };
+
+  return (
+    <section aria-label="项目材料">
+      <div className="panel__head">
+        <h4 className="section__title">项目材料</h4>
+        {canCreate && (
+          <button type="button" className="button button--sm" onClick={openCreate}>
+            <IconPlus size={14} />
+            登记材料
+          </button>
+        )}
+      </div>
+      <p className="label section__note">
+        材料正文保存在服务端本地，接口不回传正文。敏感材料不会默认进入上下文：每个版本要单独授予读取授权，追加新版本后旧授权不会自动延续。
+      </p>
+
+      {materials === null && <p className="label loading-line">正在读取材料……</p>}
+      {materials !== null && materials.length === 0 && <p className="label">这个项目还没有登记材料。</p>}
+      {materials !== null && materials.length > 0 && (
+        <ul className="rows" aria-label="材料列表" style={MATERIAL_LIST}>
+          {materials.map((material) => {
+            const sensitive = material.sensitivity === "sensitive";
+            const version = material.version ?? null;
+            const digest = version?.content_digest ?? "";
+            const authorized = version?.authorized === true;
+            return (
+              <li className="row" key={material.id}>
+                <div>
+                  <div className="row__headline">
+                    <span className="row__title">{material.name}</span>
+                    {sensitive ? (
+                      <span className="badge badge--warning">敏感</span>
+                    ) : (
+                      <span className="badge">普通</span>
+                    )}
+                    <span className="badge">修订 {material.current_revision}</span>
+                  </div>
+                  <Facts
+                    rows={[
+                      ["材料 ID", <CopyableValue value={material.id} label="复制材料 ID" />],
+                      ["作用域", materialScopeLabel(material.scope)],
+                      ["当前修订", `第 ${material.current_revision} 版`],
+                      [
+                        "内容摘要",
+                        digest ? (
+                          <span style={{ overflowWrap: "anywhere" }}>
+                            <CopyableValue value={digest} label="复制材料内容摘要" />
+                          </span>
+                        ) : (
+                          "—"
+                        ),
+                      ],
+                      ["字节数", version ? `${version.byte_size} 字节` : "—"],
+                      [
+                        "授权状态",
+                        sensitive ? (
+                          authorized ? (
+                            <span className="badge badge--ok">已授权</span>
+                          ) : (
+                            <span className="badge badge--danger">未授权</span>
+                          )
+                        ) : (
+                          <span className="badge badge--ok">普通材料默认可用</span>
+                        ),
+                      ],
+                      ["来源引用", material.source_ref || "—"],
+                      ["备注", version?.note || "—"],
+                    ]}
+                  />
+                </div>
+                <div className="row__actions">
+                  {canVersion && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openVersion(material)}
+                    >
+                      追加新版本
+                    </button>
+                  )}
+                  {sensitive && canAuthorize && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openAuth(material, !authorized)}
+                    >
+                      {authorized ? "撤回读取授权" : "授予读取授权"}
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <Drawer
+        open={createOpen}
+        width="lg"
+        title="登记材料"
+        subtitle="登记后当前版本是第 1 版；敏感材料登记后需要显式授权才能进入上下文。"
+        onClose={closeCreate}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeCreate}
+              disabled={create.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitCreate()}
+              disabled={create.busy || !name.trim() || content.trim() === ""}
+            >
+              登记材料
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitCreate();
+          }}
+        >
+          <Field label="材料名称" info={MATERIAL_NAME_INFO}>
+            <TextInput
+              aria-label="材料名称"
+              value={name}
+              placeholder="例如：接口约定"
+              onChange={(ev) => setName(ev.target.value)}
+            />
+          </Field>
+          <Field label="作用域" info={MATERIAL_SCOPE_INFO}>
+            <Select
+              aria-label="作用域"
+              value={scope}
+              onChange={(ev) => setScope(ev.target.value)}
+            >
+              <option value="project">项目（project）</option>
+              <option value="bot">Bot（bot）</option>
+              <option value="task">任务（task）</option>
+            </Select>
+          </Field>
+          <Field label="敏感级别" info={MATERIAL_SENSITIVITY_INFO}>
+            <Select
+              aria-label="敏感级别"
+              value={sensitivity}
+              onChange={(ev) => setSensitivity(ev.target.value)}
+            >
+              <option value="normal">普通（默认可用）</option>
+              <option value="sensitive">敏感（逐版本显式授权）</option>
+            </Select>
+          </Field>
+          <Field label="来源引用（可选）" info={MATERIAL_SOURCE_REF_INFO}>
+            <TextInput
+              aria-label="来源引用"
+              value={sourceRef}
+              placeholder="例如：docs/contract.md"
+              onChange={(ev) => setSourceRef(ev.target.value)}
+            />
+          </Field>
+          <Field label="材料正文" info={MATERIAL_CONTENT_INFO}>
+            <TextArea
+              aria-label="材料正文"
+              rows={5}
+              value={content}
+              placeholder="粘贴材料正文；正文不会经接口回传"
+              onChange={(ev) => setContent(ev.target.value)}
+            />
+          </Field>
+          <Field label="备注（可选）" info={MATERIAL_NOTE_INFO}>
+            <TextInput
+              aria-label="备注"
+              value={note}
+              placeholder="例如：与客户端第 2 版对齐"
+              onChange={(ev) => setNote(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={create.error} />
+      </Drawer>
+
+      <ModalDialog
+        open={versionTarget !== null}
+        title={versionTarget ? `追加新版本：${versionTarget.name}` : "追加新版本"}
+        subtitle="新版本会带上页面读到的材料修订（If-Match）；旧版本与引用它的预检保持不变。"
+        onClose={closeVersion}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeVersion}
+              disabled={versionAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitVersion()}
+              disabled={versionAction.busy || versionContent.trim() === ""}
+            >
+              保存新版本
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitVersion();
+          }}
+        >
+          <p className="label" style={{ margin: 0 }}>
+            敏感材料追加新版本后，旧版本上的读取授权不会自动延续，必须对新版本重新授权。
+          </p>
+          <Field label="新版本正文" info={MATERIAL_VERSION_CONTENT_INFO}>
+            <TextArea
+              aria-label="新版本正文"
+              rows={5}
+              value={versionContent}
+              placeholder="粘贴新版本材料正文"
+              onChange={(ev) => setVersionContent(ev.target.value)}
+            />
+          </Field>
+          <Field label="版本备注（可选）" info={MATERIAL_NOTE_INFO}>
+            <TextInput
+              aria-label="版本备注"
+              value={versionNote}
+              placeholder="例如：补充第 3 节验收口径"
+              onChange={(ev) => setVersionNote(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={versionAction.error} />
+      </ModalDialog>
+
+      <ModalDialog
+        open={authTarget !== null}
+        title={
+          authTarget?.granted
+            ? `授予读取授权：${authTarget.material.name}`
+            : `撤回读取授权：${authTarget ? authTarget.material.name : ""}`
+        }
+        subtitle={
+          authTarget
+            ? `作用范围仅限当前第 ${authTarget.material.current_revision} 版；追加新版本后需要重新授权。`
+            : undefined
+        }
+        onClose={closeAuth}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeAuth}
+              disabled={authAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className={`button ${authTarget?.granted ? "button--primary" : "button--danger"}`}
+              onClick={() => void submitAuth()}
+              disabled={authAction.busy}
+            >
+              {authTarget?.granted ? "确认授予" : "确认撤回"}
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitAuth();
+          }}
+        >
+          <p className="label" style={{ margin: 0 }}>
+            {authTarget?.granted
+              ? `授权后，第 ${authTarget.material.current_revision} 版的敏感材料可以被装配读取。授权只对这一版生效，追加新版本不会自动继承。`
+              : authTarget
+                ? `撤回后，第 ${authTarget.material.current_revision} 版的敏感材料不再进入上下文，直到重新授权。`
+                : ""}
+          </p>
+          <Field label="依据（可选）" info={MATERIAL_AUTH_REASON_INFO}>
+            <TextInput
+              aria-label="授权依据"
+              value={authReason}
+              placeholder={
+                authTarget?.granted ? "例如：已核对脱敏范围" : "例如：材料已作废"
+              }
+              onChange={(ev) => setAuthReason(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={authAction.error} />
+      </ModalDialog>
+    </section>
+  );
+}
+
 function BotSection(props: {
   client: LuWuClient;
   projectId: string;
   bots: BotView[] | null;
+  nodes: NodeView[];
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, bots, onChanged } = props;
+  const { client, projectId, bots, nodes, onChanged } = props;
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
   const [draft, setDraft] = useState<BotConfigDraft>(emptyDraft);
   const [versioning, setVersioning] = useState<{ bot: BotView; draft: BotConfigDraft } | null>(null);
+  const [concurrencyTarget, setConcurrencyTarget] = useState<{ bot: BotView; value: string } | null>(
+    null,
+  );
+  // 编程工具快捷芯片：节点能力快照里观测到的可用工具在前，常见预设兜底在后。
+  const [toolSuggestions, setToolSuggestions] = useState<string[]>(() => mergeToolNames([]));
   const create = useAction();
   const version = useAction();
+  const toggleAction = useAction();
+  const concurrencyAction = useAction();
+  const canUpdateBot = hasClientMethod(client, "updateBot");
+
+  // 只读有可信快照的节点的工具观测；读不到就退回预设，不编造工具名。
+  const snapshotKey = nodes
+    .filter((node) => Boolean(node.trusted_capability_snapshot_id))
+    .map((node) => `${node.id}|${node.trusted_capability_snapshot_id}`)
+    .join(",");
+
+  useEffect(() => {
+    if (!hasClientMethod(client, "listNodeCapabilities") || snapshotKey === "") {
+      setToolSuggestions(mergeToolNames([]));
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const detected: string[] = [];
+      for (const entry of snapshotKey.split(",")) {
+        const nodeId = entry.split("|")[0] ?? "";
+        if (nodeId === "") continue;
+        try {
+          const caps = await client.listNodeCapabilities(nodeId);
+          for (const cap of caps ?? []) {
+            if (!cap.trusted) continue;
+            for (const tool of cap.tools ?? []) {
+              if (tool.available && tool.name) detected.push(tool.name);
+            }
+          }
+        } catch {
+          // 单个节点的能力读不到不影响其它节点与预设工具名。
+        }
+      }
+      if (cancelled) return;
+      setToolSuggestions(mergeToolNames(detected));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, snapshotKey]);
+
+  const toggleEnabled = async (bot: BotView) => {
+    if (!canUpdateBot) return;
+    await toggleAction.run(async () => {
+      await client.updateBot(bot.id, { enabled: !bot.enabled }, bot.revision);
+      await onChanged();
+    });
+  };
+
+  const openConcurrency = (bot: BotView) => {
+    concurrencyAction.clear();
+    setConcurrencyTarget({ bot, value: String(bot.max_concurrency) });
+  };
+  const closeConcurrency = () => {
+    if (concurrencyAction.busy) return;
+    setConcurrencyTarget(null);
+    concurrencyAction.clear();
+  };
+  const concurrencyValue = concurrencyTarget?.value.trim() ?? "";
+  const parsedConcurrencyEdit = Number.parseInt(concurrencyValue, 10);
+  const validConcurrencyEdit =
+    /^\d+$/.test(concurrencyValue) && Number.isFinite(parsedConcurrencyEdit) && parsedConcurrencyEdit > 0;
+  const submitConcurrency = async () => {
+    if (!concurrencyTarget || !validConcurrencyEdit) return;
+    const target = concurrencyTarget.bot;
+    const ok = await concurrencyAction.run(async () => {
+      await client.updateBot(target.id, { max_concurrency: parsedConcurrencyEdit }, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setConcurrencyTarget(null);
+      concurrencyAction.clear();
+    }
+  };
 
   const openCreate = () => {
     create.clear();
@@ -1681,6 +2474,26 @@ function BotSection(props: {
                 />
               </div>
               <div className="row__actions">
+                {canUpdateBot && (
+                  <>
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => void toggleEnabled(bot)}
+                      disabled={toggleAction.busy}
+                    >
+                      {bot.enabled ? "停用" : "启用"}
+                    </button>
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openConcurrency(bot)}
+                      disabled={concurrencyAction.busy}
+                    >
+                      调整并发
+                    </button>
+                  </>
+                )}
                 <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
                   新增版本
                 </button>
@@ -1689,12 +2502,13 @@ function BotSection(props: {
           ))}
         </ul>
       )}
+      <Alert message={toggleAction.error} />
 
       <Drawer
         open={creating}
         width="lg"
         title="创建 Bot"
-        subtitle="配置项按三组排布；缺必填项不做前端补全，交服务端校验并把错误码原样带回。"
+        subtitle="先填名字、角色与编程工具三项核心；并发、作用域与预算已设推荐默认值，需要时展开高级设置。"
         onClose={closeCreate}
         footer={
           <>
@@ -1726,6 +2540,7 @@ function BotSection(props: {
           <BotConfigGroups
             draft={draft}
             onChange={setDraft}
+            toolSuggestions={toolSuggestions}
             identity={{
               name,
               onNameChange: setName,
@@ -1773,10 +2588,65 @@ function BotSection(props: {
           <BotConfigGroups
             draft={versioning?.draft ?? emptyDraft()}
             onChange={(next) => setVersioning((cur) => (cur ? { ...cur, draft: next } : cur))}
+            toolSuggestions={toolSuggestions}
+            advancedOpen
           />
         </form>
         <Alert message={version.error} />
       </Drawer>
+
+      <ModalDialog
+        open={concurrencyTarget !== null}
+        title={
+          concurrencyTarget
+            ? `调整并发名额上限：${concurrencyTarget.bot.name}`
+            : "调整并发名额上限"
+        }
+        subtitle="只影响之后的新派发；已经占用名额的执行会继续占用，直到它们结束或被确认释放。"
+        onClose={closeConcurrency}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeConcurrency}
+              disabled={concurrencyAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitConcurrency()}
+              disabled={concurrencyAction.busy || !validConcurrencyEdit}
+            >
+              保存并发上限
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitConcurrency();
+          }}
+        >
+          <Field label="并发名额上限" info={BOT_MAX_CONCURRENCY_EDIT_INFO}>
+            <TextInput
+              aria-label="并发名额上限"
+              mono
+              type="number"
+              min={1}
+              value={concurrencyTarget?.value ?? ""}
+              onChange={(ev) =>
+                setConcurrencyTarget((cur) => (cur ? { ...cur, value: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={concurrencyAction.error} />
+      </ModalDialog>
     </section>
   );
 }
@@ -1854,6 +2724,9 @@ function splitList(raw: string): string[] {
 
 /**
  * BotConfigGroups 把配置项分三组排布（身份与调度 / 编程工具与作用域 / 上下文预算与成本）。
+ * 渐进式披露（Issue #68）：首屏只突出「Bot 名字、角色、编程工具名」三项核心，
+ * 低频高级项（并发名额、约定、允许的工具、作用域、上下文预算与成本）收进语义化
+ * `<details>`；控件始终留在 DOM 中，既有按 aria-label 查找的用法照常可用。
  * 创建 Bot 时额外带上只属于 Bot 本体的两项：名字与并发名额上限。
  */
 function BotConfigGroups(props: {
@@ -1865,9 +2738,17 @@ function BotConfigGroups(props: {
     maxConcurrency: string;
     onMaxConcurrencyChange: (value: string) => void;
   };
+  /** 候选编程工具名（探测到的可用工具 + 常见预设），点一下就填入工具名。 */
+  toolSuggestions?: string[];
+  /** 高级项是否默认展开：新建时收起，追加版本时展开看全量配置。 */
+  advancedOpen?: boolean;
 }): JSX.Element {
   const { draft, identity, onChange } = props;
   const set = (patch: Partial<BotConfigDraft>) => onChange({ ...draft, ...patch });
+  const tools = props.toolSuggestions ?? mergeToolNames([]);
+  const [schedulingOpen, setSchedulingOpen] = useState(props.advancedOpen === true);
+  const [toolScopeOpen, setToolScopeOpen] = useState(props.advancedOpen === true);
+  const [budgetOpen, setBudgetOpen] = useState(props.advancedOpen === true);
   return (
     <>
       <fieldset className="itemset">
@@ -1883,17 +2764,6 @@ function BotConfigGroups(props: {
               />
             </Field>
           )}
-          {identity && (
-            <Field label="并发名额上限" info={BOT_CONCURRENCY_INFO}>
-              <TextInput
-                aria-label="并发名额上限"
-                mono
-                placeholder="例如：1"
-                value={identity.maxConcurrency}
-                onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
-              />
-            </Field>
-          )}
           <Field label="角色" info={BOT_ROLE_INFO}>
             <TextInput
               aria-label="角色"
@@ -1902,15 +2772,41 @@ function BotConfigGroups(props: {
               placeholder="例如：实现工程师"
             />
           </Field>
-          <Field label="约定（可选）" info={BOT_CONVENTIONS_INFO}>
-            <TextInput
-              aria-label="约定（可选）"
-              value={draft.conventions}
-              onChange={(ev) => set({ conventions: ev.target.value })}
-              placeholder="例如：交付前先补测试"
-            />
-          </Field>
         </div>
+        <details style={ADVANCED_DETAILS} open={schedulingOpen}>
+          <summary
+            style={ADVANCED_SUMMARY}
+            onClick={(ev) => {
+              ev.preventDefault();
+              setSchedulingOpen((open) => !open);
+            }}
+          >
+            {identity
+              ? "高级调度：并发名额上限 · 约定（已设推荐默认值）"
+              : "高级：约定（可选）"}
+          </summary>
+          <div style={GROUP_GRID}>
+            {identity && (
+              <Field label="并发名额上限" info={BOT_CONCURRENCY_INFO}>
+                <TextInput
+                  aria-label="并发名额上限"
+                  mono
+                  placeholder="例如：1"
+                  value={identity.maxConcurrency}
+                  onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
+                />
+              </Field>
+            )}
+            <Field label="约定（可选）" info={BOT_CONVENTIONS_INFO}>
+              <TextInput
+                aria-label="约定（可选）"
+                value={draft.conventions}
+                onChange={(ev) => set({ conventions: ev.target.value })}
+                placeholder="例如：交付前先补测试"
+              />
+            </Field>
+          </div>
+        </details>
       </fieldset>
 
       <fieldset className="itemset">
@@ -1925,70 +2821,114 @@ function BotConfigGroups(props: {
               onChange={(ev) => set({ toolName: ev.target.value })}
             />
           </Field>
-          <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入" info={BOT_ALLOWED_TOOLS_INFO}>
-            <TextInput
-              aria-label="允许的工具"
-              mono
-              placeholder="例如：codex, claude"
-              value={draft.allowedTools}
-              onChange={(ev) => set({ allowedTools: ev.target.value })}
-            />
-          </Field>
-          <Field label="作用域" hint="逗号分隔" info={BOT_SCOPE_INFO}>
-            <TextInput
-              aria-label="作用域"
-              mono
-              placeholder="例如：. 或 src, web"
-              value={draft.scope}
-              onChange={(ev) => set({ scope: ev.target.value })}
-            />
-          </Field>
         </div>
+        {tools.length > 0 && (
+          <div
+            className="chip-row"
+            role="group"
+            aria-label="候选编程工具"
+            style={ADVANCED_DETAILS}
+          >
+            {tools.map((tool) => (
+              <button
+                key={tool}
+                type="button"
+                className="chip"
+                aria-pressed={draft.toolName.trim() === tool}
+                onClick={() => set({ toolName: tool })}
+              >
+                {tool}
+              </button>
+            ))}
+          </div>
+        )}
+        <details style={ADVANCED_DETAILS} open={toolScopeOpen}>
+          <summary
+            style={ADVANCED_SUMMARY}
+            onClick={(ev) => {
+              ev.preventDefault();
+              setToolScopeOpen((open) => !open);
+            }}
+          >
+            高级：允许的工具 · 作用域（默认按工具名与当前目录）
+          </summary>
+          <div style={GROUP_GRID}>
+            <Field label="允许的工具" hint="逗号分隔；留空时按工具名填入" info={BOT_ALLOWED_TOOLS_INFO}>
+              <TextInput
+                aria-label="允许的工具"
+                mono
+                placeholder="例如：codex, claude"
+                value={draft.allowedTools}
+                onChange={(ev) => set({ allowedTools: ev.target.value })}
+              />
+            </Field>
+            <Field label="作用域" hint="逗号分隔" info={BOT_SCOPE_INFO}>
+              <TextInput
+                aria-label="作用域"
+                mono
+                placeholder="例如：. 或 src, web"
+                value={draft.scope}
+                onChange={(ev) => set({ scope: ev.target.value })}
+              />
+            </Field>
+          </div>
+        </details>
       </fieldset>
 
       <fieldset className="itemset">
         <legend style={GROUP_LEGEND}>上下文预算与成本</legend>
-        <div style={GROUP_GRID}>
-          <Field label="输入上限（字节）" info={BOT_INPUT_LIMIT_INFO}>
-            <TextInput
-              aria-label="输入上限（字节）"
-              mono
-              placeholder="200000"
-              value={draft.inputLimit}
-              onChange={(ev) => set({ inputLimit: ev.target.value })}
-            />
-          </Field>
-          <Field label="预留输出（字节）" info={BOT_RESERVED_OUTPUT_INFO}>
-            <TextInput
-              aria-label="预留输出（字节）"
-              mono
-              placeholder="40000"
-              value={draft.reservedOutput}
-              onChange={(ev) => set({ reservedOutput: ev.target.value })}
-            />
-          </Field>
-          <Field label="预留系统（字节）" info={BOT_RESERVED_SYSTEM_INFO}>
-            <TextInput
-              aria-label="预留系统（字节）"
-              mono
-              placeholder="20000"
-              value={draft.reservedSystem}
-              onChange={(ev) => set({ reservedSystem: ev.target.value })}
-            />
-          </Field>
-          <Field label="成本来源" info={BOT_COST_INFO}>
-            <Select
-              aria-label="成本来源"
-              value={draft.costCategory}
-              onChange={(ev) => set({ costCategory: ev.target.value })}
-            >
-              <option value="unknown">未知</option>
-              <option value="subscription">订阅</option>
-              <option value="api_key">API 密钥</option>
-              <option value="local">本地</option>
-            </Select>
-          </Field>
-        </div>
+        <details style={ADVANCED_DETAILS} open={budgetOpen}>
+          <summary
+            style={ADVANCED_SUMMARY}
+            onClick={(ev) => {
+              ev.preventDefault();
+              setBudgetOpen((open) => !open);
+            }}
+          >
+            高级：上下文预算与成本（已设推荐默认值 200000 / 40000 / 20000）
+          </summary>
+          <div style={GROUP_GRID}>
+            <Field label="输入上限（字节）" info={BOT_INPUT_LIMIT_INFO}>
+              <TextInput
+                aria-label="输入上限（字节）"
+                mono
+                placeholder="200000"
+                value={draft.inputLimit}
+                onChange={(ev) => set({ inputLimit: ev.target.value })}
+              />
+            </Field>
+            <Field label="预留输出（字节）" info={BOT_RESERVED_OUTPUT_INFO}>
+              <TextInput
+                aria-label="预留输出（字节）"
+                mono
+                placeholder="40000"
+                value={draft.reservedOutput}
+                onChange={(ev) => set({ reservedOutput: ev.target.value })}
+              />
+            </Field>
+            <Field label="预留系统（字节）" info={BOT_RESERVED_SYSTEM_INFO}>
+              <TextInput
+                aria-label="预留系统（字节）"
+                mono
+                placeholder="20000"
+                value={draft.reservedSystem}
+                onChange={(ev) => set({ reservedSystem: ev.target.value })}
+              />
+            </Field>
+            <Field label="成本来源" info={BOT_COST_INFO}>
+              <Select
+                aria-label="成本来源"
+                value={draft.costCategory}
+                onChange={(ev) => set({ costCategory: ev.target.value })}
+              >
+                <option value="unknown">未知</option>
+                <option value="subscription">订阅</option>
+                <option value="api_key">API 密钥</option>
+                <option value="local">本地</option>
+              </Select>
+            </Field>
+          </div>
+        </details>
       </fieldset>
     </>
   );

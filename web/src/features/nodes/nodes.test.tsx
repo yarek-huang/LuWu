@@ -485,3 +485,104 @@ describe("节点页", () => {
     );
   });
 });
+
+describe("节点编辑（#68）", () => {
+  it("节点详情头部提供「编辑节点」，修改显示名与允许根目录后带修订保存并刷新", async () => {
+    let store: NodeView[] = [node()];
+    const listNodes = vi.fn(async () => store);
+    const updateNode = vi.fn(
+      async (nodeId: string, input: { display_name: string; allowed_root: string }, revision: number) => {
+        const found = store.find((item) => item.id === nodeId)!;
+        const next = {
+          ...found,
+          display_name: input.display_name,
+          allowed_root: input.allowed_root,
+          revision: revision + 1,
+        };
+        store = [next];
+        return next;
+      },
+    );
+    const client = makeClient({ listNodes, updateNode });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑节点" }));
+    const dialog = screen.getByRole("dialog", { name: "编辑节点" });
+    const nameInput = within(dialog).getByLabelText("节点显示名") as HTMLInputElement;
+    const rootInput = within(dialog).getByLabelText("允许的根目录") as HTMLInputElement;
+    expect(nameInput.value).toBe("本机");
+    expect(rootInput.value).toBe("/srv/luwu");
+
+    // ⓘ 说明修改允许根目录会让既有预检过期；第一次 Escape 只关浮层不关弹窗。
+    fireEvent.click(within(dialog).getByRole("button", { name: "允许的根目录填写说明" }));
+    const popover = screen.getByRole("region", { name: "允许的根目录填写说明" });
+    expect(within(popover).getByText(/既有预检会变为过期/)).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "允许的根目录填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "编辑节点" })).toBeTruthy();
+
+    // 空显示名不能保存。
+    fireEvent.change(nameInput, { target: { value: "   " } });
+    expect(
+      (within(dialog).getByRole("button", { name: "保存节点" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    fireEvent.change(nameInput, { target: { value: "构建机" } });
+    fireEvent.change(rootInput, { target: { value: "/srv/luwu-v2" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存节点" }));
+
+    await waitFor(() =>
+      expect(updateNode).toHaveBeenCalledWith(
+        "node-1",
+        { display_name: "构建机", allowed_root: "/srv/luwu-v2" },
+        2,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑节点" })).toBeNull());
+    // 刷新后节点详情跟着显示新名字与新的允许根目录。
+    await waitFor(() => expect(screen.getByRole("heading", { name: "构建机" })).toBeTruthy());
+    expect(listNodes.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("/srv/luwu-v2")).toBeTruthy();
+
+    // 重开弹窗：预填刷新后的新值，不残留上次草稿。
+    fireEvent.click(screen.getByRole("button", { name: "编辑节点" }));
+    const reopened = screen.getByRole("dialog", { name: "编辑节点" });
+    expect((within(reopened).getByLabelText("节点显示名") as HTMLInputElement).value).toBe("构建机");
+    expect((within(reopened).getByLabelText("允许的根目录") as HTMLInputElement).value).toBe(
+      "/srv/luwu-v2",
+    );
+  });
+
+  it("服务端拒绝节点修改时在弹窗内显示错误码并保留输入", async () => {
+    const client = makeClient({
+      updateNode: vi.fn(async () => {
+        throw Object.assign(new Error("修订已变化"), {
+          error: { code: "REVISION_CONFLICT", message: "修订已变化", retryable: false },
+        });
+      }),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑节点" }));
+    const dialog = screen.getByRole("dialog", { name: "编辑节点" });
+    fireEvent.change(within(dialog).getByLabelText("节点显示名"), { target: { value: "构建机" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存节点" }));
+
+    await waitFor(() => expect(within(dialog).getByRole("alert").textContent).toContain("修订已变化"));
+    expect(within(dialog).getByRole("alert").textContent).toContain("REVISION_CONFLICT");
+    expect(screen.getByRole("dialog", { name: "编辑节点" })).toBeTruthy();
+    expect((within(dialog).getByLabelText("节点显示名") as HTMLInputElement).value).toBe("构建机");
+  });
+
+  it("客户端没有 updateNode 时不出现编辑节点入口（老替身保持原样）", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    expect(screen.queryByRole("button", { name: "编辑节点" })).toBeNull();
+  });
+});

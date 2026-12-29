@@ -583,6 +583,16 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   );
 }
 
+const EDIT_ALLOWED_ROOT_INFO: InfoContent = {
+  summary:
+    "修改允许的根目录后，基于旧根目录的既有预检会变为过期，需要重新生成；绑定目录仍必须落在新的允许根目录内。",
+  constraints: ["必须是绝对路径", "不能包含 . 或 .. 路径段"],
+  examples: [
+    { label: "Linux", value: "/srv/luwu" },
+    { label: "macOS", value: "/Users/you/work" },
+  ],
+};
+
 function NodeDetail(props: {
   client: LuWuClient;
   node: NodeView;
@@ -593,6 +603,41 @@ function NodeDetail(props: {
   const [capabilities, setCapabilities] = useState<CapabilityView[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadRef = useRef(0);
+  // 编辑节点：只有客户端实现了 updateNode 才出现入口（老替身 / 老服务安静隐藏）。
+  const [editing, setEditing] = useState(false);
+  const [editName, setEditName] = useState(node.display_name);
+  const [editRoot, setEditRoot] = useState(node.allowed_root);
+  const edit = useAction();
+  const canEditNode = hasClientMethod(client, "updateNode");
+
+  const openEdit = () => {
+    edit.clear();
+    setEditName(node.display_name);
+    setEditRoot(node.allowed_root);
+    setEditing(true);
+  };
+  const closeEdit = () => {
+    if (edit.busy) return;
+    setEditing(false);
+    edit.clear();
+  };
+  const submitEdit = async () => {
+    const displayName = editName.trim();
+    const allowedRoot = editRoot.trim();
+    if (!displayName || !allowedRoot) return;
+    const ok = await edit.run(async () => {
+      await client.updateNode(
+        node.id,
+        { display_name: displayName, allowed_root: allowedRoot },
+        node.revision,
+      );
+      await onChanged();
+    });
+    if (ok) {
+      setEditing(false);
+      edit.clear();
+    }
+  };
 
   const loadCapabilities = useCallback(async () => {
     const ticket = ++loadRef.current;
@@ -632,6 +677,13 @@ function NodeDetail(props: {
             <span className="badge">修订 {node.revision}</span>
           </div>
         </div>
+        {canEditNode && (
+          <div className="row__actions">
+            <button type="button" className="button button--sm" onClick={openEdit}>
+              编辑节点
+            </button>
+          </div>
+        )}
       </div>
       <Facts
         rows={[
@@ -675,6 +727,69 @@ function NodeDetail(props: {
         )}
         {tab === "capabilities" && <CapabilitySection capabilities={capabilities} />}
       </div>
+
+      {canEditNode && (
+        <ModalDialog
+          open={editing}
+          title="编辑节点"
+          subtitle="修改显示名与允许的根目录；保存带上页面读到的修订（If-Match），别人先改了会收到修订冲突。"
+          onClose={closeEdit}
+          footer={
+            <>
+              <button
+                type="button"
+                className="button button--quiet"
+                onClick={closeEdit}
+                disabled={edit.busy}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="button button--primary"
+                onClick={() => void submitEdit()}
+                disabled={edit.busy || !editName.trim() || !editRoot.trim()}
+              >
+                保存节点
+              </button>
+            </>
+          }
+        >
+          <form
+            style={FORM_STACK}
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              void submitEdit();
+            }}
+          >
+            <Field label="节点显示名" info={DISPLAY_NAME_INFO}>
+              <TextInput
+                aria-label="节点显示名"
+                value={editName}
+                onChange={(ev) => setEditName(ev.target.value)}
+                placeholder="例如：mac-mini"
+              />
+            </Field>
+            <Field
+              label="允许的根目录"
+              hint="绝对路径，不含 . 或 .. 段；修改后既有预检需重新生成"
+              info={EDIT_ALLOWED_ROOT_INFO}
+            >
+              <TextInput
+                aria-label="允许的根目录"
+                mono
+                placeholder="例如：/srv/luwu"
+                value={editRoot}
+                onChange={(ev) => setEditRoot(ev.target.value)}
+              />
+            </Field>
+            <p className="label" style={{ margin: 0 }}>
+              修改允许根目录后，基于旧根目录的既有预检会变为过期，需要重新生成。
+            </p>
+          </form>
+          <Alert message={edit.error} />
+        </ModalDialog>
+      )}
     </>
   );
 }
