@@ -11,12 +11,18 @@ import type { FactView, FactsView, LuWuClient, TerminalSessionView } from "../..
 import { EventBusProvider, type EventSocketLike } from "../events/eventBus";
 import { TerminalDock } from "./TerminalDock";
 
-const xtermSpy = vi.hoisted(() => ({ created: 0, fits: 0 }));
+const xtermSpy = vi.hoisted(() => ({
+  created: 0,
+  fits: 0,
+  /** 每次 new Terminal(options) 的选项：读屏模式等开关在这里核对。 */
+  options: [] as Record<string, unknown>[],
+}));
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
-    constructor() {
+    constructor(options?: Record<string, unknown>) {
       xtermSpy.created += 1;
+      xtermSpy.options.push(options ?? {});
     }
     loadAddon(): void {}
     open(): void {}
@@ -142,6 +148,7 @@ beforeEach(() => {
   localStorage.clear();
   xtermSpy.created = 0;
   xtermSpy.fits = 0;
+  xtermSpy.options = [];
 });
 
 const flush = async (): Promise<void> => {
@@ -373,5 +380,141 @@ describe("常驻终端停靠栏的富状态会话标签与事件驱动（#70）"
     // 静默：还是同一个终端实例，没有因为事件重开 WebSocket / 重挂 xterm。
     expect(xtermSpy.created).toBe(createdBefore);
     expect(screen.getByText("本任务终端")).toBeTruthy();
+  });
+});
+
+describe("终端停靠舱盲审修复（#73）", () => {
+  it("P1-05：分隔条内「收窄 / 放宽」按钮不靠拖拽即可步进，aria-valuenow 同步并写入 localStorage", async () => {
+    const { client } = dockClient({ "ses-1": sessionView("ses-1", "本任务终端", "task-1") });
+    render(
+      <TerminalDock client={client} taskId="task-1" sessionId="ses-1">
+        <p>主内容</p>
+      </TerminalDock>,
+    );
+    await waitFor(() => expect(screen.getByText("本任务终端")).toBeTruthy());
+
+    const bottom = screen.getByRole("separator", { name: "调整终端高度" });
+    // 命中区扩到 24px（视觉仍 10px：背景只画在 content-box）。
+    expect(bottom.style.height).toBe("24px");
+    expect(bottom.style.backgroundClip).toBe("content-box");
+
+    const taller = within(bottom).getByRole("button", { name: "放宽终端高度（分隔条上移）" });
+    const shorter = within(bottom).getByRole("button", { name: "收窄终端高度（分隔条下移）" });
+    // Label in Name：可访问名原样包含可见文字「放宽」「收窄」；目标是 24×24。
+    expect(taller.textContent).toBe("放宽");
+    expect(shorter.textContent).toBe("收窄");
+    expect(taller.style.width).toBe("24px");
+    expect(taller.style.height).toBe("24px");
+
+    const fitsBefore = xtermSpy.fits;
+    fireEvent.click(taller);
+    expect(bottom.getAttribute("aria-valuenow")).toBe("404");
+    expect(localStorage.getItem("luwu.dock.bottomPx")).toBe("404");
+    expect(xtermSpy.fits).toBeGreaterThan(fitsBefore);
+
+    fireEvent.click(shorter);
+    expect(bottom.getAttribute("aria-valuenow")).toBe("380");
+    expect(localStorage.getItem("luwu.dock.bottomPx")).toBe("380");
+
+    // 右侧分屏：收窄 = 终端列变窄（比例减小），放宽 = 变大。
+    fireEvent.click(screen.getByRole("button", { name: /右侧分屏/ }));
+    const right = screen.getByRole("separator", { name: "调整终端宽度" });
+    expect(right.style.width).toBe("24px");
+    const narrower = within(right).getByRole("button", { name: "收窄终端宽度（分隔条右移）" });
+    const wider = within(right).getByRole("button", { name: "放宽终端宽度（分隔条左移）" });
+    fireEvent.click(narrower);
+    expect(right.getAttribute("aria-valuenow")).toBe("44");
+    expect(localStorage.getItem("luwu.dock.rightPct")).toBe("44");
+    fireEvent.click(wider);
+    expect(right.getAttribute("aria-valuenow")).toBe("46");
+
+    // 点按步进同样有界：连点不会越出 32–65。
+    for (let i = 0; i < 40; i += 1) fireEvent.click(narrower);
+    expect(right.getAttribute("aria-valuenow")).toBe("32");
+  });
+
+  it("P1-05：按钮上按下指针不会被当成开始拖拽（单击只步进一次）", async () => {
+    const { client } = dockClient({ "ses-1": sessionView("ses-1", "本任务终端", "task-1") });
+    const view = render(
+      <TerminalDock client={client} taskId="task-1" sessionId="ses-1">
+        <p>主内容</p>
+      </TerminalDock>,
+    );
+    await waitFor(() => expect(view.getByText("本任务终端")).toBeTruthy());
+    fireEvent.click(view.getByRole("button", { name: /右侧分屏/ }));
+    sizeWrapper(view.container, 1000, 800);
+    const right = view.getByRole("separator", { name: "调整终端宽度" });
+    const wider = within(right).getByRole("button", { name: "放宽终端宽度（分隔条左移）" });
+    const before = right.getAttribute("aria-valuenow");
+
+    pointer(wider, "pointerdown", { clientX: 500 });
+    pointer(window, "pointermove", { clientX: 100 });
+    expect(right.getAttribute("aria-valuenow")).toBe(before);
+    pointer(window, "pointerup", { clientX: 100 });
+    expect(right.getAttribute("aria-valuenow")).toBe(before);
+  });
+
+  it("P1-06：折叠态顶条常驻四格状态与待处理阻塞徽标（单会话也显示），终端不卸载", async () => {
+    const { client } = dockClient({ "ses-1": sessionView("ses-1", "本任务终端", "task-1", 2) });
+    const { container } = render(
+      <TerminalDock client={client} taskId="task-1" sessionId="ses-1">
+        <p>主内容</p>
+      </TerminalDock>,
+    );
+    await waitFor(() => expect(screen.getByText("本任务终端")).toBeTruthy());
+    const modeGroup = screen.getByRole("group", { name: "终端停靠位置" });
+    const createdBefore = xtermSpy.created;
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "折叠终端" }));
+    const dock = screen.getByRole("complementary", { name: "常驻终端停靠栏" });
+
+    // 四格事实条：连接 / 进程 / Agent / 交付四类都在，不因折叠而消失。
+    const strip = within(dock).getByRole("group", { name: "四类状态" });
+    expect(strip.textContent).toContain("连接 在线");
+    expect(strip.textContent).toContain("进程 运行中");
+    expect(strip.textContent).toContain("Agent 空闲");
+    expect(strip.textContent).toContain("交付 无");
+
+    // 待处理阻塞徽标（单会话也显示）带 danger 语义。
+    const badge = within(dock).getByText("待处理阻塞 2");
+    expect(badge.className).toContain("badge--danger");
+
+    // 状态详情整块仍在 DOM 里（不卸载），只是折叠时收起；终端也没有被重挂。
+    expect((container.querySelector(".terminal-dock__status") as HTMLElement).style.display).toBe("none");
+    expect(screen.getByLabelText("终端")).toBeTruthy();
+    expect(xtermSpy.created).toBe(createdBefore);
+  });
+
+  it("P1-06：专注全屏下状态默认收起，可由顶条「显示状态 / 隐藏状态」呼出再收起", async () => {
+    const { client } = dockClient({ "ses-1": sessionView("ses-1", "本任务终端", "task-1") });
+    const { container } = render(
+      <TerminalDock client={client} taskId="task-1" sessionId="ses-1">
+        <p>主内容</p>
+      </TerminalDock>,
+    );
+    await waitFor(() => expect(screen.getByText("本任务终端")).toBeTruthy());
+    const modeGroup = screen.getByRole("group", { name: "终端停靠位置" });
+    const status = () => container.querySelector(".terminal-dock__status") as HTMLElement;
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "专注全屏" }));
+    expect(status().style.display).toBe("none");
+    const toggle = within(modeGroup).getByRole("button", { name: "显示状态" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(status().style.display).toBe("flex");
+    expect(within(modeGroup).getByRole("button", { name: "隐藏状态" }).getAttribute("aria-expanded")).toBe("true");
+    // 呼出后状态详情真的能看到。
+    expect(within(status()).getByText("状态历史")).toBeTruthy();
+
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "隐藏状态" }));
+    expect(status().style.display).toBe("none");
+
+    // 呼出后再退出专注：离开后状态面板照常显示，再进专注仍默认收起。
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "显示状态" }));
+    fireEvent.click(screen.getByRole("button", { name: "退出停靠全屏" }));
+    expect(status().style.display).toBe("flex");
+    fireEvent.click(within(modeGroup).getByRole("button", { name: "专注全屏" }));
+    expect(status().style.display).toBe("none");
   });
 });

@@ -5,15 +5,18 @@
 //   * 快处栏解除后自动推进到下一条，最后一条解除完收起面板回到空态；
 //   * 任务过滤下拉读出可读任务标题，option.value 仍是真实 task_id。
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { FactView, FactsView, InboxItem, LuWuClient } from "../../api/client";
+import { EventBusProvider, type EventSocketLike } from "../events/eventBus";
+import { ToastHost, clearToasts } from "../ui/controls";
 import { InboxPage } from "./InboxPage";
 
 // xterm 需要 canvas 与布局，jsdom 里没有：与 pages.test.tsx 相同的替身。
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
+    constructor(_options?: Record<string, unknown>) {}
     loadAddon(): void {}
     open(): void {}
     reset(): void {}
@@ -326,12 +329,12 @@ describe("收件箱现场终端快处面板", () => {
     // 清空原因时主按钮不可点。
     fireEvent.change(reason, { target: { value: "   " } });
     expect(
-      (within(aside).getByRole("button", { name: "快处确认解除" }) as HTMLButtonElement).disabled,
+      (within(aside).getByRole("button", { name: "确认解除并下一条" }) as HTMLButtonElement).disabled,
     ).toBe(true);
     fireEvent.change(reason, { target: { value: "已补充权限" } });
 
     const inboxCallsBefore = inbox.mock.calls.length;
-    fireEvent.click(within(aside).getByRole("button", { name: "快处确认解除" }));
+    fireEvent.click(within(aside).getByRole("button", { name: "确认解除并下一条" }));
 
     await waitFor(() =>
       expect(resolveBlock).toHaveBeenCalledWith("ses-blk-1", "blk-1", "已补充权限"),
@@ -349,7 +352,7 @@ describe("收件箱现场终端快处面板", () => {
     expect(screen.queryByText("终端 blk-1")).toBeNull();
 
     // 最后一条：原地确认解除后列表已空，面板收起并显示空态。
-    fireEvent.click(within(panel()).getByRole("button", { name: "快处确认解除" }));
+    fireEvent.click(within(panel()).getByRole("button", { name: "确认解除并下一条" }));
     await waitFor(() => expect(resolveBlock).toHaveBeenCalledWith("ses-blk-2", "blk-2", "已在终端里确认"));
     await waitFor(() => expect(onBlocksChanged).toHaveBeenCalledTimes(2));
     await waitFor(() =>
@@ -378,7 +381,7 @@ describe("收件箱现场终端快处面板", () => {
     fireEvent.change(within(aside).getByLabelText("快处解除原因"), {
       target: { value: "人工处理完毕" },
     });
-    fireEvent.click(within(aside).getByRole("button", { name: "快处确认解除" }));
+    fireEvent.click(within(aside).getByRole("button", { name: "确认解除并下一条" }));
 
     await waitFor(() =>
       expect(within(panel()).getByRole("alert").textContent).toContain("服务端暂时不可用（INTERNAL）"),
@@ -754,5 +757,177 @@ describe("收件箱与快处面板的全键盘心流（#66）", () => {
     const kbds = Array.from(aside.querySelectorAll("kbd")).map((node) => node.textContent);
     expect(kbds).toEqual(["j", "k", "1", "3", "m", "⌘Enter"]);
     expect(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/u.test(aside.textContent ?? "")).toBe(false);
+  });
+});
+
+// 收件箱的事件流替身：只做 WebSocket 的收发与关闭，不碰真实网络。
+class InboxEventSocket implements EventSocketLike {
+  readyState = 1;
+  closed = false;
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+
+  constructor(readonly url: string) {}
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+  }
+
+  push(frame: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+}
+
+/** flush 把微任务队列跑干净：事件批次是微任务里投递的。 */
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  });
+}
+
+describe("收件箱的盲审修复（#73）", () => {
+  it("P1-03：快处确认按钮的可访问名与可见文字一致（Label in Name）", async () => {
+    const { client } = inboxClient([inboxItem("blk-1", "task-1")]);
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    fireEvent.click(firstTriageButton());
+    await waitFor(() => expect(panel()).toBeTruthy());
+
+    const confirm = within(panel()).getByRole("button", { name: "确认解除并下一条" });
+    expect(confirm.textContent).toBe("确认解除并下一条");
+    // 不再用与可见文字不一致的 aria-label 覆盖可访问名。
+    expect(confirm.getAttribute("aria-label")).toBeNull();
+    expect(within(panel()).getByRole("button", { name: "确认解除并下一条" })).toBe(confirm);
+  });
+
+  it("P2-02：j / k 选中后焦点落到对应的阻塞行，并在 role=status 播报已选中第 N 条", async () => {
+    const { client } = inboxClient([inboxItem("blk-1", "task-1"), inboxItem("blk-2", "task-2")]);
+    const { container } = render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    const rows = rowsOf(container);
+    // 播报区只在有选中时才挂 role=status（空态不占位）。
+    const announceRegion = (): HTMLElement | null =>
+      container.querySelector("p.sr-only[role='status']");
+    expect(announceRegion()).toBeNull();
+
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(panel()).toBeTruthy());
+    expect(document.activeElement).toBe(rows[0]);
+    expect(announceRegion()?.textContent).toBe("已选中第 1 条：agent_permission · 终端 blk-1");
+
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-2")).toBeTruthy());
+    expect(document.activeElement).toBe(rows[1]);
+    expect(announceRegion()?.textContent).toBe("已选中第 2 条：agent_permission · 终端 blk-2");
+
+    fireEvent.keyDown(document, { key: "k" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-1")).toBeTruthy());
+    expect(document.activeElement).toBe(rows[0]);
+    expect(announceRegion()?.textContent).toBe("已选中第 1 条：agent_permission · 终端 blk-1");
+  });
+
+  it("P2-03：没有选中项时按 m 给出可见提示，不发标记已读请求", async () => {
+    const { client, markBlockRead } = inboxClient([inboxItem("blk-1", "task-1")]);
+    clearToasts();
+    render(
+      <>
+        <InboxPage client={client} />
+        <ToastHost />
+      </>,
+    );
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull();
+
+    fireEvent.keyDown(document, { key: "m" });
+    expect(markBlockRead).not.toHaveBeenCalled();
+    const rail = screen.getByRole("region", { name: "操作通知" });
+    expect(rail.textContent).toContain("先选中一条阻塞再按 m");
+    // 也不偷偷打开快处面板。
+    expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull();
+    act(() => {
+      clearToasts();
+    });
+  });
+
+  it("P2-04：错误用统一的 describeError：有码保留错误码，无码不留空括号", async () => {
+    const withCode = {
+      inbox: vi.fn(async () => {
+        throw { error: { message: "读取被拒绝", code: "FORBIDDEN" } };
+      }),
+    } as unknown as LuWuClient;
+    const first = render(<InboxPage client={withCode} />);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("读取被拒绝（FORBIDDEN）"));
+    first.unmount();
+
+    const withoutCode = {
+      inbox: vi.fn(async () => {
+        throw { error: { message: "读取被拒绝" } };
+      }),
+    } as unknown as LuWuClient;
+    render(<InboxPage client={withoutCode} />);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("读取被拒绝"));
+  });
+
+  it("P2-09：不再自带 5 秒 eventsAfter 轮询，只加载一次 inbox", async () => {
+    const { client, inbox, eventsAfter } = inboxClient([inboxItem("blk-1", "task-1")]);
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    try {
+      render(<InboxPage client={client} />);
+      await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+      expect(inbox).toHaveBeenCalledTimes(1);
+      // 不再自己起 5 秒定时器（waitFor 自己的 50ms 轮询不算）。
+      const polls = setIntervalSpy.mock.calls.filter((call) => call[1] === 5000);
+      expect(polls).toHaveLength(0);
+      expect(eventsAfter).not.toHaveBeenCalled();
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
+  });
+
+  it("P2-09：订阅 EventBus 的 block. / terminal. 事件才重读；无关事件不重读", async () => {
+    const { client, inbox, eventsAfter } = inboxClient([inboxItem("blk-1", "task-1")]);
+    const bus = {
+      eventsTicket: vi.fn(async () => ({ ticket: "tk-1", path: "/api/v1/events/ws" })),
+      eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+    };
+    const sockets: InboxEventSocket[] = [];
+    render(
+      <EventBusProvider
+        client={bus}
+        socketFactory={(url: string) => {
+          const socket = new InboxEventSocket(url);
+          sockets.push(socket);
+          return socket;
+        }}
+        pollIntervalMs={60_000}
+      >
+        <InboxPage client={client} />
+      </EventBusProvider>,
+    );
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    await act(async () => {
+      sockets[0]!.push({ type: "ready", cursor: 0 });
+    });
+    const before = inbox.mock.calls.length;
+
+    // 无关事件（project.）不触发收件箱重读。
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 1, event: { seq: 1, kind: "project.updated", object_id: "proj-1" } });
+    });
+    await flushMicrotasks();
+    expect(inbox.mock.calls.length).toBe(before);
+
+    // block. 事件到达即重读一次。
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 2, event: { seq: 2, kind: "block.created", object_id: "blk-1" } });
+    });
+    await flushMicrotasks();
+    await waitFor(() => expect(inbox.mock.calls.length).toBeGreaterThan(before));
+    // 重读仍然只走 inbox()，不再自己调 eventsAfter 轮询。
+    expect(eventsAfter).not.toHaveBeenCalled();
   });
 });

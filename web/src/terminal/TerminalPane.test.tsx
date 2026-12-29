@@ -18,14 +18,27 @@ const xterm = vi.hoisted(() => ({
   writes: 0,
   resets: 0,
   fit: 0,
+  /** 每次 new Terminal(options) 的选项：读屏模式等开关在这里核对。 */
+  options: [] as Record<string, unknown>[],
+  /** 为 true 时 open(host) 会建一个真的 .xterm-helper-textarea 子节点。 */
+  helperTextarea: false,
   /** 最近一次注册的 onData 回调：测试用它模拟「只读时用户敲了键」。 */
   dataHandler: null as ((data: string) => void) | null,
 }));
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class {
+    constructor(options?: Record<string, unknown>) {
+      xterm.options.push(options ?? {});
+    }
     loadAddon(): void {}
-    open(): void {}
+    open(host?: HTMLElement): void {
+      if (host && xterm.helperTextarea) {
+        const textarea = document.createElement("textarea");
+        textarea.className = "xterm-helper-textarea";
+        host.appendChild(textarea);
+      }
+    }
     reset(): void {
       xterm.resets += 1;
     }
@@ -749,5 +762,116 @@ describe("终端面板的接管引导与重新适配（#70）", () => {
       });
     });
     expect(screen.getByText("输入权 14:35 到期")).toBeTruthy();
+  });
+});
+
+/** b64 把文本按 UTF-8 编码再 base64：与服务端 screen / data 帧的 data 字段一致。 */
+function b64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+describe("终端面板的读屏镜像（#73 P1-07）", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    xterm.autoAck = true;
+    xterm.pending = [];
+    xterm.writes = 0;
+    xterm.resets = 0;
+    xterm.fit = 0;
+    xterm.options = [];
+    xterm.helperTextarea = false;
+    xterm.dataHandler = null;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("以 screenReaderMode 打开 xterm，并把去 ANSI 的最近输出写进 aria-live 镜像区", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    expect(xterm.options[0]?.screenReaderMode).toBe(true);
+
+    const mirror = screen.getByLabelText("终端最近输出");
+    expect(mirror.getAttribute("aria-live")).toBe("polite");
+    expect(mirror.className).toContain("sr-only");
+    expect(mirror.textContent).toBe("");
+
+    const firstScreen = "\u001b[32mfirst line\u001b[0m\r\n第二行\r\n";
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, credit_bytes: 4096 });
+      f.sockets[0]!.push({ type: "screen", session_id: "ses-1", offset: 0, data: b64(firstScreen) });
+    });
+    // 控制序列被剥掉，只留下人能读的文字。
+    expect(mirror.textContent).toBe("first line\n第二行");
+
+    // 后续输出接在后面；OSC 标题序列同样剥掉。
+    const screenBytes = new TextEncoder().encode(firstScreen).length;
+    await act(async () => {
+      f.sockets[0]!.push({
+        type: "data",
+        session_id: "ses-1",
+        offset: screenBytes,
+        data: b64("\u001b]0;窗口标题\u0007第三行\r\n"),
+      });
+    });
+    expect(mirror.textContent).toBe("first line\n第二行\n第三行");
+    expect(mirror.textContent).not.toContain("\u001b");
+
+    // 镜像只是旁路：输出照常写进 xterm，连接与通知不受影响。
+    expect(xterm.writes).toBe(2);
+    expect(notice()).toContain("只读：先看");
+  });
+
+  it("镜像只保留最近 20 行；重绘（新 screen）整块换成新画面，不带旧会话残留", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    const mirror = screen.getByLabelText("终端最近输出");
+
+    const oldScreen = "旧行 1\r\n旧行 2\r\n旧行 3\r\n旧行 4\r\n旧行 5\r\n";
+    const oldBytes = new TextEncoder().encode(oldScreen).length;
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, credit_bytes: 65536 });
+      f.sockets[0]!.push({ type: "screen", session_id: "ses-1", offset: 0, data: b64(oldScreen) });
+    });
+    const more = Array.from({ length: 25 }, (_, index) => `新行 ${index + 1}`).join("\r\n");
+    await act(async () => {
+      f.sockets[0]!.push({ type: "data", session_id: "ses-1", offset: oldBytes, data: b64(more) });
+    });
+    const lines = (mirror.textContent ?? "").split("\n");
+    expect(lines).toHaveLength(20);
+    expect(lines[0]).toBe("新行 6");
+    expect(lines[19]).toBe("新行 25");
+    expect(lines.join("\n")).not.toContain("旧行");
+
+    // 重绘：镜像换成本次画面。
+    await act(async () => {
+      f.sockets[0]!.push({ type: "screen", session_id: "ses-1", offset: 0, data: b64("全新画面\r\n") });
+    });
+    expect(mirror.textContent).toBe("全新画面");
+  });
+
+  it("xterm 辅助输入框带中文可读名（会话名 + 只读 / 可写）", async () => {
+    xterm.helperTextarea = true;
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    const textarea = document.querySelector(".xterm-helper-textarea");
+    expect(textarea?.getAttribute("aria-label")).toBe("终端会话 中文任务终端，只读");
+
+    await act(async () => {
+      f.sockets[0]!.push({
+        type: "attached",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 3,
+        credit_bytes: 1024,
+      });
+    });
+    expect(textarea?.getAttribute("aria-label")).toBe("终端会话 中文任务终端，可写");
   });
 });

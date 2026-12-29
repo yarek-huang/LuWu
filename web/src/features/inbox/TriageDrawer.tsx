@@ -226,7 +226,6 @@ export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
           <button
             type="button"
             className="button button--primary"
-            aria-label="快处确认解除"
             onClick={() => {
               if (trimmed === "" || isBusy) return;
               void props.onResolve(trimmed);
