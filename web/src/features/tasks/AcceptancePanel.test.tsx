@@ -968,3 +968,74 @@ describe("人工验收闭环（#67）", () => {
     20000,
   );
 });
+
+describe("盲审修复（二）#72：验收面板的脏表单守卫与无障碍角色", () => {
+  it("验收视图结果块带 role=region（P2-06）", async () => {
+    const client = makeClient();
+    renderPanel(client);
+    await screen.findByText("仍有阻塞，不能通过");
+    const viewBox = screen.getByRole("region", { name: "验收视图" });
+    expect(viewBox).toBeTruthy();
+  });
+
+  it("证据登记抽屉：推荐仓库自动带入不算脏；键入后 Escape 先弹确认条，放弃后关闭", async () => {
+    const view = baseReview();
+    view.candidates = [candidate()];
+    const client = makeClient({ acceptanceReview: vi.fn(async () => view) });
+    renderPanel(client);
+    await screen.findByText("仍有阻塞，不能通过");
+
+    fireEvent.click(screen.getByRole("button", { name: "登记验收证据" }));
+    let drawer = await screen.findByRole("dialog", { name: "登记验收证据" });
+    // 验收输入建议自动带入推荐仓库（初始值）：等它落定后按 Escape 应直接关闭，不误弹确认条。
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("证据仓库 1 逻辑仓库") as HTMLSelectElement).value).toBe("repo-1"),
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "登记验收证据" })).toBeNull();
+
+    // 重新打开并键入：此时是用户改动，Escape 必须先出现「表单有未保存的改动」确认条。
+    fireEvent.click(screen.getByRole("button", { name: "登记验收证据" }));
+    drawer = await screen.findByRole("dialog", { name: "登记验收证据" });
+    fireEvent.change(within(drawer).getByLabelText("证据备注"), { target: { value: "写了一半的备注" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "登记验收证据" })).toBeTruthy();
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "登记验收证据" })).toBeNull();
+    expect(client.createEvidence).not.toHaveBeenCalled();
+  });
+
+  it("候选集装配抽屉与冲突裁决弹窗：键入后 Escape 先弹确认条，放弃后关闭", async () => {
+    const view = baseReview();
+    view.open_conflicts = [conflict];
+    view.evidence = [
+      evidenceSummary({ id: "ev-1", result: "fail" }),
+      evidenceSummary({ id: "ev-2", result: "pass" }),
+    ];
+    const client = makeClient({ acceptanceReview: vi.fn(async () => view) });
+    renderPanel(client);
+    await screen.findByText("仍有阻塞，不能通过");
+
+    // 装配候选版本清单抽屉。
+    fireEvent.click(screen.getByRole("button", { name: "装配候选版本清单" }));
+    const drawer = await screen.findByRole("dialog", { name: "装配候选版本清单" });
+    fireEvent.change(within(drawer).getByLabelText("装配原因"), { target: { value: "联测前固定版本" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "装配候选版本清单" })).toBeNull();
+    expect(client.createCandidateSet).not.toHaveBeenCalled();
+
+    // 证据冲突裁决弹窗。
+    const section = await screen.findByLabelText("未决证据冲突");
+    fireEvent.click(within(section).getByRole("button", { name: "裁决冲突" }));
+    const dialog = await screen.findByRole("dialog", { name: "裁决证据冲突" });
+    fireEvent.change(within(dialog).getByLabelText("裁决原因"), { target: { value: "重跑后覆盖旧结论" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "裁决证据冲突" })).toBeNull();
+    expect(client.reviewEvidenceConflict).not.toHaveBeenCalled();
+  });
+});

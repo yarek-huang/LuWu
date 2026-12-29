@@ -293,6 +293,9 @@ export function SessionControls(props: {
     </>
   );
 
+  // 口令表单脏态（#72 P1-04）：任一输入框有内容即 dirty；提交成功或显式放弃都会清空输入。
+  const passwordDirty = currentPassword !== "" || newPassword !== "" || confirmPassword !== "";
+
   return (
     <section className="session-controls" aria-label="本端会话">
       <div className="session-controls__actions">
@@ -362,6 +365,7 @@ export function SessionControls(props: {
         title={enabled ? "管理登录口令" : "设置登录口令"}
         subtitle="口令只在本机表单里停留到提交成功为止，不写入页面存储。"
         onClose={closePasswordPanel}
+        dirty={passwordDirty}
         footer={passwordFooter}
       >
         {enabled ? (

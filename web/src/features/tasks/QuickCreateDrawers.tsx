@@ -173,6 +173,9 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
   const parsedConcurrency = Number.parseInt(concurrency, 10);
   const validConcurrency = Number.isFinite(parsedConcurrency) && parsedConcurrency > 0;
   const canSubmit = trimmedName !== "" && trimmedRole !== "" && validConcurrency;
+  // 脏表单守卫（#72 P1-04）：任一输入偏离初始值即 dirty；打开时 reset()、成功后父组件关闭并卸载。
+  const guardDirty =
+    name !== "" || role !== "" || toolName !== DEFAULT_TOOL_NAME || concurrency !== DEFAULT_MAX_CONCURRENCY;
 
   const submit = () => {
     if (!canSubmit) return;
@@ -194,6 +197,7 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
       title="就地新建 Bot"
       subtitle="建好的 Bot 会自动回填进「创建分工」的 Bot 下拉框。"
       onClose={close}
+      dirty={guardDirty}
       footer={
         <>
           <button type="button" className="button button--quiet" onClick={close} disabled={action.busy}>
@@ -332,7 +336,10 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
   // 第 2 步：绑定登记成功后的「人工核对并确认」（可选）。null 表示还停在第 1 步。
   const [pending, setPending] = useState<BindingView | null>(null);
   const [headOid, setHeadOid] = useState("");
+  // 「工作区有未提交改动」的勾选值：与脏表单守卫无关，勿混用（#72 P1-04 注）。
   const [dirty, setDirty] = useState(false);
+  // 第 2 步「人工核对并确认」的初始快照：HEAD 与未提交改动偏离它即 dirty。
+  const [confirmBaseline, setConfirmBaseline] = useState<{ headOid: string; dirty: boolean } | null>(null);
   const action = useAction();
   const repoAction = useAction();
   const confirmAction = useAction();
@@ -352,6 +359,7 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
     setPending(null);
     setHeadOid("");
     setDirty(false);
+    setConfirmBaseline(null);
     action.clear();
     repoAction.clear();
     confirmAction.clear();
@@ -422,8 +430,15 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
       setPending(created);
       setHeadOid(created.observed_head ?? "");
       setDirty(created.observed_dirty ?? false);
+      setConfirmBaseline({ headOid: created.observed_head ?? "", dirty: created.observed_dirty ?? false });
     });
   };
+
+  // 脏表单守卫（#72 P1-04）：第 1 步任一输入偏离初始值，或第 2 步 HEAD / 未提交改动偏离预填值。
+  const guardDirty = pending
+    ? confirmBaseline !== null &&
+      (headOid !== confirmBaseline.headOid || dirty !== confirmBaseline.dirty)
+    : repoId !== "" || nodeId !== "" || path !== "" || repoKey !== "";
 
   const skipConfirm = () => {
     if (!pending) {
@@ -461,6 +476,7 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
           : "登记后的绑定是待确认状态；登记好会自动回填进「创建分工」的绑定下拉框。"
       }
       onClose={close}
+      dirty={guardDirty}
       footer={
         pending ? (
           <>

@@ -42,7 +42,7 @@ import {
   useAction,
 } from "../ui/controls";
 import { IconPlus } from "../ui/icons";
-import { AcceptancePanel, taskStateLabel } from "./AcceptancePanel";
+import { AcceptancePanel, VERIFICATION_METHOD_LABELS, taskStateLabel } from "./AcceptancePanel";
 import {
   AssignmentPanel,
   PrerequisiteEditor,
@@ -111,6 +111,41 @@ type TaskEditItem = {
   isNew: boolean;
 };
 
+/** 新建分工抽屉的初始表单（#72 dirty 守卫的基准）。 */
+const EMPTY_ASSIGNMENT_FORM = {
+  botId: "",
+  bindingId: "",
+  goal: "",
+  expectedDelivery: "",
+  required: true,
+};
+
+/** 编辑任务抽屉的表单快照：由任务当前值生成，用于判定草稿是否偏离初始值。 */
+type TaskEditDraft = {
+  title: string;
+  goal: string;
+  reason: string;
+  items: TaskEditItem[];
+};
+
+function editTaskDraftOf(task: TaskView): TaskEditDraft {
+  return {
+    title: task.title,
+    goal: task.goal,
+    reason: "",
+    items: task.acceptance_items.map((item) => ({
+      stable_key: item.stable_key,
+      text: item.text,
+      required: item.required,
+      verification_method: item.verification_method || "automated_test",
+      input_kind: item.input_kind || "code",
+      required_repos: item.required_repos ?? [],
+      required_materials: item.required_materials ?? [],
+      isNew: false,
+    })),
+  };
+}
+
 export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const { client, taskId } = props;
   const [task, setTask] = useState<TaskView | null>(null);
@@ -124,17 +159,13 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tab, setTab] = useState<WorkbenchTab>("assignments");
   const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState({ botId: "", bindingId: "", goal: "", expectedDelivery: "", required: true });
+  const [form, setForm] = useState(EMPTY_ASSIGNMENT_FORM);
   const [createPrereqs, setCreatePrereqs] = useState<PrerequisiteDraft[]>([]);
   const [createPrereqError, setCreatePrereqError] = useState<string | null>(null);
   const [editTaskOpen, setEditTaskOpen] = useState(false);
   const [editTaskError, setEditTaskError] = useState<string | null>(null);
-  const [editTaskForm, setEditTaskForm] = useState<{
-    title: string;
-    goal: string;
-    reason: string;
-    items: TaskEditItem[];
-  }>({ title: "", goal: "", reason: "", items: [] });
+  const [editTaskForm, setEditTaskForm] = useState<TaskEditDraft>({ title: "", goal: "", reason: "", items: [] });
+  const [editTaskBaseline, setEditTaskBaseline] = useState<TaskEditDraft | null>(null);
   const [botQuickOpen, setBotQuickOpen] = useState(false);
   const [bindingQuickOpen, setBindingQuickOpen] = useState(false);
   const [peekTarget, setPeekTarget] = useState<PeekTarget | null>(null);
@@ -223,33 +254,54 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     void refresh();
   }, ["task.", "assignment.", "delivery.", "candidate", "evidence"]);
 
+  const resetCreateForm = useCallback(() => {
+    setForm(EMPTY_ASSIGNMENT_FORM);
+    setCreatePrereqs([]);
+    setCreatePrereqError(null);
+  }, []);
+
   const openCreate = useCallback(() => {
     createAssignment.clear();
-    setCreatePrereqError(null);
+    resetCreateForm();
     setCreateOpen(true);
-  }, [createAssignment]);
+  }, [createAssignment, resetCreateForm]);
+
+  const closeCreate = useCallback(() => {
+    if (createAssignment.busy) return;
+    // 显式放弃（或确认放弃更改）后把草稿复位，下次打开是干净的表单。
+    resetCreateForm();
+    setCreateOpen(false);
+  }, [createAssignment.busy, resetCreateForm]);
+
+  // 创建分工的脏态：任一输入偏离初始值（Bot / 绑定 / 目标 / 期望交付 / 必需分工 / 前置条件）。
+  const createDirty =
+    form.botId !== EMPTY_ASSIGNMENT_FORM.botId ||
+    form.bindingId !== EMPTY_ASSIGNMENT_FORM.bindingId ||
+    form.goal !== EMPTY_ASSIGNMENT_FORM.goal ||
+    form.expectedDelivery !== EMPTY_ASSIGNMENT_FORM.expectedDelivery ||
+    form.required !== EMPTY_ASSIGNMENT_FORM.required ||
+    createPrereqs.length > 0;
 
   const openEditTask = useCallback(() => {
     if (!task) return;
     editTaskAction.clear();
     setEditTaskError(null);
-    setEditTaskForm({
-      title: task.title,
-      goal: task.goal,
-      reason: "",
-      items: task.acceptance_items.map((item) => ({
-        stable_key: item.stable_key,
-        text: item.text,
-        required: item.required,
-        verification_method: item.verification_method || "automated_test",
-        input_kind: item.input_kind || "code",
-        required_repos: item.required_repos ?? [],
-        required_materials: item.required_materials ?? [],
-        isNew: false,
-      })),
-    });
+    const draft = editTaskDraftOf(task);
+    setEditTaskForm(draft);
+    setEditTaskBaseline(draft);
     setEditTaskOpen(true);
   }, [task, editTaskAction]);
+
+  const closeEditTask = useCallback(() => {
+    if (editTaskAction.busy) return;
+    // 显式放弃（或确认放弃更改）后复位到打开时的任务快照。
+    if (editTaskBaseline) setEditTaskForm(editTaskBaseline);
+    setEditTaskError(null);
+    setEditTaskOpen(false);
+  }, [editTaskAction.busy, editTaskBaseline]);
+
+  const editTaskDirty =
+    editTaskBaseline !== null && JSON.stringify(editTaskForm) !== JSON.stringify(editTaskBaseline);
 
   if (loadError) {
     return (
@@ -266,7 +318,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     typeof client.updateTask === "function" && task.state !== "accepted" && task.state !== "archived";
 
   const panel = (
-    <div className="panel" aria-label={`任务 ${task.title}`}>
+    <div className="panel" role="region" aria-label={`任务 ${task.title}`}>
       {revisionBanner && (
         <div className="revision-banner" role="status">
           <span>服务端状态已更新 ·</span>
@@ -374,9 +426,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             width="lg"
             title="创建分工"
             subtitle={task.title}
-            onClose={() => {
-              if (!createAssignment.busy) setCreateOpen(false);
-            }}
+            onClose={closeCreate}
+            dirty={createDirty}
           >
             <form
               aria-label="创建分工表单"
@@ -398,8 +449,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                     ...(form.expectedDelivery.trim() ? { expected_delivery: form.expectedDelivery.trim() } : {}),
                     ...(createPrereqs.length > 0 ? { prerequisites: prerequisiteInputOf(createPrereqs) } : {}),
                   });
-                  setForm({ botId: form.botId, bindingId: form.bindingId, goal: "", expectedDelivery: "", required: true });
-                  setCreatePrereqs([]);
+                  resetCreateForm();
                   setCreateOpen(false);
                   await refresh();
                 });
@@ -452,7 +502,6 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                   }}
                 >
                   <Select
-                    aria-label="分工的绑定"
                     value={form.bindingId}
                     onChange={(ev) => setForm({ ...form, bindingId: ev.target.value })}
                   >
@@ -483,7 +532,6 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 }}
               >
                 <TextInput
-                  aria-label="分工目标"
                   value={form.goal}
                   placeholder="例如：补上任务工作台的验收面板"
                   onChange={(ev) => setForm({ ...form, goal: ev.target.value })}
@@ -500,7 +548,6 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 }}
               >
                 <TextInput
-                  aria-label="期望交付"
                   value={form.expectedDelivery}
                   placeholder="例如：一个通过全部测试的提交"
                   onChange={(ev) => setForm({ ...form, expectedDelivery: ev.target.value })}
@@ -531,7 +578,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                   type="button"
                   className="button button--quiet"
                   disabled={createAssignment.busy}
-                  onClick={() => setCreateOpen(false)}
+                  onClick={closeCreate}
                 >
                   先不创建
                 </button>
@@ -623,7 +670,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           />
 
           {cancelled && (
-            <div className="result" aria-label="取消结果">
+            <div className="result" role="region" aria-label="取消结果">
               <p className="result__headline">
                 已记下取消 · 任务状态 {taskStateLabel(cancelled.state)} · 修订 {cancelled.revision_before} →{" "}
                 {cancelled.revision_after}
@@ -652,9 +699,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             width="lg"
             title="编辑任务"
             subtitle={task.title}
-            onClose={() => {
-              if (!editTaskAction.busy) setEditTaskOpen(false);
-            }}
+            onClose={closeEditTask}
+            dirty={editTaskDirty}
           >
             <form
               aria-label="编辑任务表单"
@@ -798,10 +844,11 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                           })
                         }
                       >
-                        <option value="automated_test">automated_test</option>
-                        <option value="manual_test">manual_test</option>
-                        <option value="manual_review">manual_review</option>
-                        <option value="mixed">mixed</option>
+                        {Object.entries(VERIFICATION_METHOD_LABELS).map(([value, label]) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
                       </Select>
                     </Field>
                     <CheckField
@@ -889,7 +936,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                   type="button"
                   className="button button--quiet"
                   disabled={editTaskAction.busy}
-                  onClick={() => setEditTaskOpen(false)}
+                  onClick={closeEditTask}
                 >
                   先不改
                 </button>

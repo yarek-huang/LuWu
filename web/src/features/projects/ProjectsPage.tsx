@@ -409,6 +409,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   const closeCreate = () => {
     if (create.busy) return;
     setCreating(false);
+    setNewName("");
     create.clear();
   };
   const submitCreate = async () => {
@@ -583,6 +584,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
         title="新建项目"
         subtitle="创建成功后自动选中这个项目。"
         onClose={closeCreate}
+        dirty={newName !== ""}
         footer={
           <>
             <button
@@ -628,6 +630,10 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
         title="修改项目名称"
         subtitle="改名带上页面读到的修订：别人先改了，这里会收到修订冲突而不是覆盖掉对方。"
         onClose={closeRename}
+        dirty={
+          renaming !== null &&
+          (projects ?? []).some((project) => project.id === renaming.id && project.name !== renaming.name)
+        }
         footer={
           <>
             <button
@@ -1010,6 +1016,8 @@ function RepositorySection(props: {
   const closeDialog = () => {
     if (action.busy) return;
     setOpen(false);
+    setLogicalKey("");
+    setBaseline("");
     action.clear();
   };
   const submit = async () => {
@@ -1098,6 +1106,7 @@ function RepositorySection(props: {
         title="登记逻辑仓库"
         subtitle="默认基线可选：留空表示暂不指定基线，保存时不做任何补全。"
         onClose={closeDialog}
+        dirty={logicalKey !== "" || baseline !== ""}
         footer={
           <>
             <button
@@ -1271,6 +1280,7 @@ function DistributionDrawer(props: {
         title={`分发到节点：${repo.logical_key}`}
         subtitle={`把这份逻辑仓库送到一个节点上的目录里。分发只留下一条待确认的绑定，绑定要人工核对节点上的实际 HEAD 之后才确认。`}
         onClose={close}
+        dirty={nodeId !== "" || path !== "" || remote !== "" || gitRef !== "" || credentialRef !== ""}
         footer={
           <>
             <button type="button" className="button button--quiet" onClick={close} disabled={submit.busy}>
@@ -1530,6 +1540,9 @@ function BindingSection(props: {
   const closeCreate = () => {
     if (create.busy) return;
     setCreateOpen(false);
+    setRepoId("");
+    setNodeId("");
+    setPath("");
     create.clear();
   };
   const submitCreate = async () => {
@@ -1646,6 +1659,7 @@ function BindingSection(props: {
         title="登记仓库绑定"
         subtitle="路径必须在节点的允许根目录内；同一节点上的重复占用会被拒绝。"
         onClose={closeCreate}
+        dirty={repoId !== "" || nodeId !== "" || path !== ""}
         footer={
           <>
             <button
@@ -1744,6 +1758,17 @@ function BindingConfirmDialog(props: {
 }): JSX.Element {
   const { client, bindings, target, onChange, onClose, onChanged } = props;
   const confirm = useAction();
+  // 人工确认的初始快照（#72 P1-04）：按绑定 id 记录打开时的 HEAD 与未提交改动；
+  // 输入偏离它即 dirty，关闭后清空，下次打开重新取初始值。
+  const initialRef = useRef<{ id: string; headOid: string; dirty: boolean } | null>(null);
+  if (target === null) initialRef.current = null;
+  else if (initialRef.current === null || initialRef.current.id !== target.id) {
+    initialRef.current = { id: target.id, headOid: target.headOid, dirty: target.dirty };
+  }
+  const confirmDirty =
+    target !== null &&
+    initialRef.current !== null &&
+    (target.headOid !== initialRef.current.headOid || target.dirty !== initialRef.current.dirty);
 
   // 关掉之后再打开时不带上一回的失败原因。
   useEffect(() => {
@@ -1777,6 +1802,7 @@ function BindingConfirmDialog(props: {
       title="人工确认仓库绑定"
       subtitle="确认的 HEAD 来自人工核对，不是节点自报。确认后绑定进入已确认态。"
       onClose={close}
+      dirty={confirmDirty}
       footer={
         <>
           <button type="button" className="button button--quiet" onClick={close} disabled={confirm.busy}>
@@ -1888,8 +1914,22 @@ function MaterialSection(props: {
   const closeCreate = () => {
     if (create.busy) return;
     setCreateOpen(false);
+    setName("");
+    setScope("project");
+    setSensitivity("normal");
+    setSourceRef("");
+    setContent("");
+    setNote("");
     create.clear();
   };
+  // 登记材料抽屉的脏态：任一输入偏离初始值（#72 P1-04）。
+  const createDirty =
+    name !== "" ||
+    scope !== "project" ||
+    sensitivity !== "normal" ||
+    sourceRef !== "" ||
+    content !== "" ||
+    note !== "";
   const submitCreate = async () => {
     const materialName = name.trim();
     if (!materialName || content.trim() === "") return;
@@ -1919,6 +1959,8 @@ function MaterialSection(props: {
   const closeVersion = () => {
     if (versionAction.busy) return;
     setVersionTarget(null);
+    setVersionContent("");
+    setVersionNote("");
     versionAction.clear();
   };
   const submitVersion = async () => {
@@ -1946,6 +1988,7 @@ function MaterialSection(props: {
   const closeAuth = () => {
     if (authAction.busy) return;
     setAuthTarget(null);
+    setAuthReason("");
     authAction.clear();
   };
   const submitAuth = async () => {
@@ -2065,6 +2108,7 @@ function MaterialSection(props: {
         title="登记材料"
         subtitle="登记后当前版本是第 1 版；敏感材料登记后需要显式授权才能进入上下文。"
         onClose={closeCreate}
+        dirty={createDirty}
         footer={
           <>
             <button
@@ -2156,6 +2200,7 @@ function MaterialSection(props: {
         title={versionTarget ? `追加新版本：${versionTarget.name}` : "追加新版本"}
         subtitle="新版本会带上页面读到的材料修订（If-Match）；旧版本与引用它的预检保持不变。"
         onClose={closeVersion}
+        dirty={versionContent !== "" || versionNote !== ""}
         footer={
           <>
             <button
@@ -2221,6 +2266,7 @@ function MaterialSection(props: {
             : undefined
         }
         onClose={closeAuth}
+        dirty={authReason !== ""}
         footer={
           <>
             <button
@@ -2379,6 +2425,9 @@ function BotSection(props: {
   const closeCreate = () => {
     if (create.busy) return;
     setCreating(false);
+    setName("");
+    setMaxConcurrency("1");
+    setDraft(emptyDraft());
     create.clear();
   };
   const submitCreate = async () => {
@@ -2510,6 +2559,9 @@ function BotSection(props: {
         title="创建 Bot"
         subtitle="先填名字、角色与编程工具三项核心；并发、作用域与预算已设推荐默认值，需要时展开高级设置。"
         onClose={closeCreate}
+        dirty={
+          name !== "" || maxConcurrency !== "1" || JSON.stringify(draft) !== JSON.stringify(emptyDraft())
+        }
         footer={
           <>
             <button
@@ -2558,6 +2610,10 @@ function BotSection(props: {
         title={versioning ? `${versioning.bot.name} · 新增不可变版本` : "新增不可变版本"}
         subtitle="改动会追加一个不可变版本，并带上页面读到的 Bot 修订。"
         onClose={closeVersion}
+        dirty={
+          versioning !== null &&
+          JSON.stringify(versioning.draft) !== JSON.stringify(draftFromBot(versioning.bot))
+        }
         footer={
           <>
             <button
@@ -2604,6 +2660,10 @@ function BotSection(props: {
         }
         subtitle="只影响之后的新派发；已经占用名额的执行会继续占用，直到它们结束或被确认释放。"
         onClose={closeConcurrency}
+        dirty={
+          concurrencyTarget !== null &&
+          concurrencyTarget.value !== String(concurrencyTarget.bot.max_concurrency)
+        }
         footer={
           <>
             <button

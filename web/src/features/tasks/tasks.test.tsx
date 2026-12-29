@@ -455,7 +455,7 @@ describe("任务页", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
     const drawer = await screen.findByRole("dialog", { name: "创建分工" });
     fireEvent.change(within(drawer).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
-    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "补上验收面板" } });
+    fireEvent.change(within(drawer).getByLabelText("这条分工要做什么"), { target: { value: "补上验收面板" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
     await waitFor(() =>
       expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
@@ -1274,7 +1274,7 @@ describe("就地补齐前置资源并自动回填（#54）", () => {
       expect((within(drawer).getByLabelText("分工的 Bot") as HTMLSelectElement).value).toBe("bot-new"),
     );
 
-    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "新建 Bot 后分工" } });
+    fireEvent.change(within(drawer).getByLabelText("这条分工要做什么"), { target: { value: "新建 Bot 后分工" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
     await waitFor(() =>
       expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
@@ -1340,10 +1340,10 @@ describe("就地补齐前置资源并自动回填（#54）", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "就地登记绑定" })).toBeNull());
     // 新绑定自动回填进「创建分工」的绑定下拉框。
     await waitFor(() =>
-      expect((within(drawer).getByLabelText("分工的绑定") as HTMLSelectElement).value).toBe("bind-new"),
+      expect((within(drawer).getByLabelText("绑定（可选）") as HTMLSelectElement).value).toBe("bind-new"),
     );
 
-    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "绑定补齐后分工" } });
+    fireEvent.change(within(drawer).getByLabelText("这条分工要做什么"), { target: { value: "绑定补齐后分工" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
     await waitFor(() =>
       expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
@@ -1812,7 +1812,7 @@ describe("分工运行与交付持久读模型、编辑与名额释放（#65）"
     fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
     const drawer = await screen.findByRole("dialog", { name: "创建分工" });
     fireEvent.change(within(drawer).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
-    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "补上验收面板" } });
+    fireEvent.change(within(drawer).getByLabelText("这条分工要做什么"), { target: { value: "补上验收面板" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "添加前置条件" }));
     fireEvent.change(within(drawer).getByLabelText("前置条件 1 上游分工"), { target: { value: "asg-1" } });
     fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
@@ -2103,7 +2103,7 @@ describe("任务列表的多维执行态势与态势筛选（#70）", () => {
     // 与状态筛选叠加：状态选「已验收」时两条都是草稿，一律不显示。
     fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "accepted" } });
     expect(screen.queryByText("有阻塞任务")).toBeNull();
-    expect(screen.getByText("没有符合状态筛选的任务。")).toBeTruthy();
+    expect(screen.getByText("没有符合当前筛选的任务。")).toBeTruthy();
 
     // 状态回到全部，态势筛选仍然保留。
     fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "" } });
@@ -2452,5 +2452,153 @@ describe("可行动的阻塞项（#70）", () => {
     fireEvent.click(within(reviewRow).getByRole("button", { name: "去复核交付" }));
     expect(await screen.findByLabelText("分工 asg-1")).toBeTruthy();
     expect(screen.queryByLabelText("验收")).toBeNull();
+  });
+});
+
+describe("盲审修复（二）#72：脏表单守卫、文案与可访问名称", () => {
+  it("新建任务抽屉：输入后 Escape / 点遮罩先弹确认条，继续编辑保留输入，放弃后关闭并复位", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+    let drawer = await screen.findByRole("dialog", { name: "新建任务" });
+    fireEvent.change(within(drawer).getByLabelText("任务标题"), { target: { value: "写了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    // 有未保存输入：不直接关闭，先渲染「表单有未保存的改动」确认条。
+    expect(screen.getByRole("dialog", { name: "新建任务" })).toBeTruthy();
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    expect(within(drawer).getByRole("button", { name: "放弃更改并关闭" }).className).toContain(
+      "button--danger",
+    );
+
+    // 继续编辑：留在抽屉里，已键入内容原样保留。
+    fireEvent.click(within(drawer).getByRole("button", { name: "继续编辑" }));
+    expect((within(drawer).getByLabelText("任务标题") as HTMLInputElement).value).toBe("写了一半");
+
+    // 点遮罩：同样先弹确认条，不丢输入。
+    const backdrop = drawer.parentElement as HTMLElement;
+    fireEvent.mouseDown(backdrop);
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "新建任务" })).toBeNull();
+    expect(client.createTask).not.toHaveBeenCalled();
+
+    // 放弃后复位：重新打开是空表单；不脏时 Escape 直接关闭。
+    fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+    drawer = await screen.findByRole("dialog", { name: "新建任务" });
+    expect((within(drawer).getByLabelText("任务标题") as HTMLInputElement).value).toBe("");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "新建任务" })).toBeNull();
+  });
+
+  it("创建分工抽屉：label 与可访问名称一致（label in name），输入后 Escape 先确认，放弃后草稿复位", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    // 可访问名称直接来自可见标签：不再被「分工的绑定 / 分工目标 / 期望交付」覆盖。
+    expect((within(drawer).getByLabelText("绑定（可选）") as HTMLSelectElement).value).toBe("");
+    expect(within(drawer).getByLabelText("这条分工要做什么")).toBeTruthy();
+    expect(within(drawer).getByLabelText("期望交付（可选）")).toBeTruthy();
+    expect(within(drawer).queryByLabelText("分工的绑定")).toBeNull();
+    expect(within(drawer).queryByLabelText("分工目标")).toBeNull();
+    expect(within(drawer).queryByLabelText("期望交付")).toBeNull();
+
+    fireEvent.change(within(drawer).getByLabelText("这条分工要做什么"), { target: { value: "补上验收面板" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "创建分工" })).toBeNull();
+    expect(client.createAssignment).not.toHaveBeenCalled();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const again = await screen.findByRole("dialog", { name: "创建分工" });
+    expect((within(again).getByLabelText("这条分工要做什么") as HTMLInputElement).value).toBe("");
+  });
+
+  it("编辑任务抽屉：验证方式显示中文文案，改动后 Escape 先确认，放弃后关闭", async () => {
+    const updateTask = vi.fn(async () => task({ revision: 4 }));
+    const client = makeClient({ updateTask });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑任务" }));
+    let drawer = await screen.findByRole("dialog", { name: "编辑任务" });
+    const method = within(drawer).getByLabelText("验收项 1 验证方式") as HTMLSelectElement;
+    expect(method.value).toBe("automated_test");
+    expect(Array.from(method.options).map((option) => option.textContent)).toEqual([
+      "自动化测试",
+      "人工测试",
+      "人工评审",
+      "混合验证",
+    ]);
+    expect(within(drawer).queryByText("automated_test")).toBeNull();
+
+    // 没改动就不脏：Escape 直接关闭，不弹确认条。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "编辑任务" })).toBeNull();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑任务" }));
+    drawer = await screen.findByRole("dialog", { name: "编辑任务" });
+    fireEvent.change(within(drawer).getByLabelText("任务标题"), { target: { value: "改了一半的标题" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "编辑任务" })).toBeNull();
+    expect(client.updateTask).not.toHaveBeenCalled();
+
+    // 放弃后复位：重新打开仍是任务原始标题。
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑任务" }));
+    drawer = await screen.findByRole("dialog", { name: "编辑任务" });
+    expect((within(drawer).getByLabelText("任务标题") as HTMLInputElement).value).toBe(
+      "把派发做成人工确认",
+    );
+  });
+
+  it("编辑分工抽屉：改动后 Escape 先弹确认条，放弃后复位", async () => {
+    const updateAssignment = vi.fn(async () => assignment());
+    const client = makeClient({ updateAssignment });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "编辑分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "编辑分工" });
+    fireEvent.change(within(drawer).getByLabelText("编辑分工目标"), { target: { value: "改了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "编辑分工" })).toBeNull();
+    expect(client.updateAssignment).not.toHaveBeenCalled();
+  });
+
+  it("工作台面板与结果块用 role=region 承载 aria-label，而不是裸 div（P2-06）", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+    expect(panel.getAttribute("role")).toBe("region");
+    expect(screen.getByRole("region", { name: "任务 把派发做成人工确认" })).toBe(panel);
+    const assignment = await screen.findByLabelText("分工 asg-1");
+    expect(assignment.getAttribute("role")).toBe("region");
+  });
+});
+
+describe("盲审修复（二）#72：任务列表空态文案", () => {
+  it("态势筛选筛空后提示「没有符合当前筛选的任务」", async () => {
+    const client = makeClient({
+      listTasks: vi.fn(async () => [task({ id: "task-1", title: "没有阻塞的任务", active_run_count: 0 })]),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("没有阻塞的任务")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "执行中" }));
+    expect(screen.getByText("没有符合当前筛选的任务。")).toBeTruthy();
   });
 });

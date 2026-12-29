@@ -134,7 +134,7 @@ describe("节点页", () => {
     await waitFor(() => expect(screen.getByRole("heading", { name: "远端机" })).toBeTruthy());
   });
 
-  it("登记节点抽屉可用 ESC 关闭且不发请求，重开不残留草稿", async () => {
+  it("登记节点抽屉可用 ESC 关闭且不发请求，重开不残留草稿（有输入时先弹脏表单确认条）", async () => {
     const client = makeClient();
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
@@ -144,6 +144,11 @@ describe("节点页", () => {
     fireEvent.change(within(drawer).getByLabelText("节点显示名"), { target: { value: "写了一半" } });
     fireEvent.keyDown(document, { key: "Escape" });
 
+    // 已输入未提交：Escape 不直接丢弃草稿，先出现「表单有未保存的改动」确认条（#72 P1-04）。
+    expect(screen.getByRole("dialog", { name: "登记节点" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
+
     expect(screen.queryByRole("dialog", { name: "登记节点" })).toBeNull();
     expect(client.createNode).not.toHaveBeenCalled();
 
@@ -151,7 +156,7 @@ describe("节点页", () => {
     expect((screen.getByLabelText("节点显示名") as HTMLInputElement).value).toBe("");
   });
 
-  it("追加端点走弹窗：ESC 关闭不发请求，提交后收起并刷新节点", async () => {
+  it("追加端点走弹窗：ESC 关闭不发请求（有输入时先确认放弃），提交后收起并刷新节点", async () => {
     const client = makeClient();
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
@@ -164,6 +169,10 @@ describe("节点页", () => {
       target: { value: "tcp://10.0.0.2:7000" },
     });
     fireEvent.keyDown(document, { key: "Escape" });
+    // 已输入未提交：先出现脏表单确认条，确认放弃后才关闭（#72 P1-04）。
+    expect(screen.getByRole("dialog", { name: "追加连接端点" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
     expect(screen.queryByRole("dialog", { name: "追加连接端点" })).toBeNull();
     expect(client.addNodeEndpoint).not.toHaveBeenCalled();
 
@@ -584,5 +593,41 @@ describe("节点编辑（#68）", () => {
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
     await openFirstNode();
     expect(screen.queryByRole("button", { name: "编辑节点" })).toBeNull();
+  });
+});
+
+describe("盲审修复（二）#72：节点表单的脏守卫与 region 角色", () => {
+  it("编辑节点弹窗：改了显示名后 Escape 先弹确认条，放弃后复位", async () => {
+    const updateNode = vi.fn(async () => node());
+    const client = makeClient({ updateNode });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑节点" }));
+    let dialog = screen.getByRole("dialog", { name: "编辑节点" });
+    fireEvent.change(within(dialog).getByLabelText("节点显示名"), { target: { value: "改了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "编辑节点" })).toBeNull();
+    expect(updateNode).not.toHaveBeenCalled();
+
+    // 放弃后复位到节点当前值；没改动时 Escape 直接关闭。
+    fireEvent.click(screen.getByRole("button", { name: "编辑节点" }));
+    dialog = screen.getByRole("dialog", { name: "编辑节点" });
+    expect((within(dialog).getByLabelText("节点显示名") as HTMLInputElement).value).toBe("本机");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "编辑节点" })).toBeNull();
+  });
+
+  it("检查结果块与托管任务块用 role=region 承载 aria-label（P2-06）", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    fireEvent.click(screen.getByRole("button", { name: "发起检查" }));
+    const result = await screen.findByLabelText("检查结果");
+    expect(result.getAttribute("role")).toBe("region");
   });
 });
