@@ -151,6 +151,18 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/provision-jobs/{id}/cancel", s.handleCancelProvisionJob)
 	rt.handle("POST /api/v1/provision-jobs/{id}/retry", s.handleRetryProvisionJob)
 
+	// Managed credentials and Git host trust (#75, #77): the keyring a person
+	// generates and the tokens they save, the host key record a scan reports
+	// and an explicit trust pins, and the ref probe that refuses an SSH host
+	// nobody has trusted yet. They sit next to the managed node routes because
+	// they read and write the same managed directory.
+	rt.handle("GET /api/v1/managed-credentials", s.handleManagedCredentials)
+	rt.handle("POST /api/v1/managed-credentials/ssh-keys", s.handleCreateManagedSSHKey)
+	rt.handle("POST /api/v1/managed-credentials/tokens", s.handleSaveManagedToken)
+	rt.handle("POST /api/v1/git-known-hosts/scan", s.handleScanGitKnownHost)
+	rt.handle("POST /api/v1/git-known-hosts", s.handleTrustGitKnownHost)
+	rt.handle("POST /api/v1/projects/{id}/distributions/refs", s.handleListDistributionRefs)
+
 	// Anything else under the API prefix gets the unified error envelope.
 	rt.mux.HandleFunc("/api/v1/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, newError(http.StatusNotFound, CodeNotFound, "接口不存在"))
