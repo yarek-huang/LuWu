@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -898,4 +899,224 @@ func BootstrapDir(dir string) error {
 		}
 	}
 	return writeFileAtomic(abs, GitKnownHostsFile, joinKnownHostLines(outLines), 0o644)
+}
+
+// GitKnownHostEntry is one parsed line of DIR/git_known_hosts: which host and
+// port the key belongs to, which algorithm it uses, the public key itself and
+// its OpenSSH SHA-256 fingerprint. Builtin marks an entry whose pattern,
+// algorithm and key match one of the official host keys shipped by
+// BuiltinGitKnownHosts, so the UI can tell the operator what was always trusted
+// from what they pinned themselves.
+type GitKnownHostEntry struct {
+	Pattern     string `json:"pattern"`     // 如 "github.com" 或 "[gitlab.corp.com]:2222"
+	Host        string `json:"host"`        // 如 "github.com" 或 "gitlab.corp.com"
+	Port        int    `json:"port"`        // 如 22 或 2222
+	Algorithm   string `json:"algorithm"`   // 如 "ssh-ed25519"
+	HostKey     string `json:"host_key"`    // 如 "ssh-ed25519 AAAA..."
+	Fingerprint string `json:"fingerprint"` // 如 "SHA256:..."
+	Builtin     bool   `json:"builtin"`     // 是否与 BuiltinGitKnownHosts() 中的某行完全一致
+}
+
+// splitKnownHostPattern reads a known_hosts host field back into its host and
+// port: a bare host is the default port, and the bracketed form carries its
+// own. ok is false for anything that is not one of those two shapes.
+func splitKnownHostPattern(pattern string) (host string, port int, ok bool) {
+	if strings.HasPrefix(pattern, "[") {
+		end := strings.Index(pattern, "]:")
+		if end < 2 {
+			return "", 0, false
+		}
+		portText := pattern[end+2:]
+		value, err := strconv.Atoi(portText)
+		if err != nil || value < 1 || value > 65535 {
+			return "", 0, false
+		}
+		return pattern[1:end], value, true
+	}
+	if strings.ContainsAny(pattern, "[]:") {
+		return "", 0, false
+	}
+	return pattern, defaultSSHPort, true
+}
+
+// DeleteKey removes one managed key pair under DIR/keys: the private key and,
+// when present, its .pub companion. The name follows the same rule as
+// GenerateKey, the reserved "agent" credential is never touched, and a symbolic
+// link in place of either file is refused rather than followed. A name with no
+// private key is os.ErrNotExist wrapped, so a caller can tell "already gone"
+// from a real failure.
+func DeleteKey(dir, name string) error {
+	abs, err := validateManagedDir(dir)
+	if err != nil {
+		return err
+	}
+	if err := validateKeyName("密钥", name); err != nil {
+		return err
+	}
+	keysDir := filepath.Join(abs, KeysDir)
+	privPath := filepath.Join(keysDir, name)
+	pubPath := privPath + ".pub"
+	privExists := false
+	for i, path := range []string{privPath, pubPath} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("managedssh: 无法查看 %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("managedssh: %s 是符号链接，拒绝", path)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("managedssh: %s 不是普通文件", path)
+		}
+		if i == 0 {
+			privExists = true
+		}
+	}
+	if !privExists {
+		return fmt.Errorf("managedssh: 密钥 %q 不存在: %w", name, os.ErrNotExist)
+	}
+	if err := os.Remove(privPath); err != nil {
+		return fmt.Errorf("managedssh: 无法删除密钥 %s: %w", privPath, err)
+	}
+	if err := os.Remove(pubPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("managedssh: 无法删除公钥 %s: %w", pubPath, err)
+	}
+	return nil
+}
+
+// DeleteToken removes one write-only token file under DIR/tokens. The name rule
+// is the one SaveToken applies, and a symbolic link in its place is refused
+// rather than followed. A name that does not exist is os.ErrNotExist wrapped.
+func DeleteToken(dir, name string) error {
+	abs, err := validateManagedDir(dir)
+	if err != nil {
+		return err
+	}
+	if err := validateKeyName("令牌", name); err != nil {
+		return err
+	}
+	path := filepath.Join(abs, TokensDir, name)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("managedssh: 令牌 %q 不存在: %w", name, os.ErrNotExist)
+		}
+		return fmt.Errorf("managedssh: 无法查看 %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("managedssh: %s 是符号链接，拒绝", path)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("managedssh: %s 不是普通文件", path)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("managedssh: 无法删除令牌 %s: %w", path, err)
+	}
+	return nil
+}
+
+// ListGitKnownHosts parses DIR/git_known_hosts into its entries: every line
+// that is a valid "pattern algorithm key" triple with a supported host key
+// algorithm, in file order. Comments, blanks and lines this package cannot
+// parse are skipped. A missing file is an empty list, not an error.
+func ListGitKnownHosts(dir string) ([]GitKnownHostEntry, error) {
+	abs, err := validateManagedDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(abs, GitKnownHostsFile)
+	data, exists, err := readBoundedRegularFile(path, maxKnownHostsBytes)
+	if err != nil {
+		return nil, err
+	}
+	out := []GitKnownHostEntry{}
+	if !exists {
+		return out, nil
+	}
+	builtins := map[string]bool{}
+	for _, line := range BuiltinGitKnownHosts() {
+		p, a, k, ok := knownHostsLineParts(line)
+		if !ok {
+			continue
+		}
+		canonical, perr := ParseHostKey(a + " " + k)
+		if perr != nil {
+			continue
+		}
+		builtins[p+" "+canonical] = true
+	}
+	for _, line := range splitKnownHostLines(data) {
+		p, a, k, ok := knownHostsLineParts(line)
+		if !ok {
+			continue
+		}
+		canonical, perr := ParseHostKey(a + " " + k)
+		if perr != nil {
+			continue
+		}
+		host, port, ok := splitKnownHostPattern(p)
+		if !ok {
+			continue
+		}
+		fingerprint, ferr := HostKeyFingerprint(canonical)
+		if ferr != nil {
+			continue
+		}
+		algo := strings.Fields(canonical)[0]
+		out = append(out, GitKnownHostEntry{
+			Pattern:     p,
+			Host:        host,
+			Port:        port,
+			Algorithm:   algo,
+			HostKey:     canonical,
+			Fingerprint: fingerprint,
+			Builtin:     builtins[p+" "+algo+" "+strings.Fields(canonical)[1]],
+		})
+	}
+	return out, nil
+}
+
+// RemoveGitKnownHost removes pinned public host keys of one host and port from
+// DIR/git_known_hosts. port 0 is the default SSH port 22. With an empty
+// algorithm every key line of that host:port is removed; with an algorithm only
+// the lines of that algorithm are. Every other line of the file is preserved,
+// and the file is written back atomically with 0644 only when something was
+// removed. The return value is the number of lines removed (0: nothing matched).
+func RemoveGitKnownHost(dir, host string, port int, algorithm string) (int, error) {
+	pattern, err := gitHostPattern(host, port)
+	if err != nil {
+		return 0, err
+	}
+	abs, err := validateManagedDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	path := filepath.Join(abs, GitKnownHostsFile)
+	data, exists, err := readBoundedRegularFile(path, maxKnownHostsBytes)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	removed := 0
+	outLines := make([]string, 0)
+	for _, line := range splitKnownHostLines(data) {
+		p, a, _, ok := knownHostsLineParts(line)
+		if ok && p == pattern && (algorithm == "" || a == algorithm) {
+			removed++
+			continue
+		}
+		outLines = append(outLines, line)
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := writeFileAtomic(abs, GitKnownHostsFile, joinKnownHostLines(outLines), 0o644); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }

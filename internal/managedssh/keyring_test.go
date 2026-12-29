@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -530,5 +531,241 @@ func TestAuthorizedKeysCmdQuotesPublicKey(t *testing.T) {
 	}
 	if !strings.Contains(cmd, `'ssh-ed25519 AAA'\''evil comment'`) {
 		t.Fatalf("escaped key not found: %q", cmd)
+	}
+}
+
+// TestDeleteKeyRemovesPairAndRefusesBadNames: deleting a managed key removes
+// both halves, a second delete reports os.ErrNotExist, the reserved "agent"
+// name is refused and a symbolic link is never followed.
+func TestDeleteKeyRemovesPairAndRefusesBadNames(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := GenerateKey(dir, "luwu-del"); err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	if err := DeleteKey(dir, "luwu-del"); err != nil {
+		t.Fatalf("DeleteKey: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, KeysDir, "luwu-del")); !os.IsNotExist(err) {
+		t.Fatalf("private key still present: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, KeysDir, "luwu-del.pub")); !os.IsNotExist(err) {
+		t.Fatalf("public key still present: %v", err)
+	}
+	if err := DeleteKey(dir, "luwu-del"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second DeleteKey error = %v, want os.ErrNotExist", err)
+	}
+	if err := DeleteKey(dir, "agent"); err == nil {
+		t.Fatal("DeleteKey accepted the reserved agent name")
+	}
+	if err := DeleteKey(dir, "../evil"); err == nil {
+		t.Fatal("DeleteKey accepted an unsafe name")
+	}
+
+	// A symbolic link under keys/ is refused rather than followed.
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, KeysDir, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteKey(dir, "linked"); err == nil {
+		t.Fatal("DeleteKey followed a symbolic link")
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
+		t.Fatalf("outside file was touched: data=%q err=%v", data, err)
+	}
+}
+
+// TestDeleteTokenRemovesFileAndRefusesBadNames: deleting a token removes its
+// file, reports os.ErrNotExist when it is gone already, and never follows a
+// symbolic link.
+func TestDeleteTokenRemovesFileAndRefusesBadNames(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := SaveToken(dir, "ci-token", "git", "secret-token-value"); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+	if err := DeleteToken(dir, "ci-token"); err != nil {
+		t.Fatalf("DeleteToken: %v", err)
+	}
+	tokens, err := ListTokens(dir)
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(tokens) != 0 {
+		t.Fatalf("tokens after delete = %+v, want none", tokens)
+	}
+	if err := DeleteToken(dir, "ci-token"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second DeleteToken error = %v, want os.ErrNotExist", err)
+	}
+	if err := DeleteToken(dir, "agent"); err == nil {
+		t.Fatal("DeleteToken accepted the reserved agent name")
+	}
+
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, TokensDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, TokensDir, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteToken(dir, "linked"); err == nil {
+		t.Fatal("DeleteToken followed a symbolic link")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file was removed: %v", err)
+	}
+}
+
+// TestListAndRemoveGitKnownHosts: bootstrapped builtin entries are listed with
+// the builtin mark, a hand-pinned host shows its own mark and port, and removal
+// drops all algorithms or just one without touching anything else.
+func TestListAndRemoveGitKnownHosts(t *testing.T) {
+	dir := t.TempDir()
+	if err := BootstrapDir(dir); err != nil {
+		t.Fatalf("BootstrapDir: %v", err)
+	}
+	hc, err := GenerateKey(dir, "host-pin")
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	hcFields := strings.Fields(hc.PublicKey)
+	if err := EnsureGitHostKey(dir, "gitlab.example.com", 2222, hcFields[0]+" "+hcFields[1]); err != nil {
+		t.Fatalf("EnsureGitHostKey: %v", err)
+	}
+
+	entries, err := ListGitKnownHosts(dir)
+	if err != nil {
+		t.Fatalf("ListGitKnownHosts: %v", err)
+	}
+	if len(entries) != len(BuiltinGitKnownHosts())+1 {
+		t.Fatalf("entry count = %d, want %d", len(entries), len(BuiltinGitKnownHosts())+1)
+	}
+	var custom *GitKnownHostEntry
+	builtins := 0
+	for i := range entries {
+		e := entries[i]
+		if e.Builtin {
+			builtins++
+		}
+		if e.Host == "gitlab.example.com" {
+			custom = &entries[i]
+		}
+		if e.Fingerprint == "" || !strings.HasPrefix(e.Fingerprint, "SHA256:") {
+			t.Fatalf("entry %+v has no fingerprint", e)
+		}
+	}
+	if builtins != len(BuiltinGitKnownHosts()) {
+		t.Fatalf("builtin entries = %d, want %d", builtins, len(BuiltinGitKnownHosts()))
+	}
+	if custom == nil {
+		t.Fatal("custom host entry missing")
+	}
+	if custom.Builtin || custom.Port != 2222 || custom.Pattern != "[gitlab.example.com]:2222" ||
+		custom.Algorithm != "ssh-ed25519" || custom.Fingerprint != hc.Fingerprint {
+		t.Fatalf("custom entry = %+v", custom)
+	}
+
+	// Removing every algorithm of github.com on the default port drops its
+	// three builtin lines (port 0 means 22).
+	removed, err := RemoveGitKnownHost(dir, "github.com", 0, "")
+	if err != nil {
+		t.Fatalf("RemoveGitKnownHost github.com: %v", err)
+	}
+	if removed != 3 {
+		t.Fatalf("removed = %d, want 3", removed)
+	}
+	removed, err = RemoveGitKnownHost(dir, "github.com", 22, "")
+	if err != nil {
+		t.Fatalf("RemoveGitKnownHost github.com again: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("second removed = %d, want 0", removed)
+	}
+
+	// One algorithm only: ssh.github.com:443 keeps its ed25519 line.
+	removed, err = RemoveGitKnownHost(dir, "ssh.github.com", 443, "ecdsa-sha2-nistp256")
+	if err != nil {
+		t.Fatalf("RemoveGitKnownHost ssh.github.com: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	entries, err = ListGitKnownHosts(dir)
+	if err != nil {
+		t.Fatalf("ListGitKnownHosts after remove: %v", err)
+	}
+	foundSSH := false
+	for _, e := range entries {
+		if e.Host == "github.com" {
+			t.Fatalf("github.com still present: %+v", e)
+		}
+		if e.Host == "ssh.github.com" && e.Port == 443 {
+			foundSSH = true
+			if e.Algorithm != "ssh-ed25519" {
+				t.Fatalf("ssh.github.com left algorithm = %s, want ssh-ed25519", e.Algorithm)
+			}
+		}
+	}
+	if !foundSSH {
+		t.Fatal("ssh.github.com ed25519 entry was removed with the ecdsa one")
+	}
+	if _, err := os.Stat(filepath.Join(dir, GitKnownHostsFile)); err != nil {
+		t.Fatalf("known hosts file missing: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, GitKnownHostsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("known hosts permissions = %#o, want 0644", perm)
+	}
+
+	// The custom host entry is still there, and can be removed on its port.
+	removed, err = RemoveGitKnownHost(dir, "gitlab.example.com", 2222, "ssh-ed25519")
+	if err != nil {
+		t.Fatalf("RemoveGitKnownHost custom: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("custom removed = %d, want 1", removed)
+	}
+}
+
+// TestListGitKnownHostsMissingFileAndRawCustomLine: a missing file is an empty
+// non-nil list, and a custom single-host line without brackets reads as port 22.
+func TestListGitKnownHostsMissingFileAndRawCustomLine(t *testing.T) {
+	dir := t.TempDir()
+	entries, err := ListGitKnownHosts(dir)
+	if err != nil {
+		t.Fatalf("ListGitKnownHosts missing: %v", err)
+	}
+	if entries == nil || len(entries) != 0 {
+		t.Fatalf("entries = %#v, want non-nil empty", entries)
+	}
+	if removed, err := RemoveGitKnownHost(dir, "github.com", 22, ""); err != nil || removed != 0 {
+		t.Fatalf("RemoveGitKnownHost missing file = %d, %v; want 0, nil", removed, err)
+	}
+
+	hc, err := GenerateKey(dir, "raw-pin")
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	fields := strings.Fields(hc.PublicKey)
+	raw := "git.internal.example " + fields[0] + " " + fields[1] + "\n# a comment\n\n"
+	if err := os.WriteFile(filepath.Join(dir, GitKnownHostsFile), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = ListGitKnownHosts(dir)
+	if err != nil {
+		t.Fatalf("ListGitKnownHosts raw: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v, want 1", entries)
+	}
+	if e := entries[0]; e.Host != "git.internal.example" || e.Port != 22 || e.Builtin || e.Pattern != "git.internal.example" {
+		t.Fatalf("entry = %+v", e)
 	}
 }

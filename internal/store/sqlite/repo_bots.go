@@ -70,27 +70,16 @@ func (s *Store) Bot(ctx context.Context, q Querier, id string) (*Bot, error) {
 	return b, nil
 }
 
-// ListBots returns the bots of a project.
+// ListBots returns the live (not archived) bots of a project. ListBotsAll
+// shows archived bots too, under their original name.
 func (s *Store) ListBots(ctx context.Context, q Querier, projectID string) ([]Bot, error) {
-	rows, err := q.QueryContext(ctx,
-		botSelect+` WHERE project_id = ? ORDER BY created_at ASC, name ASC`, projectID)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: list bots: %w", err)
-	}
-	defer rows.Close()
-	var out []Bot
-	for rows.Next() {
-		b, err := scanBot(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *b)
-	}
-	return out, rows.Err()
+	return s.ListBotsAll(ctx, q, projectID, false)
 }
 
-const botSelect = `SELECT id, project_id, name, enabled, max_concurrency, current_version_id,
-	revision, created_at, updated_at, archived_at FROM bots`
+// botSelect projects the display name: an archived bot keeps its original name
+// in archived_name and its live name column carries a uniqueness suffix.
+const botSelect = `SELECT id, project_id, COALESCE(archived_name, name), enabled, max_concurrency,
+	current_version_id, revision, created_at, updated_at, archived_at FROM bots`
 
 func scanBot(row scanner) (*Bot, error) {
 	var (

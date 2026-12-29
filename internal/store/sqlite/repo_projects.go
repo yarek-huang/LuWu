@@ -29,6 +29,7 @@ type Repository struct {
 	Revision        int64
 	CreatedAt       int64
 	UpdatedAt       int64
+	ArchivedAt      *int64
 }
 
 // InsertProject stores a new project at revision 1.
@@ -70,7 +71,8 @@ func (s *Store) Project(ctx context.Context, q Querier, id string) (*Project, er
 func (s *Store) ListProjects(ctx context.Context, q Querier, workspaceID string) ([]Project, error) {
 	rows, err := q.QueryContext(ctx,
 		`SELECT id, workspace_id, owner_actor_id, name, revision, created_at, updated_at, archived_at
-		   FROM projects WHERE workspace_id = ? ORDER BY created_at ASC, id ASC`, workspaceID)
+		   FROM projects WHERE workspace_id = ? AND archived_at IS NULL
+		  ORDER BY created_at ASC, id ASC`, workspaceID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list projects: %w", err)
 	}
@@ -133,31 +135,11 @@ func (s *Store) InsertRepository(ctx context.Context, q Querier, r Repository) e
 	return nil
 }
 
-// ListRepositories returns the logical repositories of a project.
+// ListRepositories returns the live (not archived) logical repositories of a
+// project. An archived repository is hidden here; ListRepositoriesAll shows it
+// with its original logical key and ArchivedAt set.
 func (s *Store) ListRepositories(ctx context.Context, q Querier, projectID string) ([]Repository, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT id, project_id, logical_key, default_baseline, revision, created_at, updated_at
-		   FROM repositories WHERE project_id = ? ORDER BY logical_key ASC, id ASC`, projectID)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: list repositories: %w", err)
-	}
-	defer rows.Close()
-	var out []Repository
-	for rows.Next() {
-		var (
-			r    Repository
-			base sql.NullString
-		)
-		if err := rows.Scan(&r.ID, &r.ProjectID, &r.LogicalKey, &base, &r.Revision, &r.CreatedAt, &r.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if base.Valid {
-			v := base.String
-			r.DefaultBaseline = &v
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return s.ListRepositoriesAll(ctx, q, projectID, false)
 }
 
 // RepositoryAlias is one human confirmed remote alias of a logical repository.

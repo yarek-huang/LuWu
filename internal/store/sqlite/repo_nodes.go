@@ -98,25 +98,10 @@ func (s *Store) Node(ctx context.Context, q Querier, id string) (*Node, error) {
 	return n, nil
 }
 
-// ListNodes returns the nodes of a workspace.
+// ListNodes returns the live (not archived) nodes of a workspace.
+// ListNodesAll shows archived nodes too when includeArchived is true.
 func (s *Store) ListNodes(ctx context.Context, q Querier, workspaceID string) ([]Node, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT id, workspace_id, owner_actor_id, display_name, identity_state, os,
-		        allowed_root, capability_snapshot_id, revision, created_at, updated_at, archived_at
-		   FROM nodes WHERE workspace_id = ? ORDER BY created_at ASC, id ASC`, workspaceID)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: list nodes: %w", err)
-	}
-	defer rows.Close()
-	var out []Node
-	for rows.Next() {
-		n, err := scanNode(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *n)
-	}
-	return out, rows.Err()
+	return s.ListNodesAll(ctx, q, workspaceID, false)
 }
 
 type scanner interface{ Scan(dest ...any) error }

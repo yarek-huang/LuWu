@@ -19,6 +19,7 @@ type Material struct {
 	CurrentRevision int64
 	CreatedAt       int64
 	UpdatedAt       int64
+	ArchivedAt      *int64
 }
 
 // MaterialVersion is one fixed version of a material. Rows are append only, so
@@ -86,42 +87,43 @@ func (s *Store) InsertMaterial(ctx context.Context, q Querier, m Material) error
 	return nil
 }
 
+// materialSelect projects the display name: an archived material keeps its
+// original name in archived_name and its live name column carries a suffix.
+const materialSelect = `SELECT id, project_id, scope, COALESCE(archived_name, name), source_ref,
+	sensitivity, current_revision, created_at, updated_at, archived_at FROM materials`
+
+func scanMaterial(row scanner) (*Material, error) {
+	var (
+		m        Material
+		archived sql.NullInt64
+	)
+	if err := row.Scan(&m.ID, &m.ProjectID, &m.Scope, &m.Name, &m.SourceRef, &m.Sensitivity,
+		&m.CurrentRevision, &m.CreatedAt, &m.UpdatedAt, &archived); err != nil {
+		return nil, err
+	}
+	if archived.Valid {
+		v := archived.Int64
+		m.ArchivedAt = &v
+	}
+	return &m, nil
+}
+
 // Material loads one material.
 func (s *Store) Material(ctx context.Context, q Querier, id string) (*Material, error) {
-	var m Material
-	err := q.QueryRowContext(ctx,
-		`SELECT id, project_id, scope, name, source_ref, sensitivity, current_revision, created_at, updated_at
-		   FROM materials WHERE id = ?`, id).
-		Scan(&m.ID, &m.ProjectID, &m.Scope, &m.Name, &m.SourceRef, &m.Sensitivity,
-			&m.CurrentRevision, &m.CreatedAt, &m.UpdatedAt)
+	m, err := scanMaterial(q.QueryRowContext(ctx, materialSelect+` WHERE id = ?`, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("sqlite: read material: %w", err)
 	}
-	return &m, nil
+	return m, nil
 }
 
-// ListMaterials returns the materials of a project.
+// ListMaterials returns the live (not archived) materials of a project.
+// ListMaterialsAll shows archived materials too, under their original name.
 func (s *Store) ListMaterials(ctx context.Context, q Querier, projectID string) ([]Material, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT id, project_id, scope, name, source_ref, sensitivity, current_revision, created_at, updated_at
-		   FROM materials WHERE project_id = ? ORDER BY name ASC, id ASC`, projectID)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: list materials: %w", err)
-	}
-	defer rows.Close()
-	var out []Material
-	for rows.Next() {
-		var m Material
-		if err := rows.Scan(&m.ID, &m.ProjectID, &m.Scope, &m.Name, &m.SourceRef, &m.Sensitivity,
-			&m.CurrentRevision, &m.CreatedAt, &m.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return s.ListMaterialsAll(ctx, q, projectID, false)
 }
 
 // InsertMaterialVersion appends a version and points the material at it.
@@ -334,7 +336,10 @@ func (s *Store) ListBindingsByProject(ctx context.Context, q Querier, projectID 
 	return out, rows.Err()
 }
 
-const bindingSelect = `SELECT id, project_id, repo_id, node_id, canonical_path, path_key, state,
+// bindingSelect projects the display path key: an archived binding keeps its
+// original path_key in archived_path_key while the live column carries a
+// placeholder that frees UNIQUE(node_id, path_key).
+const bindingSelect = `SELECT id, project_id, repo_id, node_id, canonical_path, COALESCE(archived_path_key, path_key), state,
 	observed_head, observed_dirty, observed_at, revision, created_at, updated_at, archived_at FROM bindings`
 
 func scanBinding(row scanner) (*Binding, error) {

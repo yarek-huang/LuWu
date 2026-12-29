@@ -33,7 +33,18 @@ var (
 	// ErrStaleRevision means a conditional update found a different revision
 	// than the caller expected, so the write was refused.
 	ErrStaleRevision = errors.New("sqlite: stale revision")
+	// ErrResourceBusy means the object is still occupied by something alive or
+	// unfinished (an active run, a queued/running/unknown provision job, a live
+	// binding, a downstream prerequisite) so the requested change is refused
+	// until that occupation ends or is removed first.
+	ErrResourceBusy = errors.New("sqlite: resource busy")
 )
+
+// ErrRevisionConflict is the lifecycle layer's name for an optimistic lock
+// refusal: the caller presented a revision that no longer matches the row.
+// It is the same sentinel as ErrStaleRevision so both errors.Is checks match
+// the one value.
+var ErrRevisionConflict = ErrStaleRevision
 
 // Kind classifies a raw driver error into the failure families the control
 // service acts on (§3.4 of the implementation plan).
