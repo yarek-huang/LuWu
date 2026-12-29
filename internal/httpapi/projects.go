@@ -72,6 +72,7 @@ type repositoryView struct {
 	Revision        int64                 `json:"revision"`
 	CreatedAt       int64                 `json:"created_at"`
 	UpdatedAt       int64                 `json:"updated_at"`
+	ArchivedAt      *int64                `json:"archived_at,omitempty"`
 	Aliases         []repositoryAliasView `json:"aliases"`
 }
 
@@ -193,7 +194,7 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, storeError(err))
 		return
 	}
-	projects, err := s.deps.Store.ListProjects(r.Context(), s.deps.Store.Read(), identity.Workspace.ID)
+	projects, err := s.deps.Store.ListProjectsAll(r.Context(), s.deps.Store.Read(), identity.Workspace.ID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return
@@ -400,6 +401,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 			Revision:        repo.Revision,
 			CreatedAt:       repo.CreatedAt,
 			UpdatedAt:       repo.UpdatedAt,
+			ArchivedAt:      repo.ArchivedAt,
 			Aliases:         aliases,
 		}
 		return result{
@@ -422,7 +424,7 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, storeError(err))
 		return
 	}
-	repos, err := s.deps.Store.ListRepositories(r.Context(), s.deps.Store.Read(), projectID)
+	repos, err := s.deps.Store.ListRepositoriesAll(r.Context(), s.deps.Store.Read(), projectID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return

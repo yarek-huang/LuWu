@@ -33,9 +33,10 @@ type taskView struct {
 	// ActiveRunCount is the number of runs of this task that have not been
 	// proven ended (ListActiveRunsByTask). It is a read model only: nothing is
 	// derived from it and it never releases a slot or an assignment.
-	ActiveRunCount int   `json:"active_run_count"`
-	CreatedAt      int64 `json:"created_at"`
-	UpdatedAt      int64 `json:"updated_at"`
+	ActiveRunCount int    `json:"active_run_count"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+	ArchivedAt     *int64 `json:"archived_at,omitempty"`
 }
 
 type acceptanceItemView struct {
@@ -590,7 +591,7 @@ func (s *Server) taskViewOf(ctx context.Context, q sqlite.Querier, task sqlite.T
 	view := taskView{
 		ID: task.ID, ProjectID: task.ProjectID, Title: task.Title, Goal: task.Goal,
 		State: task.State, Revision: task.Revision, ScopeRevision: task.ScopeRevision,
-		CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt,
+		CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt, ArchivedAt: task.ArchivedAt,
 		AcceptanceItems: make([]acceptanceItemView, 0, len(items)),
 		Assignments:     []assignmentSummaryView{},
 	}
