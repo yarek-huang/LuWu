@@ -10,19 +10,19 @@
 
 ## 1. 取包与核对
 
-登录 GitHub，可在 [LuWu Releases](https://github.com/yarek-huang/LuWu/releases) 直接下载正式发布的版本附件，或在 [LuWu Actions](https://github.com/yarek-huang/LuWu/actions) 成功的 **Build** 页面底部 **Artifacts** 下载测试构建 `docker-luwu-0.2.2`（Actions 产物保留 7 天，过期需要重新构建；`CI` 只做检查，不产出安装包）。对应 Docker 部署的五件文件如下（Actions 下载需先解开外层 ZIP）：
+登录 GitHub，可在 [LuWu Releases](https://github.com/yarek-huang/LuWu/releases) 直接下载正式发布的版本附件，或在 [LuWu Actions](https://github.com/yarek-huang/LuWu/actions) 成功的 **Build** 页面底部 **Artifacts** 下载测试构建 `docker-luwu-0.2.3`（Actions 产物保留 7 天，过期需要重新构建；`CI` 只做检查，不产出安装包）。对应 Docker 部署的五件文件如下（Actions 下载需先解开外层 ZIP）：
 
 | 文件 | 用途 |
 | --- | --- |
-| `luwu-0.2.2-docker-amd64.tar.gz` | x86_64 镜像归档；`docker load` 之后是 `luwu:0.2.2-amd64` |
-| `luwu-0.2.2-docker-arm64.tar.gz` | ARM64 镜像归档；`docker load` 之后是 `luwu:0.2.2-arm64` |
+| `luwu-0.2.3-docker-amd64.tar.gz` | x86_64 镜像归档；`docker load` 之后是 `luwu:0.2.3-amd64` |
+| `luwu-0.2.3-docker-arm64.tar.gz` | ARM64 镜像归档；`docker load` 之后是 `luwu:0.2.3-arm64` |
 | `compose.yaml` | 就是仓库里的 `deploy/docker/compose.yaml` |
 | `DOCKER-SHA256SUMS` | 上面四件（两个归档、`compose.yaml`、本页）的校验和 |
 | `docker.md` | 本页 |
 
-把这五件放到服务器上的同一个空目录，在该目录打开终端。文件名以 0.2.2 举例，其他版本换成实际版本号。
+把这五件放到服务器上的同一个空目录，在该目录打开终端。文件名以 0.2.3 举例，其他版本换成实际版本号。
 
-这一页在 `docker-luwu-0.2.2` 里单独带一份 `docker.md`，只有本页，所以页内指向别的章节的相对链接在那一份里打不开；要跳转请用同一次构建的 `luwu-0.2.2-bundle` 里的离线手册（`luwu-guide-0.2.2.tar.gz`，见 [手册目录](README.md)），或直接看仓库在线版。
+这一页在 `docker-luwu-0.2.3` 里单独带一份 `docker.md`，只有本页，所以页内指向别的章节的相对链接在那一份里打不开；要跳转请用同一次构建的 `luwu-0.2.3-bundle` 里的离线手册（`luwu-guide-0.2.3.tar.gz`，见 [手册目录](README.md)），或直接看仓库在线版。
 
 ```bash
 uname -m
@@ -38,7 +38,7 @@ sha256sum --check --strict DOCKER-SHA256SUMS
 只留下了其中一两件时，按文件名过滤那一行再校：
 
 ```bash
-awk '$2 == "luwu-0.2.2-docker-amd64.tar.gz" {print}' DOCKER-SHA256SUMS | sha256sum --check --strict -
+awk '$2 == "luwu-0.2.3-docker-amd64.tar.gz" {print}' DOCKER-SHA256SUMS | sha256sum --check --strict -
 awk '$2 == "compose.yaml" {print}' DOCKER-SHA256SUMS | sha256sum --check --strict -
 ```
 
@@ -47,11 +47,11 @@ awk '$2 == "compose.yaml" {print}' DOCKER-SHA256SUMS | sha256sum --check --stric
 ## 2. 导入镜像（离线）
 
 ```bash
-docker load -i luwu-0.2.2-docker-amd64.tar.gz
+docker load -i luwu-0.2.3-docker-amd64.tar.gz
 docker image ls luwu
 ```
 
-预期看到 `luwu` 与标签 `0.2.2-amd64`（ARM64 换成 `-arm64`，标签是 `0.2.2-arm64`）。`docker load` 不需要外网；镜像里的系统包已经打好，运行期不再下载任何东西。
+预期看到 `luwu` 与标签 `0.2.3-amd64`（ARM64 换成 `-arm64`，标签是 `0.2.3-arm64`）。`docker load` 不需要外网；镜像里的系统包已经打好，运行期不再下载任何东西。
 
 ## 3. 预创建宿主目录（一次性）
 
@@ -72,13 +72,13 @@ sudo install -d -m 0700 -o 10001 -g 10001 ./data ./backups
 **首选把镜像标签写进同目录的 `.env`**：`docker compose` 的 `up`、`run`、`logs` 每次都会读它，写一次，第 9 节的 `docker compose run --rm luwu backup` 也就跟着用同一个镜像。
 
 ```bash
-grep -q '^LUWU_IMAGE=' .env 2>/dev/null || printf 'LUWU_IMAGE=luwu:0.2.2-amd64\n' >> .env
+grep -q '^LUWU_IMAGE=' .env 2>/dev/null || printf 'LUWU_IMAGE=luwu:0.2.3-amd64\n' >> .env
 docker compose up -d
 ```
 
 - **不要用 `>` 覆盖已有的 `.env`**（`echo … > .env` 会把你之前写在里面的别的设置一起抹掉）。上面那一行只在还没有 `LUWU_IMAGE` 时追加；已经有这一行就打开文件把值改成当前标签，同一份 `.env` 里只留一行。
-- `compose.yaml` 默认镜像写的是 `ghcr.io/yarek-huang/luwu:0.2.2`（`v0.2.2` 已推送至 GHCR，联网环境不设 `LUWU_IMAGE` 也可直接拉取，见第 12 节）；离线安装或测试未发布构建时，用 `LUWU_IMAGE` 把它覆盖成本地 `docker load` 出来的镜像，ARM64 写 `luwu:0.2.2-arm64`。
-- 只在前台写一次也可以：`LUWU_IMAGE=luwu:0.2.2-amd64 docker compose up -d`。但那个变量只跟着这一条命令——**后面每一条 `docker compose run` 都要自己再带上同样的前缀**，否则它会回到 `compose.yaml` 的默认镜像（离线环境或未发布版本就会拉取失败）。写进 `.env` 就没有这个坑。
+- `compose.yaml` 默认镜像写的是 `ghcr.io/yarek-huang/luwu:0.2.3`（`v0.2.3` 尚未正式发布，GHCR 上还没有这个标签，联网也拉不到，要等人工发布 Release 后才会推送，见第 12 节）；离线安装或测试未发布构建时，用 `LUWU_IMAGE` 把它覆盖成本地 `docker load` 出来的镜像，ARM64 写 `luwu:0.2.3-arm64`。
+- 只在前台写一次也可以：`LUWU_IMAGE=luwu:0.2.3-amd64 docker compose up -d`。但那个变量只跟着这一条命令——**后面每一条 `docker compose run` 都要自己再带上同样的前缀**，否则它会回到 `compose.yaml` 的默认镜像（离线环境或未发布版本就会拉取失败）。写进 `.env` 就没有这个坑。
 
 查看状态与日志：
 
@@ -89,9 +89,11 @@ docker compose logs --tail 20 luwu
 
 日志走标准错误，里面只有服务日志。**一次性引导凭据不会出现在 `docker logs` 里**——入口脚本把带凭据的标准输出直接写进了 tmpfs 上的文件，`serve` 与 `restore` 两条路径都是如此。
 
-### 可选：启用托管接入节点（托管目录与 SSH 凭据引用）
+### 托管接入节点（托管目录与 SSH 凭据引用）
 
-默认启动只跑控制服务本身，不启用[托管接入节点](managed-nodes.md)。要在容器里用托管节点、SSH 凭据引用（以及私有 Git 仓库的令牌凭据），托管目录必须放在宿主机上再挂进容器——容器根文件系统只读，重建容器也会把容器层里的东西丢掉，不能指望容器自己保存。
+`v0.2.3` 起 `serve` 默认启用[托管接入节点](managed-nodes.md)：容器里的默认托管目录是 `/var/lib/luwu/managed`，也就是宿主机上 `./data/managed`（已经由 `./data:/var/lib/luwu` 持久化，服务会在里面自动生成 `luwu-default` 钥匙与内置的 GitHub / Gitee `git_known_hosts`）。想用独立的宿主目录 `/srv/luwu-managed` 时按下面四步挂载并传 `--managed-nodes-dir`；不用托管能力就加 `--disable-managed-nodes`。注意容器根文件系统只读，重建容器也会把容器层里的东西丢掉，托管目录必须落在宿主挂载进来的卷上，不能指望容器自己保存。
+
+下面是把托管目录单独放在宿主机 `./managed` 的步骤（也是容器里用预置私钥、令牌文件的方式）：
 
 1. 在宿主机（放 `compose.yaml` 的目录）准备托管目录与密钥目录，属主设为容器运行用户 `10001:10001`、权限 `0700`：
 
@@ -264,9 +266,9 @@ docker compose down             # 删除容器（不删 ./data 与 ./backups）
 | --- | --- |
 | 容器启动即退出，日志说「数据目录 … 不存在」或属主不是 UID 10001 | 宿主目录没建或属主不对。执行第 3 节的 `sudo install -d -m 0700 -o 10001 -g 10001 ./data ./backups`。 |
 | 日志说「私密运行时目录 /run/luwu 的属主/权限不对」 | `compose.yaml` 里的 tmpfs 挂载选项被改过：`/run/luwu` 需要 `mode=0700,uid=10001,gid=10001`。不要改成 1777 之类的宽权限——凭据就放在那里。 |
-| `docker compose up` 卡在拉镜像 / `pull access denied` | 默认镜像在 GHCR（第 12 节）：若服务器无外网连接，或你填的是尚未正式发布 Release 的新版本号，就会拉不到。离线安装或测试未发布构建时，把 `LUWU_IMAGE=luwu:0.2.2-amd64` 写进 `.env`（第 4 节）指向本地导入的镜像。 |
+| `docker compose up` 卡在拉镜像 / `pull access denied` | 默认镜像在 GHCR（第 12 节）：若服务器无外网连接，或你填的是尚未正式发布 Release 的新版本号，就会拉不到。离线安装或测试未发布构建时，把 `LUWU_IMAGE=luwu:0.2.3-amd64` 写进 `.env`（第 4 节）指向本地导入的镜像。 |
 | `Exec format error` | 镜像架构与宿主 CPU 不符（`uname -m`）。amd64 宿主用 `-amd64` 归档，ARM64 宿主用 `-arm64`。 |
-| `docker load` 后找不到镜像标签 | 用 `docker image ls luwu` 核对实际标签；镜像归档自带的标签就是 `luwu:0.2.2-amd64` / `luwu:0.2.2-arm64`。 |
+| `docker load` 后找不到镜像标签 | 用 `docker image ls luwu` 核对实际标签；镜像归档自带的标签就是 `luwu:0.2.3-amd64` / `luwu:0.2.3-arm64`。 |
 | 健康状态 `unhealthy`，但日志看起来正常 | 先 `curl -fsS http://127.0.0.1:7777/api/v1/health`。若 `LUWU_LISTEN` 换过端口，健康检查会跟着走；若 `data.status` 是 `degraded`，看日志里的存储错误。 |
 | 端口被占用 / `bind: address already in use` | 宿主机上已有程序占着 7777：`ss -ltnp \| grep 7777`。不要停未知进程，改用 `LUWU_LISTEN=127.0.0.1:17777` 并同步改隧道端口。 |
 | 「数据目录已被另一个控制服务实例占用」 | 有另一个实例（原生安装或另一个容器）在用同一个 `./data`。停掉其中一个，保留锁文件。 |
@@ -277,13 +279,13 @@ docker compose down             # 删除容器（不删 ./data 与 ./backups）
 | `luwu bootstrap` 说控制服务未在运行 | 容器没在跑（`docker compose ps`），或 `LUWU_DATA_DIR` 指到了别的目录：管理文件 `.luwu.admin` 只在服务运行期间存在于数据目录里。 |
 | `docker compose exec` 说容器没在运行 | 服务已退出或被停掉；先 `docker compose ps`，再看 `docker compose logs luwu`。 |
 | 备份或恢复报权限错误 | `./backups` 也必须是 0700、属主 10001；恢复的目标目录必须是新目录。 |
-| 托管节点连不上，日志说「凭据 `keys/<名字>` 权限 … 过宽，应为 0600」或「托管凭据目录 … 不可用」 | 托管目录没挂进容器、属主不对，或私钥权限比 0600 宽。宿主上执行 `sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages` 与 `sudo install -m 0600 -o 10001 -g 10001 <私钥> ./managed/keys/<名字>`，确认 `compose.yaml` 挂了 `./managed:/srv/luwu-managed` 且 `command` 带 `--managed-nodes-dir /srv/luwu-managed`；凭据引用只填文件名（如 `deploy_key`），见第 4 节「可选：启用托管接入节点」。 |
+| 托管节点连不上，日志说「凭据 `keys/<名字>` 权限 … 过宽，应为 0600」或「托管凭据目录 … 不可用」 | 托管目录没挂进容器、属主不对，或私钥权限比 0600 宽。宿主上执行 `sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages` 与 `sudo install -m 0600 -o 10001 -g 10001 <私钥> ./managed/keys/<名字>`，确认 `compose.yaml` 挂了 `./managed:/srv/luwu-managed` 且 `command` 带 `--managed-nodes-dir /srv/luwu-managed`；凭据引用只填文件名（如 `deploy_key`），见第 4 节「托管接入节点（托管目录与 SSH 凭据引用）」。 |
 
-## 12. GHCR 镜像：人工发布后推送（v0.2.2 已发布）
+## 12. GHCR 镜像：人工发布后推送（最新正式发布 v0.2.2，v0.2.3 尚未发布）
 
-`compose.yaml` 的默认镜像是 `ghcr.io/yarek-huang/luwu:0.2.2`。**推送这条路已经接线**（#42 的 `publish-image.yml`），触发方式只有一种：**人工发布** GitHub Release（`release: published`）。人把草稿 Release 正式发布之后，它才核对同一个版本 Release 里的两架构归档，再合成多架构清单推 `ghcr.io/yarek-huang/luwu`（先推精确版本标签，只有当前正式最新发布才另打浮动标签）。草稿、标签推送、分支推送、PR 都触发不了它；`ci.yml`、`build.yml`、`release.yml` 拿不到 `packages` 权限，一个字节都推不出去。
+`compose.yaml` 的默认镜像是 `ghcr.io/yarek-huang/luwu:0.2.3`。**推送这条路已经接线**（#42 的 `publish-image.yml`），触发方式只有一种：**人工发布** GitHub Release（`release: published`）。人把草稿 Release 正式发布之后，它才核对同一个版本 Release 里的两架构归档，再合成多架构清单推 `ghcr.io/yarek-huang/luwu`（先推精确版本标签，只有当前正式最新发布才另打浮动标签）。草稿、标签推送、分支推送、PR 都触发不了它；`ci.yml`、`build.yml`、`release.yml` 拿不到 `packages` 权限，一个字节都推不出去。
 
-`v0.2.2` 已正式发布，`ghcr.io/yarek-huang/luwu:0.2.2`（以及 `0.2`、`0`、`latest` 多架构清单，包含 `linux/amd64` 与 `linux/arm64`）已在 GHCR 公开可匿名拉取。联网的 Ubuntu 服务器准备好 `compose.yaml` 与第 3 节的宿主目录后，不配 `LUWU_IMAGE` 也能直接 `docker compose up -d`；离线环境，或测试尚未正式发布的新版本构建时，仍走第 1、2、4 节的 `docker load` + `.env` `LUWU_IMAGE`。
+当前最新正式发布的是 `v0.2.2`（`v0.2.2` 已正式发布）：`ghcr.io/yarek-huang/luwu:0.2.2`（以及 `0.2`、`0`、`latest` 多架构清单，包含 `linux/amd64` 与 `linux/arm64`）已在 GHCR 公开可匿名拉取。`v0.2.3` 还没有正式发布，GHCR 上还没有 `ghcr.io/yarek-huang/luwu:0.2.3`，拉取会失败。联网的 Ubuntu 服务器准备好 `compose.yaml` 与第 3 节的宿主目录后，跑 `v0.2.2` 不配 `LUWU_IMAGE` 也能直接 `docker compose up -d`；跑 `v0.2.3`、离线环境或测试尚未正式发布的新版本构建时，仍走第 1、2、4 节的 `docker load` + `.env` `LUWU_IMAGE`。等 `v0.2.3` 的 Release 人工发布（`release: published`）之后，`publish-image.yml` 才会推 `ghcr.io/yarek-huang/luwu:0.2.3`。
 
 ## 13. 还没验证的部分
 

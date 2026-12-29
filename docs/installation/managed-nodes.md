@@ -2,7 +2,9 @@
 
 [节点接入方式](node.md) · [项目与仓库](../usage/project.md) · [安全说明](../operations/security.md)
 
-托管模式默认关闭。启用后，已获授权的操作员可以让中央服务通过 SSH 在指定账户下安装程序、分发代码。请使用独立的低权限账户和可信的节点，限制控制服务的网络访问范围。允许的工作根目录约束 LuWu 的仓库操作，不能代替操作系统对编码程序的权限隔离。
+从 `v0.2.3` 起，`luwu serve` **默认启用**托管目录（未显式指定 `--managed-nodes-dir` 时用 `<数据目录>/managed`；可用 `--disable-managed-nodes` 显式关闭）。启动时会在托管目录里自动生成默认的 `luwu-default` SSH 钥匙对（`keys/luwu-default` / `keys/luwu-default.pub`），并把 GitHub / Gitee 官方主机的 `git_known_hosts` 内置写进 `git_known_hosts`，第一次连主流 Git 主机不用先手工收集主机公钥。网页里可以直接复制这把受管钥匙的公钥、保存只写不回显的 HTTPS 令牌、在线扫描并确认自建 Git 主机的指纹，以及在分发前用「测试连接并获取分支」一键探测远端分支与 Tag（详见 [项目与仓库](../usage/project.md) 与 [Docker 部署](docker.md)）。
+
+启用后，已获授权的操作员可以让中央服务通过 SSH 在指定账户下安装程序、分发代码。请使用独立的低权限账户和可信的节点，限制控制服务的网络访问范围。允许的工作根目录约束 LuWu 的仓库操作，不能代替操作系统对编码程序的权限隔离。
 
 ## 1. 准备中央目录
 
@@ -33,7 +35,7 @@
 节点工具直接用同版本发布产物里的独立归档，不用自己装 Go：`luwu-node-<版本>-linux-amd64.tar.gz` 与 `luwu-node-<版本>-linux-arm64.tar.gz` 各对应一个节点架构。归档里只有两件平铺的文件：可执行的 `luwu-node` 与 `LICENSE`。在空目录里解开，把 `luwu-node` 放进对应架构的 `packages/` 目录，再写入它的摘要。
 
 ```sh
-ver=0.2.2
+ver=0.2.3
 arch=amd64                      # arm64 节点换成 arm64，目录名与归档名同时换
 tar -tzf "luwu-node-$ver-linux-$arch.tar.gz"   # 先看一眼成员，应当只有 luwu-node 与 LICENSE
 mkdir -p unpack && tar -xzf "luwu-node-$ver-linux-$arch.tar.gz" -C unpack
@@ -74,9 +76,9 @@ sha256sum "$pkg/luwu-node" | cut -d ' ' -f 1 > "$pkg/luwu-node.sha256"
 
 从中央获取仓库时需要在数据盘为 Git 缓存和临时 bundle 留出空间。缓存可能包含私有仓库的历史内容，应按源码的访问级别保护。静态 SSH 端点仍可用于连接与终端。远程工作树操作需要托管通道，服务不会在控制机上按远端路径创建副本。
 
-## 2. 显式开启
+## 2. 开启与关闭
 
-在原有 `serve` 启动参数后增加 `--managed-nodes-dir /srv/luwu-managed`。第一次启用需要重启服务，之后新增托管连接无需改静态配置。请保持原来的数据目录和回环监听设置。
+`v0.2.3` 起无需加任何参数：`luwu serve` 默认使用 `<数据目录>/managed` 作为托管目录，并在启动时准备好 `keys/`、`tokens/`、默认 `luwu-default` 钥匙与内置的 GitHub / Gitee `git_known_hosts`。想把托管目录放到别处（如 `/srv/luwu-managed`），在 `serve` 参数后增加 `--managed-nodes-dir /srv/luwu-managed`；第一次启用需要重启服务，之后新增托管连接无需改静态配置。要彻底关掉托管节点与托管钥匙串，加 `--disable-managed-nodes`（不能与 `--managed-nodes-dir` 同用）。请保持原来的数据目录和回环监听设置。
 
 ### Docker 部署（compose）
 

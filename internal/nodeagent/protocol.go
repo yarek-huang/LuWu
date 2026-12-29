@@ -57,7 +57,7 @@ import (
 )
 
 // AgentVersion 是这个代理自身的版本，随 inventory 报告。
-const AgentVersion = "0.2.2"
+const AgentVersion = "0.2.3"
 
 // 动作名。请求里的 Action 只能是这五个之一。
 const (

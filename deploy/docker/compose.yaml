@@ -13,12 +13,12 @@
 # 发布之后才推），正式发布版本会推送多架构清单（见 docker.md 第 12 节）。
 # 离线环境或未正式发布的构建把 LUWU_IMAGE 覆盖成本地 docker load 出来的镜像，
 # 写进同目录的 .env 里，后面的 docker compose run 才会用同一个镜像：
-#   LUWU_IMAGE=luwu:0.2.2-amd64 docker compose up -d
+#   LUWU_IMAGE=luwu:0.2.3-amd64 docker compose up -d
 name: luwu
 
 services:
   luwu:
-    image: ${LUWU_IMAGE:-ghcr.io/yarek-huang/luwu:0.2.2}
+    image: ${LUWU_IMAGE:-ghcr.io/yarek-huang/luwu:0.2.3}
     container_name: luwu
     restart: unless-stopped
     # 只监听回环的服务 + 宿主网络（仅 Linux，见文件头）。
@@ -49,8 +49,9 @@ services:
       - ./data:/var/lib/luwu
       # 备份与恢复演练的输出目录，同样由宿主预创建（0700、属主 10001）。
       - ./backups:/var/backups/luwu
-      # 可选：托管接入节点（默认关闭，见 docs/installation/managed-nodes.md）。
-      # 启用时取消下面三行的注释，并把文件末尾的 command 换成带 --managed-nodes-dir 的那条。
+      # 托管接入节点（v0.2.3 起默认开启，默认目录 <数据目录>/managed，也就是宿主上的
+      # ./data/managed；见 docs/installation/managed-nodes.md）。要把托管目录单独放到宿主
+      # ./managed 时，取消下面三行的注释，并把文件末尾的 command 换成带 --managed-nodes-dir 的那条。
       # 宿主上的托管目录与私钥要先归容器用户 10001:10001 所有（目录 0700、私钥 0600）：
       #   sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages
       #   sudo install -m 0600 -o 10001 -g 10001 ./id_ed25519_node1 ./managed/keys/deploy_key
@@ -82,7 +83,10 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    # 默认只启动控制服务，不启用托管接入节点。启用时换成（同时解开上面 volumes 里
-    # 托管目录那三行注释）：托管目录在容器里就是 /srv/luwu-managed。
+    # v0.2.3 起默认即启用托管接入节点（托管目录 <数据目录>/managed，即容器里的
+    # /var/lib/luwu/managed，落在宿主 ./data/managed）。把托管目录单独放到宿主 ./managed 时
+    # 换成（同时解开上面 volumes 里托管目录那三行注释）：容器里就是 /srv/luwu-managed。
     #   command: ["serve", "--managed-nodes-dir", "/srv/luwu-managed"]
+    # 要完全关闭托管节点与托管钥匙串，换成带 --disable-managed-nodes 的那条：
+    #   command: ["serve", "--disable-managed-nodes"]
     command: ["serve"]
