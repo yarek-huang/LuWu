@@ -29,6 +29,28 @@ const TASK_FILTER_INFO: InfoContent = {
   summary: "按任务筛选待处理的阻塞；选「全部任务」时也包含未绑定任务的终端。",
 };
 
+// 全键盘心流的避让守卫：事件目标或当前焦点在可写终端、输入控件、信息浮层或
+// 打开的模态层里时，本页的单键热键一律不触发。
+function elementOf(target: EventTarget | null): Element | null {
+  return typeof Element !== "undefined" && target instanceof Element ? target : null;
+}
+
+function insideClosest(el: Element | null, selector: string): boolean {
+  return Boolean(el && typeof el.closest === "function" && el.closest(selector));
+}
+
+function isWritableTerminal(el: Element | null): boolean {
+  return insideClosest(el, ".terminal--writable");
+}
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  return insideClosest(el, '[contenteditable="true"]');
+}
+
 export type InboxPageProps = {
   client: LuWuClient;
   /**
@@ -260,6 +282,83 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
     [client, onBlocksChanged, refresh, triageItem, visible],
   );
 
+  // 高频值班键盘流：j/k 在可见待处理阻塞间切换并展开快处面板，m 标记已读。
+  // 用 ref 读取最新列表与状态，监听器只挂一次；可写终端、输入控件、信息浮层、
+  // 打开的模态层里一律不拦截。1/2/3 与 ⌘Enter 由展开的 TriageDrawer 负责。
+  const keyboardRef = useRef({
+    visible,
+    triageBlockId,
+    triageItem,
+    busy,
+    selectTriage,
+    markRead,
+  });
+  keyboardRef.current = {
+    visible,
+    triageBlockId,
+    triageItem,
+    busy,
+    selectTriage,
+    markRead,
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key !== "j" && event.key !== "k" && event.key !== "m") return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = elementOf(event.target);
+      const active = elementOf(document.activeElement);
+      if (isWritableTerminal(target) || isWritableTerminal(active)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (isEditableElement(target) || isEditableElement(active)) return;
+      if (
+        insideClosest(target, ".info-tip__popover") ||
+        insideClosest(active, ".info-tip__popover")
+      ) {
+        return;
+      }
+      const state = keyboardRef.current;
+      if (state.visible.length === 0) return;
+
+      if (event.key === "j" || event.key === "k") {
+        const currentIndex =
+          state.triageBlockId === null
+            ? -1
+            : state.visible.findIndex((item) => item.block.block_id === state.triageBlockId);
+        let nextIndex: number;
+        if (currentIndex < 0) nextIndex = 0;
+        else if (event.key === "j") nextIndex = Math.min(currentIndex + 1, state.visible.length - 1);
+        else nextIndex = Math.max(currentIndex - 1, 0);
+        const nextItem = state.visible[nextIndex];
+        if (!nextItem) return;
+        event.preventDefault();
+        state.selectTriage(nextItem.block.block_id);
+        return;
+      }
+
+      // m：快处面板已展开时作用于当前选中的阻塞；否则作用于焦点所在的那一行。
+      let targetItem: InboxItem | null = state.triageItem;
+      if (!targetItem) {
+        const row =
+          (active && typeof active.closest === "function" ? active.closest(".ledger__row") : null) ??
+          (target && typeof target.closest === "function" ? target.closest(".ledger__row") : null);
+        const blockId = row instanceof Element ? row.getAttribute("data-block-id") : null;
+        if (blockId) {
+          targetItem = state.visible.find((item) => item.block.block_id === blockId) ?? null;
+        }
+      }
+      if (!targetItem) return;
+      if (targetItem.block.state === "read") return;
+      if (state.busy !== null) return;
+      event.preventDefault();
+      void state.markRead(targetItem);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <section aria-label="收件箱">
       <h2 className="page__title">待处理</h2>
@@ -323,6 +422,7 @@ export function InboxPage(props: InboxPageProps): JSX.Element {
                   key={block.block_id}
                   tabIndex={0}
                   data-selectable-row="true"
+                  data-block-id={block.block_id}
                   onClick={(event) =>
                     handleSelectableRowClick(event, () => toggleOrSelectTriage(block.block_id))
                   }

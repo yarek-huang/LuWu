@@ -1,13 +1,24 @@
 // ⌘K 命令与跳转面板：一个输入框里同时搜页面、项目、活跃对象（任务 / 待处理
-// 阻塞 / 终端会话）与快捷动作。
+// 阻塞 / 终端会话 / Bot）与快捷动作。
 //
-// 打开时并行读取一次所需数据（全都有能力守卫与静默降级），输入即过滤，
+// 打开时并行读取一次所需数据（全都有能力守卫与静默降级），任务与 Bot 跨全部
+// 项目读取，meta 标明所属项目名；搜索词按空白拆成多关键词，全部命中才保留。
 // ArrowUp / ArrowDown 移动高亮，Enter 立即执行，Escape 关闭并把焦点还给
-// 打开前的元素。调色板不监听终端里的按键：可写终端的输入永远归终端程序。
+// 打开前的元素。执行过的对象跳转项记入 localStorage 的最近访问（MRU），搜索词
+// 为空时在列表最上方优先展示「最近访问」分组。调色板不监听终端里的按键：
+// 可写终端的输入永远归终端程序。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { InboxItem, LuWuClient, NodeView, ProjectView, TaskView, TerminalSessionView } from "../../api/client";
+import type {
+  BotView,
+  InboxItem,
+  LuWuClient,
+  NodeView,
+  ProjectView,
+  TaskView,
+  TerminalSessionView,
+} from "../../api/client";
 import type { Route } from "../../App";
 import { shortEntityId, type ThemeMode } from "../ui/controls";
 
@@ -41,15 +52,67 @@ type PaletteItem = {
 const GROUP_VIEW = "视图与项目";
 const GROUP_OBJECT = "活跃对象";
 const GROUP_ACTION = "快捷动作";
+const GROUP_RECENT = "最近访问";
+
+const RECENT_STORAGE_KEY = "luwu.cmdkRecent";
+const RECENT_LIMIT = 5;
+
+type ProjectTask = { task: TaskView; projectId: string };
+type ProjectBot = { bot: BotView; projectId: string };
 
 type PaletteData = {
   inboxItems: InboxItem[];
   nodes: NodeView[];
   sessions: TerminalSessionView[];
-  tasks: TaskView[];
+  tasks: ProjectTask[];
+  bots: ProjectBot[];
+  /** 项目 id → 项目名：跨项目条目的 meta 用它标出所属项目。 */
+  projectNames: Record<string, string>;
 };
 
-const EMPTY_DATA: PaletteData = { inboxItems: [], nodes: [], sessions: [], tasks: [] };
+const EMPTY_DATA: PaletteData = {
+  inboxItems: [],
+  nodes: [],
+  sessions: [],
+  tasks: [],
+  bots: [],
+  projectNames: {},
+};
+
+// readRecentIds 读取最近访问的对象跳转 id 列表（最多 5 条、已去重）。
+// localStorage 不可用（隐私模式、配额受限）时静默退回空列表。
+function readRecentIds(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const ids: string[] = [];
+    for (const value of parsed) {
+      if (typeof value !== "string" || value === "" || ids.includes(value)) continue;
+      ids.push(value);
+      if (ids.length >= RECENT_LIMIT) break;
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+// rememberRecentId 只在用户真正执行了某条非 keepOpen 命令时调用：
+// 把该 id 置顶，去重并截到最近 5 条，写回 localStorage 同样带 try/catch。
+function rememberRecentId(id: string): string[] {
+  const next = [id, ...readRecentIds().filter((existing) => existing !== id)].slice(0, RECENT_LIMIT);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // 写不进存储也不影响本次跳转与当前会话内的最近访问。
+    }
+  }
+  return next;
+}
 
 async function safeArray<T>(fn: (() => Promise<T[]> | undefined) | undefined): Promise<T[]> {
   if (typeof fn !== "function") return [];
@@ -76,12 +139,14 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
   const [activeIndex, setActiveIndex] = useState(0);
   const [data, setData] = useState<PaletteData>(EMPTY_DATA);
   const [loading, setLoading] = useState(false);
+  const [recentIds, setRecentIds] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const requestRef = useRef(0);
   const propsRef = useRef(props);
   propsRef.current = props;
 
-  // 打开时清空关键词、回到第一项；关闭时作废在途读取。
+  // 打开时清空关键词、回到第一项，并读取最近访问记忆（只读，不写存储）；
+  // 关闭时作废在途读取。
   useEffect(() => {
     if (!open) {
       requestRef.current += 1;
@@ -89,6 +154,7 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
     }
     setQuery("");
     setActiveIndex(0);
+    setRecentIds(readRecentIds());
     const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
     const node = inputRef.current;
     if (node && typeof node.focus === "function") node.focus();
@@ -104,12 +170,21 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
   }, [open]);
 
   // 打开时并行读取活跃对象（替身客户端缺方法或报错都降级为空）。
+  // 任务与 Bot 跨全部项目读取；没有项目列表时退回当前项目，保持向后兼容。
   useEffect(() => {
     if (!open) return;
     const ticket = ++requestRef.current;
     setLoading(true);
+    const projectNames: Record<string, string> = {};
+    for (const project of projects) projectNames[project.id] = project.name;
+    const targetProjectIds =
+      projects.length > 0
+        ? projects.map((project) => project.id)
+        : activeProjectId
+          ? [activeProjectId]
+          : [];
     void (async () => {
-      const [inboxItems, nodes, sessions, tasks] = await Promise.all([
+      const [inboxItems, nodes, sessions, taskLists, botLists] = await Promise.all([
         (async (): Promise<InboxItem[]> => {
           if (typeof client.inbox !== "function") return [];
           try {
@@ -123,17 +198,46 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
         safeArray<TerminalSessionView>(() =>
           typeof client.listTerminalSessions === "function" ? client.listTerminalSessions() : undefined,
         ),
-        activeProjectId
-          ? safeArray<TaskView>(() =>
-              typeof client.listTasks === "function" ? client.listTasks(activeProjectId) : undefined,
-            )
-          : Promise.resolve([] as TaskView[]),
+        Promise.all(
+          targetProjectIds.map((projectId) =>
+            safeArray<TaskView>(() =>
+              typeof client.listTasks === "function" ? client.listTasks(projectId) : undefined,
+            ),
+          ),
+        ),
+        Promise.all(
+          targetProjectIds.map((projectId) =>
+            safeArray<BotView>(() =>
+              typeof client.listBots === "function" ? client.listBots(projectId) : undefined,
+            ),
+          ),
+        ),
       ]);
       if (ticket !== requestRef.current) return;
-      setData({ inboxItems, nodes, sessions, tasks });
+      const taskSeen = new Set<string>();
+      const tasks: ProjectTask[] = [];
+      taskLists.forEach((list, index) => {
+        const projectId = targetProjectIds[index] ?? "";
+        for (const task of list) {
+          if (!task || typeof task.id !== "string" || taskSeen.has(task.id)) continue;
+          taskSeen.add(task.id);
+          tasks.push({ task, projectId });
+        }
+      });
+      const botSeen = new Set<string>();
+      const bots: ProjectBot[] = [];
+      botLists.forEach((list, index) => {
+        const projectId = targetProjectIds[index] ?? "";
+        for (const bot of list) {
+          if (!bot || typeof bot.id !== "string" || botSeen.has(bot.id)) continue;
+          botSeen.add(bot.id);
+          bots.push({ bot, projectId });
+        }
+      });
+      setData({ inboxItems, nodes, sessions, tasks, bots, projectNames });
       setLoading(false);
     })();
-  }, [open, client, activeProjectId]);
+  }, [open, client, activeProjectId, projects]);
 
   // Escape 关闭：可写终端里的 Escape 归终端程序，绝不在这里拦截。
   useEffect(() => {
@@ -223,15 +327,33 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
       });
     }
 
-    // 活跃对象直达
-    for (const task of data.tasks) {
+    // 活跃对象直达：任务与 Bot 覆盖全部项目，meta 标明所属项目，
+    // 执行时带上项目 id，由外壳同步切换当前项目空间。
+    for (const { task, projectId } of data.tasks) {
+      const ownerProjectId = task.project_id || projectId;
+      const projectName = data.projectNames[ownerProjectId] ?? data.projectNames[projectId] ?? "";
       list.push({
         id: `task:${task.id}`,
         group: GROUP_OBJECT,
         label: `任务 · ${task.title}`,
-        meta: task.id,
-        keywords: `${task.id} ${task.goal ?? ""} task 任务`,
-        run: navigate({ name: "task", taskId: task.id }),
+        meta: projectName ? `${projectName} · ${task.id}` : task.id,
+        keywords: `${task.id} ${task.goal ?? ""} task 任务 ${projectName}`,
+        run: navigate({ name: "task", taskId: task.id }, ownerProjectId || undefined),
+      });
+    }
+    for (const { bot, projectId } of data.bots) {
+      const ownerProjectId = bot.project_id || projectId;
+      const projectName = data.projectNames[ownerProjectId] ?? data.projectNames[projectId] ?? "";
+      const config = bot.current_version?.config;
+      const toolName = config?.tool?.name ?? "";
+      const role = config?.role ?? "";
+      list.push({
+        id: `bot:${bot.id}`,
+        group: GROUP_OBJECT,
+        label: `Bot · ${bot.name}`,
+        meta: [projectName, toolName || shortEntityId(bot.id)].filter(Boolean).join(" · "),
+        keywords: `${bot.id} ${role} ${toolName} bot 成员 ${projectName}`.trim(),
+        run: navigate({ name: "projects", tab: "bots" }, ownerProjectId || undefined),
       });
     }
     for (const item of data.inboxItems) {
@@ -310,52 +432,87 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
   }, [activeProjectId, collapsed, data, pendingCount, projects, themeMode]);
 
   const normalizedQuery = query.trim().toLowerCase();
+  // 多关键词匹配：按空白拆成多个 token，全部命中 haystack 才保留。
   const filtered = useMemo(() => {
-    if (normalizedQuery === "") return items;
+    const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return items;
     return items.filter((item) => {
       const haystack = `${item.label} ${item.meta ?? ""} ${item.group} ${item.keywords ?? ""}`.toLowerCase();
-      return haystack.includes(normalizedQuery);
+      return tokens.every((token) => haystack.includes(token));
     });
   }, [items, normalizedQuery]);
 
-  const clampedActive = filtered.length === 0 ? 0 : Math.min(activeIndex, filtered.length - 1);
+  // 最近访问（MRU）：只在搜索词为空时、把当前仍存在的最近执行项放到列表最上方。
+  const recentItems = useMemo(() => {
+    if (normalizedQuery !== "") return [];
+    const byId = new Map<string, PaletteItem>();
+    for (const item of items) {
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    const out: PaletteItem[] = [];
+    for (const id of recentIds) {
+      const item = byId.get(id);
+      if (item) out.push(item);
+    }
+    return out;
+  }, [items, normalizedQuery, recentIds]);
+
+  type DisplayEntry = { item: PaletteItem; index: number; key: string };
+  const flatEntries: DisplayEntry[] = [];
+  const groups: { name: string; entries: DisplayEntry[] }[] = [];
+  let nextIndex = 0;
+  if (recentItems.length > 0) {
+    const entries = recentItems.map((item) => {
+      // key 加 recent: 前缀，避免与下方原分组里同一 item.id 冲突。
+      const entry: DisplayEntry = { item, index: nextIndex++, key: `recent:${item.id}` };
+      flatEntries.push(entry);
+      return entry;
+    });
+    groups.push({ name: GROUP_RECENT, entries });
+  }
+  for (const item of filtered) {
+    const entry: DisplayEntry = { item, index: nextIndex++, key: item.id };
+    flatEntries.push(entry);
+    const last = groups[groups.length - 1];
+    if (last && last.name === item.group) {
+      last.entries.push(entry);
+    } else {
+      groups.push({ name: item.group, entries: [entry] });
+    }
+  }
+
+  const clampedActive = flatEntries.length === 0 ? 0 : Math.min(activeIndex, flatEntries.length - 1);
 
   const runItem = useCallback((item: PaletteItem) => {
     item.run();
-    if (!item.keepOpen) propsRef.current.onClose();
+    if (!item.keepOpen) {
+      // 只有真正执行了跳转项才写最近访问记忆；仅打开或 mount 不写 localStorage。
+      setRecentIds(rememberRecentId(item.id));
+      propsRef.current.onClose();
+    }
   }, []);
 
   if (!open) return null;
-
-  const groups: { name: string; entries: { item: PaletteItem; index: number }[] }[] = [];
-  filtered.forEach((item, index) => {
-    const last = groups[groups.length - 1];
-    if (last && last.name === item.group) {
-      last.entries.push({ item, index });
-    } else {
-      groups.push({ name: item.group, entries: [{ item, index }] });
-    }
-  });
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     // 中文输入法合成期间的 Enter / 方向键属于候选词选择，不能误触发命令跳转。
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (filtered.length === 0) return;
-      setActiveIndex((index) => (Math.min(index, filtered.length - 1) + 1) % filtered.length);
+      if (flatEntries.length === 0) return;
+      setActiveIndex((index) => (Math.min(index, flatEntries.length - 1) + 1) % flatEntries.length);
       return;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
-      if (filtered.length === 0) return;
-      setActiveIndex((index) => (Math.min(index, filtered.length - 1) - 1 + filtered.length) % filtered.length);
+      if (flatEntries.length === 0) return;
+      setActiveIndex((index) => (Math.min(index, flatEntries.length - 1) - 1 + flatEntries.length) % flatEntries.length);
       return;
     }
     if (event.key === "Enter") {
       event.preventDefault();
-      const item = filtered[clampedActive];
-      if (item) runItem(item);
+      const entry = flatEntries[clampedActive];
+      if (entry) runItem(entry.item);
       return;
     }
     if (event.key === "Escape") {
@@ -404,7 +561,7 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
           onKeyDown={onInputKeyDown}
         />
         <div className="cmdk__list" id="cmdk-list" role="listbox" aria-label="命令结果">
-          {filtered.length === 0 && (
+          {flatEntries.length === 0 && (
             <p className="cmdk__empty">{loading ? "正在读取……" : `没有匹配「${query.trim()}」的结果`}</p>
           )}
           {groups.map((group) => (
@@ -412,11 +569,11 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
               <div className="cmdk__group-title" aria-hidden="true">
                 {group.name}
               </div>
-              {group.entries.map(({ item, index }) => {
+              {group.entries.map(({ item, index, key }) => {
                 const active = index === clampedActive;
                 return (
                   <button
-                    key={item.id}
+                    key={key}
                     type="button"
                     role="option"
                     aria-selected={active}
