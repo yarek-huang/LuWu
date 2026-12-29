@@ -19,13 +19,17 @@ import type {
   BindingView,
   BotConfigView,
   BotView,
+  GitHostScanResult,
   LuWuClient,
   MaterialView,
   NodeView,
   ProjectView,
   ProvisionJobView,
+  RemoteRefView,
+  RepositoryAliasView,
   RepositoryView,
 } from "../../api/client";
+import { CredentialPicker, type CredentialPickerMode } from "../credentials/CredentialPicker";
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
@@ -81,6 +85,15 @@ const GROUP_GRID: CSSProperties = {
 };
 const GROUP_LEGEND: CSSProperties = { padding: "0 4px", fontWeight: 600, color: "var(--text-primary)" };
 const COPY_ROW: CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" };
+const ALIAS_LIST: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 4,
+  listStyle: "none",
+  margin: "4px 0 0",
+  padding: 0,
+};
+const ALIAS_ROW: CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" };
 
 /** CopyableValue 把一段等宽文本与它的一键复制按钮并排放在一起；文本原样保留。 */
 function CopyableValue(props: { value: string; label: string; children?: ReactNode }): JSX.Element {
@@ -112,6 +125,22 @@ const REPO_BASELINE_INFO: InfoContent = {
   summary: "仓库的默认基线，可留空；留空表示暂不指定基线，保存时不做任何补全。",
   constraints: ["完整 Git 提交 ID（40 位十六进制）"],
   examples: [{ label: "40 位提交 ID", value: "0123456789abcdef0123456789abcdef01234567" }],
+};
+
+const REPO_TRUSTED_REMOTE_INFO: InfoContent = {
+  summary:
+    "可选的默认远程来源：登记后分发到节点时可直接点选这个地址，不必每次手敲；同一个物理仓库的其它可信地址可以之后用「添加远程来源」补登。",
+  examples: [
+    { label: "SSH 地址", value: "git@github.com:org/luwu.git" },
+    { label: "HTTPS 地址", value: "https://github.com/org/luwu.git" },
+  ],
+};
+
+const REPO_ALIAS_REMOTE_INFO: InfoContent = {
+  summary:
+    "这条逻辑仓库的另一个可信远程来源（例如换了域名或镜像地址）；经确认的地址会出现在仓库行与分发抽屉的快捷选项里。",
+  constraints: ["不含空白或控制字符，不能在地址里写用户名、口令或查询参数"],
+  examples: [{ label: "SSH 地址", value: "git@github.com:org/luwu.git" }],
 };
 
 const BINDING_REPO_INFO: InfoContent = {
@@ -1004,13 +1033,19 @@ function RepositorySection(props: {
   const [open, setOpen] = useState(false);
   const [logicalKey, setLogicalKey] = useState("");
   const [baseline, setBaseline] = useState("");
+  const [trustedRemote, setTrustedRemote] = useState("");
   const [distributing, setDistributing] = useState<RepositoryView | null>(null);
+  const [aliasTarget, setAliasTarget] = useState<RepositoryView | null>(null);
+  const [aliasRemote, setAliasRemote] = useState("");
   const action = useAction();
+  const aliasAction = useAction();
+  const canAddAlias = hasClientMethod(client, "createRepositoryAlias");
 
   const openDialog = () => {
     action.clear();
     setLogicalKey("");
     setBaseline("");
+    setTrustedRemote("");
     setOpen(true);
   };
   const closeDialog = () => {
@@ -1018,18 +1053,54 @@ function RepositorySection(props: {
     setOpen(false);
     setLogicalKey("");
     setBaseline("");
+    setTrustedRemote("");
     action.clear();
   };
   const submit = async () => {
     const key = logicalKey.trim();
     if (!key) return;
+    const remote = trustedRemote.trim();
     const ok = await action.run(async () => {
-      await client.createRepository(projectId, key, baseline);
+      // 远程来源留空时保持三参数调用：请求体与既有约定完全一致，不在前端补空字段。
+      if (remote === "") {
+        await client.createRepository(projectId, key, baseline);
+      } else {
+        await client.createRepository(projectId, key, baseline, remote);
+      }
       await onChanged();
     });
     if (ok) {
       setOpen(false);
+      setLogicalKey("");
+      setBaseline("");
+      setTrustedRemote("");
       action.clear();
+    }
+  };
+
+  const openAliasDialog = (repo: RepositoryView) => {
+    aliasAction.clear();
+    setAliasTarget(repo);
+    setAliasRemote("");
+  };
+  const closeAliasDialog = () => {
+    if (aliasAction.busy) return;
+    setAliasTarget(null);
+    setAliasRemote("");
+    aliasAction.clear();
+  };
+  const submitAlias = async () => {
+    if (!aliasTarget) return;
+    const remote = aliasRemote.trim();
+    if (remote === "") return;
+    const ok = await aliasAction.run(async () => {
+      await client.createRepositoryAlias(projectId, aliasTarget.id, remote);
+      await onChanged();
+    });
+    if (ok) {
+      setAliasTarget(null);
+      setAliasRemote("");
+      aliasAction.clear();
     }
   };
 
@@ -1070,17 +1141,41 @@ function RepositorySection(props: {
                     "未设置基线"
                   )}
                 </p>
+                {repo.aliases && repo.aliases.length > 0 && (
+                  <ul className="label" style={ALIAS_LIST} aria-label="已登记远程来源">
+                    {repo.aliases.map((alias: RepositoryAliasView) => (
+                      <li key={alias.id} style={ALIAS_ROW}>
+                        <span className="mono">{alias.trusted_remote}</span>
+                        <CopyButton
+                          value={alias.trusted_remote}
+                          label={`复制远程来源 ${alias.trusted_remote}`}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
-              {canDistribute && (
+              {(canDistribute || canAddAlias) && (
                 <div className="row__actions">
-                  <button
-                    type="button"
-                    className="button button--sm"
-                    onClick={() => setDistributing(repo)}
-                  >
-                    <IconServer size={14} />
-                    分发到节点
-                  </button>
+                  {canAddAlias && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openAliasDialog(repo)}
+                    >
+                      添加远程来源
+                    </button>
+                  )}
+                  {canDistribute && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => setDistributing(repo)}
+                    >
+                      <IconServer size={14} />
+                      分发到节点
+                    </button>
+                  )}
                 </div>
               )}
             </li>
@@ -1104,9 +1199,9 @@ function RepositorySection(props: {
       <ModalDialog
         open={open}
         title="登记逻辑仓库"
-        subtitle="默认基线可选：留空表示暂不指定基线，保存时不做任何补全。"
+        subtitle="默认基线与默认远程来源都可选：留空表示暂不指定，保存时不做任何补全。"
         onClose={closeDialog}
-        dirty={logicalKey !== "" || baseline !== ""}
+        dirty={logicalKey !== "" || baseline !== "" || trustedRemote !== ""}
         footer={
           <>
             <button
@@ -1152,8 +1247,68 @@ function RepositorySection(props: {
               onChange={(ev) => setBaseline(ev.target.value)}
             />
           </Field>
+          <Field label="默认远程来源（可选）" info={REPO_TRUSTED_REMOTE_INFO}>
+            <TextInput
+              aria-label="默认远程来源"
+              mono
+              placeholder="例如：git@github.com:org/luwu.git 或 https://..."
+              value={trustedRemote}
+              onChange={(ev) => setTrustedRemote(ev.target.value)}
+            />
+          </Field>
         </form>
         <Alert message={action.error} />
+      </ModalDialog>
+
+      <ModalDialog
+        open={aliasTarget !== null}
+        title="添加远程来源"
+        subtitle={
+          aliasTarget
+            ? `为逻辑仓库 ${aliasTarget.logical_key} 补一条经确认的可信远程来源。`
+            : "为逻辑仓库补一条经确认的可信远程来源。"
+        }
+        onClose={closeAliasDialog}
+        dirty={aliasRemote !== ""}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeAliasDialog}
+              disabled={aliasAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitAlias()}
+              disabled={aliasAction.busy || aliasRemote.trim() === ""}
+            >
+              保存远程来源
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitAlias();
+          }}
+        >
+          <Field label="可信远程来源" info={REPO_ALIAS_REMOTE_INFO}>
+            <TextInput
+              aria-label="可信远程来源"
+              mono
+              placeholder="例如：git@github.com:org/luwu.git"
+              value={aliasRemote}
+              onChange={(ev) => setAliasRemote(ev.target.value)}
+            />
+          </Field>
+        </form>
+        <Alert message={aliasAction.error} />
       </ModalDialog>
     </section>
   );
@@ -1162,6 +1317,27 @@ function RepositorySection(props: {
 // --------------------------------------------------------------- 分发到节点
 
 const DIST_ACTIONS: CSSProperties = { display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 };
+
+/** errorCodeOf 读服务端错误码：ApiFailure 把信封放在 err.error 里，替身也可能直接挂在 err 上。 */
+function errorCodeOf(err: unknown): string {
+  const failure = err as { error?: { code?: string }; code?: string };
+  return failure?.error?.code ?? failure?.code ?? "";
+}
+
+/** pickerModeForRemote 按远程来源推断凭据类型：HTTPS/HTTP 用令牌，SSH 用钥匙，其余自动。 */
+function pickerModeForRemote(remote: string): CredentialPickerMode {
+  const r = remote.trim();
+  if (/^https?:\/\//i.test(r)) return "token";
+  if (/^\//.test(r)) return "auto";
+  if (r !== "") return "ssh";
+  return "auto";
+}
+
+/** isSSHRemote 判断远程来源是不是 SSH（ssh:// 或 git@host:org/repo.git 写法）。 */
+function isSSHRemote(remote: string): boolean {
+  const r = remote.trim();
+  return /^ssh:\/\//i.test(r) || /^[^@\s/]+@[^:\s/]+:/i.test(r);
+}
 
 /**
  * DistributionDrawer 把一个逻辑仓库分发到节点上：
@@ -1188,6 +1364,13 @@ function DistributionDrawer(props: {
   const [job, setJob] = useState<ProvisionJobView | null>(null);
   const [jobError, setJobError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<BindingConfirmDraft | null>(null);
+  // #75：测试连接并获取分支/标签；遇到未知 Git 主机时先就地展示指纹让人核对信任。
+  const [remoteRefs, setRemoteRefs] = useState<RemoteRefView[]>([]);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [untrustedHost, setUntrustedHost] = useState<GitHostScanResult | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
+  const [trustError, setTrustError] = useState<string | null>(null);
   const submit = useAction();
   const jobAction = useAction();
   const reload = useAction();
@@ -1197,6 +1380,102 @@ function DistributionDrawer(props: {
   const canSubmit =
     nodeId !== "" && path.trim() !== "" && remote.trim() !== "" && gitRef.trim() !== "" && !submit.busy;
   const plaintextHTTP = /^http:\/\//i.test(remote.trim());
+  const pickerMode = pickerModeForRemote(remote);
+  const canListRefs = hasClientMethod(client, "listDistributionRefs");
+
+  // 远程来源或凭据引用一改，旧的分支列表与未信任主机提示就作废，避免张冠李戴。
+  const clearProbe = () => {
+    setRemoteRefs([]);
+    setProbeError(null);
+    setUntrustedHost(null);
+    setTrustError(null);
+  };
+  const changeRemote = (next: string) => {
+    setRemote(next);
+    clearProbe();
+  };
+  const changeCredential = (next: string) => {
+    setCredentialRef(next);
+    clearProbe();
+  };
+
+  const probeFailureMessage = (err: unknown): string => {
+    const base = describeError(err);
+    const guide =
+      pickerMode === "ssh" && credentialRef.trim() !== ""
+        ? "若刚选了 SSH 钥匙：请确认已把上方显示的 SSH 公钥添加到该 Git 仓库的 Deploy Keys（只读），并核对远程地址与分支/标签名。"
+        : "请核对远程地址、分支/标签名与凭据引用后重试。";
+    return `${base} ${guide}`;
+  };
+
+  const scanUntrustedHost = async () => {
+    if (!hasClientMethod(client, "scanGitKnownHost")) {
+      setProbeError(
+        "这个 Git 主机还没有被信任；当前客户端不支持扫描主机公钥，请先在中央服务里把主机公钥加入 known_hosts。",
+      );
+      return;
+    }
+    try {
+      const scanned = await client.scanGitKnownHost({ remote: remote.trim() });
+      setUntrustedHost(scanned);
+    } catch (err) {
+      setUntrustedHost(null);
+      setProbeError(describeError(err));
+    }
+  };
+
+  const probeRefs = async () => {
+    const target = remote.trim();
+    if (target === "" || probeBusy) return;
+    if (isSSHRemote(target) && credentialRef.trim() === "") {
+      setProbeError(
+        "这是 SSH 远程来源：先在「凭据引用」里选一把受管 SSH 钥匙（或填 agent），再测试连接并获取分支。",
+      );
+      return;
+    }
+    setProbeBusy(true);
+    setProbeError(null);
+    setTrustError(null);
+    setUntrustedHost(null);
+    setRemoteRefs([]);
+    try {
+      const result = await client.listDistributionRefs(projectId, {
+        remote: target,
+        credential_ref: credentialRef.trim(),
+      });
+      setRemoteRefs(Array.isArray(result?.refs) ? result.refs : []);
+    } catch (err) {
+      if (errorCodeOf(err) === "GIT_HOST_UNTRUSTED") {
+        await scanUntrustedHost();
+      } else {
+        setProbeError(probeFailureMessage(err));
+      }
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const trustHostAndProbe = async () => {
+    if (!untrustedHost || trustBusy) return;
+    setTrustBusy(true);
+    setTrustError(null);
+    let trusted = false;
+    try {
+      await client.trustGitKnownHost({
+        host: untrustedHost.host,
+        port: untrustedHost.port,
+        host_key: untrustedHost.host_key,
+      });
+      trusted = true;
+    } catch (err) {
+      setTrustError(describeError(err));
+    } finally {
+      setTrustBusy(false);
+    }
+    if (!trusted) return;
+    setUntrustedHost(null);
+    await probeRefs();
+  };
 
   useProvisionJobPoll(
     client,
@@ -1304,6 +1583,9 @@ function DistributionDrawer(props: {
             void submitDistribution();
           }}
         >
+          <p className="label" style={{ margin: 0 }}>
+            代码由中央服务拉取后安全推送到目标节点，节点本身无需配置任何 Git 密钥。
+          </p>
           <Field label="分发到节点" info={DIST_NODE_INFO}>
             <Select value={nodeId} onChange={(ev) => setNodeId(ev.target.value)}>
               <option value="">选择节点</option>
@@ -1353,12 +1635,28 @@ function DistributionDrawer(props: {
               onChange={(ev) => setPath(ev.target.value)}
             />
           </Field>
+          {repo.aliases && repo.aliases.length > 0 && (
+            <div className="chip-row" role="group" aria-label="已登记远程来源">
+              <span className="label">已登记远程来源</span>
+              {repo.aliases.map((alias) => (
+                <button
+                  key={alias.id}
+                  type="button"
+                  className="chip"
+                  aria-pressed={remote.trim() === alias.trusted_remote}
+                  onClick={() => changeRemote(alias.trusted_remote)}
+                >
+                  <span className="mono">{alias.trusted_remote}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <Field label="远程来源" info={DIST_REMOTE_INFO}>
             <TextInput
               mono
               placeholder="例如：https://github.com/org/luwu.git 或 git@github.com:org/luwu.git"
               value={remote}
-              onChange={(ev) => setRemote(ev.target.value)}
+              onChange={(ev) => changeRemote(ev.target.value)}
             />
           </Field>
           {plaintextHTTP && (
@@ -1367,6 +1665,73 @@ function DistributionDrawer(props: {
                 "明文 HTTP：只有服务端在启动时用 --git-http-allow-host 精确放行该 host:port 时才可用；凭据与代码将明文传输，仅限受信任内网。"
               }
             />
+          )}
+          <CredentialPicker
+            client={client}
+            mode={pickerMode}
+            usageTarget="git"
+            allowEmpty
+            label="凭据引用"
+            inputAriaLabel="凭据引用"
+            hint="SSH 填 agent 或 keys/ 下文件名；私有 HTTPS 填 tokens/ 下文件名；公开 HTTPS 与离线来源留空；不要粘贴任何凭据正文"
+            info={DIST_CREDENTIAL_INFO}
+            value={credentialRef}
+            onChange={changeCredential}
+            disabled={submit.busy}
+          />
+          {canListRefs && (
+            <div style={DIST_ACTIONS}>
+              <button
+                type="button"
+                className="button button--sm"
+                onClick={() => void probeRefs()}
+                disabled={remote.trim() === "" || probeBusy || submit.busy}
+              >
+                {probeBusy ? "正在探测…" : "测试连接并获取分支"}
+              </button>
+              {probeBusy && (
+                <span className="label">正在用当前凭据连接远程来源，列出分支与标签……</span>
+              )}
+            </div>
+          )}
+          <Alert message={probeError} />
+          {untrustedHost && (
+            <section className="section" aria-label="信任 Git 主机公钥">
+              <h4 className="section__title">核对并信任 Git 主机公钥</h4>
+              <p className="label section__note">
+                这个 Git 主机还没有被信任。先用带外渠道逐字核对下面的主机、指纹与公钥，确认无误后再信任；信任后它会被写入中央服务的
+                known_hosts，并自动继续探测分支与标签。
+              </p>
+              <Facts
+                rows={[
+                  [
+                    "目标主机",
+                    <span className="mono">
+                      {untrustedHost.host}:{untrustedHost.port}
+                    </span>,
+                  ],
+                  ["SHA256 指纹", <span className="mono">{untrustedHost.fingerprint}</span>],
+                  [
+                    "主机公钥",
+                    <CopyableValue value={untrustedHost.host_key} label="复制 Git 主机公钥" />,
+                  ],
+                ]}
+              />
+              <p className="label" style={{ margin: "6px 0 0" }}>
+                指纹对不上就不要信任：那可能意味着连接被中间人拦截。
+              </p>
+              <div style={DIST_ACTIONS}>
+                <button
+                  type="button"
+                  className="button button--primary"
+                  onClick={() => void trustHostAndProbe()}
+                  disabled={trustBusy || probeBusy}
+                >
+                  {trustBusy ? "正在信任…" : "信任主机并继续探测"}
+                </button>
+              </div>
+              <Alert message={trustError} />
+            </section>
           )}
           <Field
             label="引用（ref）"
@@ -1380,18 +1745,27 @@ function DistributionDrawer(props: {
               onChange={(ev) => setGitRef(ev.target.value)}
             />
           </Field>
-          <Field
-            label="凭据引用"
-            hint="SSH 填 agent 或 keys/ 下文件名；私有 HTTPS 填 tokens/ 下文件名；公开 HTTPS 与离线来源留空；不要粘贴任何凭据正文"
-            info={DIST_CREDENTIAL_INFO}
-          >
-            <TextInput
-              mono
-              placeholder="SSH：agent 或 deploy_key；私有 HTTPS：github_ro；公开来源留空"
-              value={credentialRef}
-              onChange={(ev) => setCredentialRef(ev.target.value)}
-            />
-          </Field>
+          {remoteRefs.length > 0 && (
+            <div className="chip-row" role="group" aria-label="远端分支与标签">
+              <span className="label">探测到的分支 / 标签（点选填入引用）</span>
+              {remoteRefs.map((item) => (
+                <button
+                  key={`${item.kind}:${item.name}`}
+                  type="button"
+                  className="chip"
+                  aria-pressed={gitRef.trim() === item.name}
+                  onClick={() => setGitRef(item.name)}
+                >
+                  <span className="mono">{item.name}</span>
+                  <span className="label">
+                    {" "}
+                    · {item.kind === "tag" ? "标签" : "分支"}
+                    {item.oid ? ` · ${item.oid.slice(0, 7)}` : ""}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           <p className="label" style={{ margin: 0 }}>
             提交时只发送上面这几项：节点 ID、仓库 ID、路径、远程来源、ref 与凭据引用。凭据正文不会经过这个界面。
           </p>

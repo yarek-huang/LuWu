@@ -488,6 +488,20 @@ function RepoPeek(props: { repo: RepositoryView | null }): JSX.Element {
         ["逻辑键", <span className="mono">{repo.logical_key}</span>],
         ["ID", <EntityChip kind="repo" id={repo.id} copyable />],
         ["默认基线", repo.default_baseline ? <span className="mono">{repo.default_baseline}</span> : "—"],
+        [
+          "远程来源",
+          repo.aliases && repo.aliases.length > 0 ? (
+            <span>
+              {repo.aliases.map((alias) => (
+                <span key={alias.id} className="mono" style={{ display: "block" }}>
+                  {alias.trusted_remote}
+                </span>
+              ))}
+            </span>
+          ) : (
+            "—"
+          ),
+        ],
         ["修订", <span className="mono">{repo.revision}</span>],
       ]}
     />
