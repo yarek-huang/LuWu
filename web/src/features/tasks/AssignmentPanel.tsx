@@ -13,13 +13,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type {
+  AssignmentInput,
+  AssignmentRunSummaryView,
   AssignmentView,
   BindingView,
   BotView,
+  DeliveryView,
   DispatchView,
   IsolationResultView,
   LuWuClient,
   PreflightView,
+  PrerequisiteInput,
   ReadinessView,
   ReconciliationView,
   RepositoryView,
@@ -30,6 +34,7 @@ import {
   Alert,
   CheckField,
   CopyButton,
+  Drawer,
   EntityChip,
   Field,
   Facts,
@@ -48,6 +53,8 @@ export type AssignmentPanelProps = {
   bots: BotView[];
   repositories: RepositoryView[];
   bindings: BindingView[];
+  /** 本任务的其他分工：给「分工前置条件」上游下拉提供候选。 */
+  siblingAssignments?: { id: string; goal?: string; required?: boolean }[];
   /** 写动作成功后通知外层刷新任务（修订会变）。 */
   onChanged: () => Promise<void>;
   /** 点击 Bot / 绑定 / 节点芯片时就地滑出速览抽屉。 */
@@ -76,10 +83,266 @@ const stepButtonStyle: React.CSSProperties = {
   cursor: "pointer",
 };
 
-type DeliveryDraft = { id: string; summary: string; oid: string; reviewState: string | null };
+type DeliveryDraft = {
+  id: string;
+  summary: string;
+  oid: string;
+  reviewState: string | null;
+  repoId?: string;
+  state?: string;
+  locationRef?: string;
+};
+
+/** 分工前置条件的编辑草稿：三类条件的字段各自独立，提交时按类型取舍。 */
+export type PrerequisiteDraft = {
+  kind: "upstream_delivered" | "delivery_confirmed" | "version_available";
+  upstream_assignment_id?: string;
+  delivery_id?: string;
+  target_node_id?: string;
+  required_oid?: string;
+};
+
+const PREREQ_KIND_OPTIONS: { value: PrerequisiteDraft["kind"]; label: string }[] = [
+  { value: "upstream_delivered", label: "上游分工已交付（upstream_delivered）" },
+  { value: "delivery_confirmed", label: "指定交付已获确认（delivery_confirmed）" },
+  { value: "version_available", label: "目标节点可取得指定版本（version_available）" },
+];
+
+export function prerequisiteDraftsOf(view: AssignmentView): PrerequisiteDraft[] {
+  return (view.prerequisites ?? []).map((p) => ({
+    kind:
+      p.kind === "delivery_confirmed" || p.kind === "version_available"
+        ? (p.kind as PrerequisiteDraft["kind"])
+        : "upstream_delivered",
+    ...(p.upstream_assignment_id ? { upstream_assignment_id: p.upstream_assignment_id } : {}),
+    ...(p.delivery_id ? { delivery_id: p.delivery_id } : {}),
+    ...(p.target_node_id ? { target_node_id: p.target_node_id } : {}),
+    ...(p.required_oid ? { required_oid: p.required_oid } : {}),
+  }));
+}
+
+/** 一条前置条件是否填完整；不完整的行不提交，也不会被悄悄当成空条件发出去。 */
+export function prerequisiteDraftComplete(p: PrerequisiteDraft): boolean {
+  switch (p.kind) {
+    case "upstream_delivered":
+      return (p.upstream_assignment_id ?? "").trim() !== "";
+    case "delivery_confirmed":
+      return (p.delivery_id ?? "").trim() !== "";
+    case "version_available": {
+      const oid = (p.required_oid ?? "").trim();
+      return (p.target_node_id ?? "").trim() !== "" && (oid.length === 40 || oid.length === 64);
+    }
+  }
+}
+
+/** 把编辑草稿转成 PATCH/POST 的 prerequisites 请求体，只带该类型用得到的字段。 */
+export function prerequisiteInputOf(list: PrerequisiteDraft[]): PrerequisiteInput[] {
+  return list.map((p) => {
+    if (p.kind === "upstream_delivered") {
+      return { kind: p.kind, upstream_assignment_id: (p.upstream_assignment_id ?? "").trim() };
+    }
+    if (p.kind === "delivery_confirmed") {
+      return { kind: p.kind, delivery_id: (p.delivery_id ?? "").trim() };
+    }
+    return {
+      kind: p.kind,
+      target_node_id: (p.target_node_id ?? "").trim(),
+      required_oid: (p.required_oid ?? "").trim().toLowerCase(),
+    };
+  });
+}
+
+/** 分工前置条件编辑区：可添加 / 删除三类前置条件，创建与编辑分工共用。 */
+export function PrerequisiteEditor(props: {
+  value: PrerequisiteDraft[];
+  onChange: (next: PrerequisiteDraft[]) => void;
+  siblings: { id: string; goal?: string }[];
+  excludeAssignmentId?: string;
+  disabled?: boolean;
+}): JSX.Element {
+  const { value, onChange, siblings, excludeAssignmentId, disabled } = props;
+  const candidates = siblings.filter((sibling) => sibling.id !== excludeAssignmentId);
+  const patch = (index: number, next: PrerequisiteDraft) =>
+    onChange(value.map((item, at) => (at === index ? next : item)));
+  return (
+    <div className="field">
+      <div className="field__head">
+        <span className="field__label">分工前置条件（可选）</span>
+      </div>
+      <p className="label section__note">
+        分工前置条件是启动要求，不是自动启动授权；满足条件后仍要人确认预检与派发。
+      </p>
+      {value.map((item, index) => (
+        <div className="form-row" key={index} style={{ alignItems: "flex-end" }}>
+          <Field
+            label={`前置条件 ${index + 1} 类型`}
+            info={{
+              summary: "选择这条分工的前置条件类型。",
+              constraints: [
+                "upstream_delivered：上游分工已交付。",
+                "delivery_confirmed：指定交付已获人工确认。",
+                "version_available：目标节点可取得指定提交版本。",
+              ],
+            }}
+          >
+            <Select
+              aria-label={`前置条件 ${index + 1} 类型`}
+              value={item.kind}
+              disabled={disabled}
+              onChange={(ev) => patch(index, { kind: ev.target.value as PrerequisiteDraft["kind"] })}
+            >
+              {PREREQ_KIND_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {item.kind === "upstream_delivered" && (
+            <Field
+              label={`前置条件 ${index + 1} 上游分工`}
+              info={{
+                summary: "从本任务已有的其他分工里选一个作为上游；它交付后这条条件才算满足。",
+                constraints: ["不能选自己，分工之间不能形成循环依赖。"],
+              }}
+            >
+              <Select
+                aria-label={`前置条件 ${index + 1} 上游分工`}
+                value={item.upstream_assignment_id ?? ""}
+                disabled={disabled}
+                onChange={(ev) => patch(index, { ...item, upstream_assignment_id: ev.target.value })}
+              >
+                <option value="">选择上游分工</option>
+                {candidates.map((sibling) => (
+                  <option key={sibling.id} value={sibling.id}>
+                    {sibling.goal ? `${sibling.goal}（${sibling.id}）` : sibling.id}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          {item.kind === "delivery_confirmed" && (
+            <Field
+              label={`前置条件 ${index + 1} 交付 ID`}
+              info={{
+                summary: "指定一个交付 ID：只有它被人工复核通过，这条条件才算满足。",
+                examples: [{ label: "交付 ID", value: "del-1" }],
+              }}
+            >
+              <TextInput
+                aria-label={`前置条件 ${index + 1} 交付 ID`}
+                mono
+                value={item.delivery_id ?? ""}
+                placeholder="例如：del-1"
+                disabled={disabled}
+                onChange={(ev) => patch(index, { ...item, delivery_id: ev.target.value })}
+              />
+            </Field>
+          )}
+          {item.kind === "version_available" && (
+            <>
+              <Field
+                label={`前置条件 ${index + 1} 目标节点 ID`}
+                info={{
+                  summary: "要在哪个节点上能取得这个提交版本。",
+                  examples: [{ label: "节点 ID", value: "node-1" }],
+                }}
+              >
+                <TextInput
+                  aria-label={`前置条件 ${index + 1} 目标节点 ID`}
+                  mono
+                  value={item.target_node_id ?? ""}
+                  placeholder="例如：node-1"
+                  disabled={disabled}
+                  onChange={(ev) => patch(index, { ...item, target_node_id: ev.target.value })}
+                />
+              </Field>
+              <Field
+                label={`前置条件 ${index + 1} 提交 OID`}
+                info={{
+                  summary: "目标节点上应能取得的完整提交对象 ID。",
+                  constraints: ["sha1 为 40 位，sha256 为 64 位；不要只写前几位。"],
+                  examples: [{ label: "sha1 提交", value: "3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d" }],
+                }}
+              >
+                <TextInput
+                  aria-label={`前置条件 ${index + 1} 提交 OID`}
+                  mono
+                  value={item.required_oid ?? ""}
+                  placeholder="完整的 40/64 位提交 OID"
+                  disabled={disabled}
+                  onChange={(ev) => patch(index, { ...item, required_oid: ev.target.value })}
+                />
+              </Field>
+            </>
+          )}
+          <button
+            type="button"
+            className="button button--sm button--quiet"
+            aria-label={`删除前置条件 ${index + 1}`}
+            disabled={disabled}
+            onClick={() => onChange(value.filter((_, at) => at !== index))}
+          >
+            删除
+          </button>
+        </div>
+      ))}
+      <div className="form-row">
+        <button
+          type="button"
+          className="button button--sm button--quiet"
+          disabled={disabled}
+          onClick={() => onChange([...value, { kind: "upstream_delivered" }])}
+        >
+          添加前置条件
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 后端交付状态映射到页面显示的复核结论：未复核返回 null。 */
+function reviewStateOfDeliveryState(state?: string): string | null {
+  if (state === "confirmed") return "passed";
+  if (state === "rejected") return "rejected";
+  return null;
+}
+
+/**
+ * 把服务端返回的 deliveries 合并进页面上的交付列表：按 id 去重，保留本轮新建
+ * 但尚未被列表带回的条目；当前复核交付显示分工的 review_state。
+ */
+function mergeDeliveries(
+  prev: DeliveryDraft[],
+  loadedDeliveries: DeliveryView[],
+  loaded: AssignmentView,
+): DeliveryDraft[] {
+  const prevById = new Map(prev.map((item) => [item.id, item]));
+  const merged: DeliveryDraft[] = [];
+  const seen = new Set<string>();
+  for (const d of loadedDeliveries) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    const existing = prevById.get(d.id);
+    const bound = loaded.current_delivery_id === d.id && loaded.review_state && loaded.review_state !== "none";
+    merged.push({
+      id: d.id,
+      summary: d.summary,
+      oid: d.commit_oid,
+      reviewState: bound ? loaded.review_state : existing?.reviewState ?? reviewStateOfDeliveryState(d.state),
+      repoId: d.repo_id,
+      state: d.state,
+      locationRef: d.location_ref,
+    });
+  }
+  for (const item of prev) {
+    if (!seen.has(item.id)) merged.push(item);
+  }
+  return merged;
+}
 
 export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
-  const { client, assignmentId, bots, repositories, bindings, onChanged, onPeek } = props;
+  const { client, assignmentId, bots, repositories, bindings, siblingAssignments, onChanged, onPeek } = props;
   const [assignment, setAssignment] = useState<AssignmentView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ReadinessView | null>(null);
@@ -93,8 +356,22 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const [runId, setRunId] = useState("");
   const [deliveryForm, setDeliveryForm] = useState({ repoId: "", algorithm: "sha1", oid: "", summary: "", locationRef: "" });
   const [reviewForm, setReviewForm] = useState<{ deliveryId: string; decision: "pass" | "reject"; reason: string } | null>(null);
+  const [manualDeliveryId, setManualDeliveryId] = useState("");
   const [isolateReason, setIsolateReason] = useState("");
   const [riskAcknowledged, setRiskAcknowledged] = useState(false);
+  const [slotReleaseReason, setSlotReleaseReason] = useState("");
+  const [slotReleaseAck, setSlotReleaseAck] = useState(false);
+  const [slotReleased, setSlotReleased] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState<{
+    botId: string;
+    bindingId: string;
+    goal: string;
+    expectedDelivery: string;
+    required: boolean;
+    prerequisites: PrerequisiteDraft[];
+  }>({ botId: "", bindingId: "", goal: "", expectedDelivery: "", required: true, prerequisites: [] });
   // 当前展开的阶段；派发与预检成功后会推进到下一阶段。
   const [step, setStep] = useState<Step>(1);
   const [expanded, setExpanded] = useState(false);
@@ -109,16 +386,30 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const reconcileAction = useAction();
   const isolateAction = useAction();
   const retryAction = useAction();
+  const slotReleaseAction = useAction();
+  const editAction = useAction();
 
   const refreshAssignment = useCallback(async () => {
     try {
       const loaded = await client.getAssignment(assignmentId);
       setAssignment(loaded);
       setLoadError(null);
-      // 首次读到分工时按它的复核状态决定默认阶段：已有复核结论的直接落到交付与复核。
+      // 刷新后不丢历史：服务端带回的交付列表并入本地列表，按 id 去重。
+      if (Array.isArray(loaded.deliveries) && loaded.deliveries.length > 0) {
+        setDeliveries((prev) => mergeDeliveries(prev, loaded.deliveries ?? [], loaded));
+      }
+      // 历史尝试：未指定运行 ID 时自动选中活跃尝试，没有活跃尝试时取最新一条。
+      const loadedRuns: AssignmentRunSummaryView[] = Array.isArray(loaded.runs) ? loaded.runs : [];
+      const picked = loadedRuns.find((item) => item.active) ?? loadedRuns[loadedRuns.length - 1];
+      if (picked) {
+        setRunId((prev) => (prev.trim() !== "" ? prev : picked.run_id));
+      }
+      // 首次读到分工时决定默认阶段：已复核或有待复核交付落第 4 步，有活跃运行落第 3 步。
       if (!stepSeeded.current) {
         stepSeeded.current = true;
-        if (loaded.review_state && loaded.review_state !== "none") setStep(4);
+        const hasDeliveries = (loaded.deliveries?.length ?? 0) > 0;
+        if ((loaded.review_state && loaded.review_state !== "none") || hasDeliveries) setStep(4);
+        else if (loadedRuns.some((item) => item.active)) setStep(3);
       }
     } catch (err) {
       setLoadError(describeError(err));
@@ -129,12 +420,40 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
     setAssignment(null);
     setStep(1);
     setExpanded(false);
+    setRunId("");
+    setRun(null);
+    setIsolation(null);
+    setDeliveries([]);
+    setSlotReleased(false);
+    setReviewForm(null);
     stepSeeded.current = false;
     void refreshAssignment();
   }, [refreshAssignment]);
 
   const revision = assignment?.revision;
   const show = (key: Step) => expanded || step === key;
+  const runs: AssignmentRunSummaryView[] = Array.isArray(assignment?.runs) ? assignment?.runs ?? [] : [];
+  const canEditAssignment = typeof client.updateAssignment === "function";
+  const canReleaseBotSlot = typeof client.releaseBotSlot === "function";
+  const runIsIsolated = run?.isolated === true || isolation !== null;
+  const slotAlreadyReleased = slotReleased || isolation?.bot_slot_released === true || Boolean(run?.bot_slot_release);
+  const showSlotRelease = runIsIsolated && !slotAlreadyReleased && canReleaseBotSlot;
+  const reviewDeliveryListed = reviewForm ? deliveries.some((item) => item.id === reviewForm.deliveryId) : false;
+
+  const openEditAssignment = useCallback(() => {
+    if (!assignment) return;
+    editAction.clear();
+    setEditError(null);
+    setEditForm({
+      botId: assignment.bot_id,
+      bindingId: assignment.binding_id ?? "",
+      goal: assignment.goal,
+      expectedDelivery: assignment.expected_delivery,
+      required: assignment.required,
+      prerequisites: prerequisiteDraftsOf(assignment),
+    });
+    setEditOpen(true);
+  }, [assignment, editAction]);
 
   return (
     <div className="assignment" aria-label={`分工 ${assignmentId}`}>
@@ -143,6 +462,15 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
         <span className="label mono">{assignmentId}</span>
         {assignment && <span className="label">复核：{reviewStateLabel(assignment.review_state)}</span>}
         {revision !== undefined && <span className="label mono">修订 {revision}</span>}
+        {assignment && canEditAssignment && (
+          <button
+            type="button"
+            className="button button--sm button--quiet"
+            onClick={openEditAssignment}
+          >
+            编辑分工
+          </button>
+        )}
       </div>
       <Alert message={loadError} />
 
@@ -394,6 +722,29 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <p className="label section__note">
             运行状态与核对结论分开读：核对只在服务端确认后才会说已释放。运行 ID 可由派发自动带入，也可以手动填写查看历史运行。
           </p>
+          {runs.length > 0 && (
+            <div role="group" aria-label="历史尝试" style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {runs.map((item) => {
+                const active = runId === item.run_id;
+                return (
+                  <button
+                    type="button"
+                    key={item.run_id}
+                    className={`button button--sm ${active ? "button--primary" : "button--quiet"}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      runAction.clear();
+                      setRunId(item.run_id);
+                    }}
+                  >
+                    {`第 ${item.attempt_no} 次尝试 · ${item.phase}`}
+                    {item.active ? " · 仍占用" : ""}
+                    {item.isolated ? " · 已隔离" : ""}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div className="form-row">
             <Field
               label="运行 ID"
@@ -524,6 +875,71 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                     ["记录时间", formatTime(isolation.recorded_at)],
                   ]}
                 />
+              </div>
+            )}
+
+            {/* 隔离后独立释放 Bot 本地调度名额：与隔离本身分开确认，不释放原分工占用。 */}
+            {showSlotRelease && (
+              <div aria-label="释放 Bot 本地调度名额" style={{ marginTop: 12 }}>
+                <p className="label section__note">
+                  隔离不会释放 Bot 本地调度名额。这里可以单独确认释放该名额：原分工仍然被占用，原进程也可能仍在远端运行并继续计费。
+                </p>
+                <form
+                  className="form-row"
+                  aria-label="释放 Bot 名额表单"
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    if (!runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck) return;
+                    void slotReleaseAction.run(async () => {
+                      await client.releaseBotSlot(runId.trim(), {
+                        reason: slotReleaseReason.trim(),
+                        billing_risk_acknowledged: true,
+                      });
+                      setSlotReleased(true);
+                      setSlotReleaseReason("");
+                      setSlotReleaseAck(false);
+                      setRun(await client.getRun(runId.trim()));
+                      await refreshAssignment();
+                      await onChanged();
+                    });
+                  }}
+                >
+                  <Field
+                    label="名额释放原因"
+                    info={{
+                      summary: "写清为什么单独释放这个 Bot 本地调度名额。",
+                      constraints: [
+                        "释放只收回本地调度名额；原分工仍然被占用，不会因此允许重试。",
+                        "原进程可能仍在远端运行并继续产生费用。",
+                      ],
+                      examples: [{ label: "确认释放", value: "已确认远端不再需要，单独释放名额" }],
+                    }}
+                  >
+                    <TextInput
+                      aria-label="名额释放原因"
+                      value={slotReleaseReason}
+                      placeholder="例如：已确认远端不再需要，单独释放名额"
+                      onChange={(ev) => setSlotReleaseReason(ev.target.value)}
+                    />
+                  </Field>
+                  <CheckField
+                    label="我已知晓原进程仍可能在远端运行并继续产生费用"
+                    ariaLabel="我已知晓原进程仍可能在远端运行并继续产生费用"
+                    checked={slotReleaseAck}
+                    info={{
+                      summary: "释放名额不是停止证明；勾选表示已知晓原进程仍可能运行并产生费用。",
+                    }}
+                    onChange={setSlotReleaseAck}
+                  />
+                  <button
+                    type="submit"
+                    className="button button--danger"
+                    disabled={slotReleaseAction.busy || !runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck}
+                  >
+                    释放 Bot 名额
+                  </button>
+                </form>
+                <Alert message={slotReleaseAction.error} />
               </div>
             )}
 
@@ -694,7 +1110,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
           {deliveries.length === 0 ? (
             <p className="label">
-              本次页面还没有登记交付。后端没有列出交付的接口，所以这里只列本次登记的，复核时也可以直接填交付 ID。
+              还没有已登记的交付。刷新后服务端返回的交付会列在这里；老版本服务端不返回列表时，也可以直接用交付 ID 复核。
             </p>
           ) : (
             <ul className="rows">
@@ -707,8 +1123,12 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                     </div>
                     <Facts
                       rows={[
-                        ["摘要", delivery.summary],
-                        ["提交", <IdWithCopy id={delivery.oid} label="复制提交对象 ID" />],
+                        ...(delivery.summary ? ([["摘要", delivery.summary]] as [string, React.ReactNode][]) : []),
+                        ...(delivery.oid
+                          ? ([["提交", <IdWithCopy id={delivery.oid} label="复制提交对象 ID" />]] as [string, React.ReactNode][])
+                          : []),
+                        ...(delivery.repoId ? ([["仓库", <span className="mono">{delivery.repoId}</span>]] as [string, React.ReactNode][]) : []),
+                        ...(delivery.locationRef ? ([["位置引用", <span className="mono">{delivery.locationRef}</span>]] as [string, React.ReactNode][]) : []),
                       ]}
                     />
                     {reviewForm?.deliveryId === delivery.id && (
@@ -788,8 +1208,264 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               ))}
             </ul>
           )}
+
+          {/* 不在列表里的交付（例如老服务端未返回 deliveries）：按交付 ID 直接复核。 */}
+          {reviewForm && !reviewDeliveryListed && (
+            <div className="result" aria-label="按交付 ID 复核表单">
+              <p className="result__headline">
+                复核交付 <span className="mono">{reviewForm.deliveryId}</span>
+              </p>
+              <form
+                className="form-row"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  void reviewAction.run(async () => {
+                    const result = await client.reviewDelivery(
+                      reviewForm.deliveryId,
+                      reviewForm.decision,
+                      reviewForm.reason.trim(),
+                    );
+                    setDeliveries((prev) =>
+                      prev.some((item) => item.id === reviewForm.deliveryId)
+                        ? prev.map((item) =>
+                            item.id === reviewForm.deliveryId
+                              ? { ...item, reviewState: result.assignmentReviewState }
+                              : item,
+                          )
+                        : [
+                            ...prev,
+                            {
+                              id: reviewForm.deliveryId,
+                              summary: "",
+                              oid: "",
+                              reviewState: result.assignmentReviewState,
+                            },
+                          ],
+                    );
+                    setReviewForm(null);
+                    setManualDeliveryId("");
+                    await refreshAssignment();
+                    await onChanged();
+                  });
+                }}
+              >
+                <Field
+                  label="复核结论"
+                  info={{
+                    summary: "通过：进入下一步；打回：保留记录并退回上游重新预检或重试。",
+                  }}
+                >
+                  <Select
+                    aria-label="复核结论"
+                    value={reviewForm.decision}
+                    onChange={(ev) =>
+                      setReviewForm({ ...reviewForm, decision: ev.target.value as "pass" | "reject" })
+                    }
+                  >
+                    <option value="pass">通过</option>
+                    <option value="reject">打回</option>
+                  </Select>
+                </Field>
+                <Field
+                  label="复核理由"
+                  info={{
+                    summary: "说明通过或打回的原因，会随复核记录保留。",
+                    examples: [{ label: "通过", value: "核对过改动与测试结果" }],
+                  }}
+                >
+                  <TextArea
+                    aria-label="复核理由"
+                    rows={2}
+                    value={reviewForm.reason}
+                    placeholder="例如：核对过改动与测试结果"
+                    onChange={(ev) => setReviewForm({ ...reviewForm, reason: ev.target.value })}
+                  />
+                </Field>
+                <button type="submit" className="button button--primary" disabled={reviewAction.busy}>
+                  保存复核
+                </button>
+                <button type="button" className="button button--quiet" onClick={() => setReviewForm(null)}>
+                  取消
+                </button>
+              </form>
+              <Alert message={reviewAction.error} />
+            </div>
+          )}
+
+          <details style={{ marginTop: 12 }}>
+            <summary className="label">按交付 ID 复核（兜底入口）</summary>
+            <form
+              className="form-row"
+              aria-label="按交付 ID 复核"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                if (!manualDeliveryId.trim()) return;
+                reviewAction.clear();
+                setReviewForm({ deliveryId: manualDeliveryId.trim(), decision: "pass", reason: "" });
+              }}
+            >
+              <Field
+                label="交付 ID"
+                info={{
+                  summary: "直接填写要复核的交付 ID：老版本服务端不返回交付列表时也能发起复核。",
+                  examples: [{ label: "交付 ID", value: "del-1" }],
+                }}
+              >
+                <TextInput
+                  aria-label="交付 ID"
+                  mono
+                  value={manualDeliveryId}
+                  placeholder="例如：del-1"
+                  onChange={(ev) => setManualDeliveryId(ev.target.value)}
+                />
+              </Field>
+              <button type="submit" className="button" disabled={!manualDeliveryId.trim()}>
+                按这个交付 ID 复核
+              </button>
+            </form>
+          </details>
         </section>
       )}
+
+      {/* ------------------------------------------------------ 编辑分工（含补绑与前置条件） */}
+      <Drawer
+        open={editOpen}
+        width="lg"
+        title="编辑分工"
+        subtitle={assignment ? `${assignment.id} · 修订 ${assignment.revision}` : undefined}
+        onClose={() => {
+          if (!editAction.busy) setEditOpen(false);
+        }}
+      >
+        <form
+          aria-label="编辑分工表单"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            if (!assignment || typeof client.updateAssignment !== "function") return;
+            const incomplete = editForm.prerequisites.some((p) => !prerequisiteDraftComplete(p));
+            if (incomplete) {
+              setEditError("有前置条件还没填完整：上游分工、交付 ID、目标节点与 40/64 位提交 OID 都需要填写。");
+              return;
+            }
+            setEditError(null);
+            const input: AssignmentInput = {
+              ...(editForm.botId ? { bot_id: editForm.botId } : {}),
+              ...(editForm.bindingId ? { binding_id: editForm.bindingId } : {}),
+              required: editForm.required,
+              ...(editForm.goal.trim() ? { goal: editForm.goal.trim() } : {}),
+              ...(editForm.expectedDelivery.trim() ? { expected_delivery: editForm.expectedDelivery.trim() } : {}),
+              prerequisites: prerequisiteInputOf(editForm.prerequisites),
+              reason: "工作台修订分工",
+            };
+            void editAction.run(async () => {
+              await client.updateAssignment(assignment.id, input, assignment.revision);
+              setEditOpen(false);
+              await refreshAssignment();
+              await onChanged();
+            });
+          }}
+        >
+          <Field
+            label="Bot"
+            info={{
+              summary: "执行这条分工的 Bot，只能从本项目的 Bot 成员里选。",
+            }}
+          >
+            <Select
+              aria-label="编辑分工的 Bot"
+              value={editForm.botId}
+              onChange={(ev) => setEditForm({ ...editForm, botId: ev.target.value })}
+            >
+              <option value="">保持原 Bot</option>
+              {bots.map((bot) => (
+                <option key={bot.id} value={bot.id}>
+                  {bot.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field
+            label="仓库绑定"
+            hint="留空表示保持原绑定；原本未绑定的分工可以在这里补绑。"
+            info={{
+              summary: "这条分工在哪个已登记的仓库副本（绑定）上执行；留空表示保持原绑定，原本未绑定的可以在这里补绑。",
+              constraints: ["只能选本项目的已登记绑定。"],
+            }}
+          >
+            <Select
+              aria-label="编辑分工的绑定"
+              value={editForm.bindingId}
+              onChange={(ev) => setEditForm({ ...editForm, bindingId: ev.target.value })}
+            >
+              <option value="">{assignment?.binding_id ? "保持原绑定" : "仍然不绑定"}</option>
+              {bindings.map((binding) => (
+                <option key={binding.id} value={binding.id}>
+                  {binding.canonical_path}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field
+            label="这条分工要做什么"
+            info={{
+              summary: "交给该 Bot 的一段可交付目标，写清要完成什么。",
+              examples: [{ label: "实现", value: "补上任务工作台的验收面板" }],
+            }}
+          >
+            <TextInput
+              aria-label="编辑分工目标"
+              value={editForm.goal}
+              placeholder="例如：补上任务工作台的验收面板"
+              onChange={(ev) => setEditForm({ ...editForm, goal: ev.target.value })}
+            />
+          </Field>
+          <Field
+            label="期望交付（可选）"
+            info={{
+              summary: "对交付物的预期描述：期望的提交、报告或产物。",
+            }}
+          >
+            <TextInput
+              aria-label="编辑期望交付"
+              value={editForm.expectedDelivery}
+              placeholder="例如：一个通过全部测试的提交"
+              onChange={(ev) => setEditForm({ ...editForm, expectedDelivery: ev.target.value })}
+            />
+          </Field>
+          <CheckField
+            label="必需分工"
+            ariaLabel="编辑必需分工"
+            checked={editForm.required}
+            info={{
+              summary: "必需分工全部复核通过之后，任务才允许验收通过。",
+            }}
+            onChange={(checked) => setEditForm({ ...editForm, required: checked })}
+          />
+          <PrerequisiteEditor
+            value={editForm.prerequisites}
+            onChange={(next) => setEditForm({ ...editForm, prerequisites: next })}
+            siblings={siblingAssignments ?? []}
+            excludeAssignmentId={assignmentId}
+            disabled={editAction.busy}
+          />
+          <Alert message={editError} />
+          <Alert message={editAction.error} />
+          <div className="form-row">
+            <button type="submit" className="button button--primary" disabled={editAction.busy}>
+              保存分工
+            </button>
+            <button
+              type="button"
+              className="button button--quiet"
+              disabled={editAction.busy}
+              onClick={() => setEditOpen(false)}
+            >
+              先不改
+            </button>
+          </div>
+        </form>
+      </Drawer>
     </div>
   );
 }

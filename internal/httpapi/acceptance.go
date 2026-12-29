@@ -2129,9 +2129,63 @@ func (s *Server) handleAcceptanceReview(w http.ResponseWriter, r *http.Request) 
 				"ids":   snapshotIDs(snapshots),
 			},
 			"decisions": decisionViews(decisions),
+			// Read models for a refreshing page: the current candidates, the
+			// evidence records and the still open conflicts. They are derived
+			// from the same facts the review was computed from, so a reloaded
+			// page shows exactly what the token covers.
+			"candidates":     acceptanceReviewCandidates(facts),
+			"evidence":       acceptanceReviewEvidence(facts),
+			"open_conflicts": acceptanceReviewOpenConflicts(facts),
 		},
 		revision: &revision,
 	}, false)
+}
+
+// openConflictView is one still open evidence conflict of the task: the item
+// revision and scope it belongs to and the reports that contradict each other.
+type openConflictView struct {
+	ID           string   `json:"id"`
+	ItemID       string   `json:"item_id"`
+	ItemRevision int64    `json:"item_revision"`
+	ScopeRef     string   `json:"scope_ref"`
+	State        string   `json:"state"`
+	Members      []string `json:"members"`
+}
+
+// acceptanceReviewCandidates renders the current candidates in a stable order.
+// An empty list is [] and never null, so a client can iterate it directly.
+func acceptanceReviewCandidates(facts acceptance.Facts) []acceptance.CandidateRef {
+	out := make([]acceptance.CandidateRef, 0, len(facts.Candidates))
+	out = append(out, facts.Candidates...)
+	return out
+}
+
+// acceptanceReviewEvidence renders the evidence records of the task (oldest
+// first, the order they were recorded in).
+func acceptanceReviewEvidence(facts acceptance.Facts) []acceptance.EvidenceRef {
+	out := make([]acceptance.EvidenceRef, 0, len(facts.Evidence))
+	out = append(out, facts.Evidence...)
+	return out
+}
+
+// acceptanceReviewOpenConflicts lists only the conflicts that are still open:
+// a resolved conflict is history and no longer blocks the acceptance.
+func acceptanceReviewOpenConflicts(facts acceptance.Facts) []openConflictView {
+	out := make([]openConflictView, 0)
+	for _, c := range facts.Conflicts {
+		if c.State != sqlite.ConflictOpen {
+			continue
+		}
+		members := c.Members
+		if members == nil {
+			members = []string{}
+		}
+		out = append(out, openConflictView{
+			ID: c.ID, ItemID: c.ItemID, ItemRevision: c.ItemRevision, ScopeRef: c.ScopeRef,
+			State: c.State, Members: members,
+		})
+	}
+	return out
 }
 
 type acceptanceRequest struct {
