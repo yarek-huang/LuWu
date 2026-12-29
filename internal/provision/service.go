@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yarek-huang/LuWu/internal/managedssh"
 	"github.com/yarek-huang/LuWu/internal/nodeprobe"
 	"github.com/yarek-huang/LuWu/internal/store/sqlite"
 )
@@ -349,6 +350,37 @@ func (s *Service) RegisterStored(ctx context.Context) (int, error) {
 		registered++
 	}
 	return registered, nil
+}
+
+// ForgetNode drops one node's runtime registration and its host key pin from
+// the managed connection layer. It is the thin wrapper a lifecycle delete or
+// archive calls after its transaction committed: the stored record is already
+// gone (or archived), so a node that was never registered is not an error here.
+// A build without a managed layer, or a connection layer that cannot forget,
+// does nothing.
+func (s *Service) ForgetNode(nodeID string) error {
+	if !s.Enabled() || strings.TrimSpace(nodeID) == "" {
+		return nil
+	}
+	forgetter, ok := s.conn.(interface{ Forget(string) error })
+	if !ok {
+		return nil
+	}
+	if err := forgetter.Forget(nodeID); err != nil && !errors.Is(err, managedssh.ErrNotRegistered) {
+		return err
+	}
+	return nil
+}
+
+// RegisterProfile registers one node's managed connection with the connection
+// layer. A node restored from the archive is re-registered from its stored
+// profile through this wrapper, so its runtime registration and known_hosts
+// entry exist again before the next job or probe needs them.
+func (s *Service) RegisterProfile(p Profile) error {
+	if !s.Enabled() {
+		return ErrUnavailable
+	}
+	return s.conn.Register(p)
 }
 
 // profileOf turns the stored registration into the connector's profile. Every

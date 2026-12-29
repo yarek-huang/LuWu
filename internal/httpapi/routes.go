@@ -41,9 +41,15 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/projects", s.handleCreateProject)
 	rt.handle("GET /api/v1/projects/{id}", s.handleGetProject)
 	rt.handle("PATCH /api/v1/projects/{id}", s.handleRenameProject)
+	rt.handle("DELETE /api/v1/projects/{id}", s.handleDeleteProject)
+	rt.handle("POST /api/v1/projects/{id}/restore", s.handleRestoreProject)
 	rt.handle("GET /api/v1/projects/{id}/repositories", s.handleListRepositories)
 	rt.handle("POST /api/v1/projects/{id}/repositories", s.handleCreateRepository)
+	rt.handle("PATCH /api/v1/projects/{id}/repositories/{repoID}", s.handleUpdateRepository)
+	rt.handle("DELETE /api/v1/projects/{id}/repositories/{repoID}", s.handleDeleteRepository)
+	rt.handle("POST /api/v1/projects/{id}/repositories/{repoID}/restore", s.handleRestoreRepository)
 	rt.handle("POST /api/v1/projects/{id}/repositories/{repoID}/aliases", s.handleCreateRepositoryAlias)
+	rt.handle("DELETE /api/v1/projects/{id}/repositories/{repoID}/aliases/{aliasID}", s.handleDeleteRepositoryAlias)
 
 	// Nodes and their entry points. A node check either observes the node
 	// (trusted) or records a client self report (never proof).
@@ -51,22 +57,34 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/nodes", s.handleCreateNode)
 	rt.handle("GET /api/v1/nodes/{id}", s.handleGetNode)
 	rt.handle("PATCH /api/v1/nodes/{id}", s.handleUpdateNode)
+	rt.handle("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
+	rt.handle("POST /api/v1/nodes/{id}/restore", s.handleRestoreNode)
+	rt.handle("PATCH /api/v1/nodes/{id}/managed-profile", s.handleUpdateNodeManagedProfile)
 	rt.handle("POST /api/v1/nodes/{id}/endpoints", s.handleAddNodeEndpoint)
+	rt.handle("DELETE /api/v1/nodes/{id}/endpoints/{endpointID}", s.handleDeleteNodeEndpoint)
 	rt.handle("POST /api/v1/nodes/{id}/checks", s.handleNodeCheck)
 	rt.handle("GET /api/v1/nodes/{id}/capabilities", s.handleListNodeCapabilities)
 
 	// Manual project configuration: bindings, materials, bots.
 	rt.handle("GET /api/v1/projects/{id}/bindings", s.handleListBindings)
 	rt.handle("POST /api/v1/projects/{id}/bindings", s.handleCreateBinding)
+	rt.handle("PATCH /api/v1/bindings/{id}", s.handleUpdateBindingPath)
+	rt.handle("DELETE /api/v1/bindings/{id}", s.handleDeleteBinding)
+	rt.handle("POST /api/v1/bindings/{id}/restore", s.handleRestoreBinding)
 	rt.handle("POST /api/v1/bindings/{id}/confirmation", s.handleConfirmBinding)
 	rt.handle("GET /api/v1/projects/{id}/materials", s.handleListMaterials)
 	rt.handle("POST /api/v1/projects/{id}/materials", s.handleCreateMaterial)
+	rt.handle("PATCH /api/v1/materials/{id}", s.handleUpdateMaterial)
+	rt.handle("DELETE /api/v1/materials/{id}", s.handleArchiveMaterial)
+	rt.handle("POST /api/v1/materials/{id}/restore", s.handleRestoreMaterial)
 	rt.handle("POST /api/v1/materials/{id}/versions", s.handleCreateMaterialVersion)
 	rt.handle("POST /api/v1/materials/{id}/versions/{revision}/authorization", s.handleMaterialAuthorization)
 	rt.handle("GET /api/v1/projects/{id}/bots", s.handleListBots)
 	rt.handle("POST /api/v1/projects/{id}/bots", s.handleCreateBot)
 	rt.handle("GET /api/v1/bots/{id}", s.handleGetBot)
 	rt.handle("PATCH /api/v1/bots/{id}", s.handleUpdateBot)
+	rt.handle("DELETE /api/v1/bots/{id}", s.handleArchiveBot)
+	rt.handle("POST /api/v1/bots/{id}/restore", s.handleRestoreBot)
 	rt.handle("POST /api/v1/bots/{id}/versions", s.handleCreateBotVersion)
 
 	// Tasks, assignments and the deliveries a prerequisite depends on.
@@ -74,6 +92,8 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/projects/{id}/tasks", s.handleCreateTask)
 	rt.handle("GET /api/v1/tasks/{id}", s.handleGetTask)
 	rt.handle("PATCH /api/v1/tasks/{id}", s.handleUpdateTask)
+	rt.handle("POST /api/v1/tasks/{id}/archive", s.handleArchiveTask)
+	rt.handle("POST /api/v1/tasks/{id}/restore", s.handleRestoreTask)
 	// Acceptance routes are registered before the delivery creation route: the
 	// candidate list and the evidence a delivery is judged against are part of
 	// the same task surface.
@@ -88,6 +108,7 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/tasks/{id}/assignments", s.handleCreateAssignment)
 	rt.handle("GET /api/v1/assignments/{id}", s.handleGetAssignment)
 	rt.handle("PATCH /api/v1/assignments/{id}", s.handleUpdateAssignment)
+	rt.handle("DELETE /api/v1/assignments/{id}", s.handleRetireAssignment)
 	rt.handle("POST /api/v1/assignments/{id}/deliveries", s.handleCreateDelivery)
 	rt.handle("POST /api/v1/deliveries/{id}/reviews", s.handleDeliveryReview)
 	rt.handle("POST /api/v1/deliveries/{id}/availability-checks", s.handleAvailabilityCheck)
@@ -158,9 +179,13 @@ func (s *Server) routes(rt *router) {
 	// they read and write the same managed directory.
 	rt.handle("GET /api/v1/managed-credentials", s.handleManagedCredentials)
 	rt.handle("POST /api/v1/managed-credentials/ssh-keys", s.handleCreateManagedSSHKey)
+	rt.handle("DELETE /api/v1/managed-credentials/ssh-keys/{name}", s.handleDeleteManagedSSHKey)
 	rt.handle("POST /api/v1/managed-credentials/tokens", s.handleSaveManagedToken)
+	rt.handle("DELETE /api/v1/managed-credentials/tokens/{name}", s.handleDeleteManagedToken)
+	rt.handle("GET /api/v1/git-known-hosts", s.handleListGitKnownHosts)
 	rt.handle("POST /api/v1/git-known-hosts/scan", s.handleScanGitKnownHost)
 	rt.handle("POST /api/v1/git-known-hosts", s.handleTrustGitKnownHost)
+	rt.handle("POST /api/v1/git-known-hosts/remove", s.handleRemoveGitKnownHost)
 	rt.handle("POST /api/v1/projects/{id}/distributions/refs", s.handleListDistributionRefs)
 
 	// Anything else under the API prefix gets the unified error envelope.

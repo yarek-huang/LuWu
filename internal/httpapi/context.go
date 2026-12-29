@@ -34,6 +34,7 @@ type materialView struct {
 	Version         *materialVersionView `json:"version"`
 	CreatedAt       int64                `json:"created_at"`
 	UpdatedAt       int64                `json:"updated_at"`
+	ArchivedAt      *int64               `json:"archived_at,omitempty"`
 }
 
 type materialVersionView struct {
@@ -362,7 +363,7 @@ func (s *Server) handleListMaterials(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, storeError(err))
 		return
 	}
-	materials, err := s.deps.Store.ListMaterials(ctx, s.deps.Store.Read(), projectID)
+	materials, err := s.deps.Store.ListMaterialsAll(ctx, s.deps.Store.Read(), projectID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return
@@ -378,18 +379,26 @@ func (s *Server) handleListMaterials(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) materialViewOf(ctx context.Context, m sqlite.Material) materialView {
+	return s.materialViewFrom(ctx, s.deps.Store.Read(), m)
+}
+
+// materialViewFrom renders a material reading its current version through the
+// querier the caller holds, so a write transaction can build the response view
+// from its own snapshot.
+func (s *Server) materialViewFrom(ctx context.Context, q sqlite.Querier, m sqlite.Material) materialView {
 	view := materialView{
 		ID: m.ID, ProjectID: m.ProjectID, Scope: m.Scope, Name: m.Name,
 		SourceRef: m.SourceRef, Sensitivity: m.Sensitivity,
 		CurrentRevision: m.CurrentRevision, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt,
+		ArchivedAt: m.ArchivedAt,
 	}
-	version, err := s.deps.Store.MaterialVersion(ctx, s.deps.Store.Read(), m.ID, m.CurrentRevision)
+	version, err := s.deps.Store.MaterialVersion(ctx, q, m.ID, m.CurrentRevision)
 	if err != nil {
 		return view
 	}
 	authorized := m.Sensitivity != "sensitive"
 	if m.Sensitivity == "sensitive" {
-		if auth, err := s.deps.Store.MaterialAuthorization(ctx, s.deps.Store.Read(), m.ID, m.CurrentRevision); err == nil && auth.RevokedAt == nil {
+		if auth, err := s.deps.Store.MaterialAuthorization(ctx, q, m.ID, m.CurrentRevision); err == nil && auth.RevokedAt == nil {
 			authorized = true
 		}
 	}
@@ -434,6 +443,7 @@ type botView struct {
 	CurrentVersion   *botVersionView `json:"current_version,omitempty"`
 	CreatedAt        int64           `json:"created_at"`
 	UpdatedAt        int64           `json:"updated_at"`
+	ArchivedAt       *int64          `json:"archived_at,omitempty"`
 }
 
 type botVersionView struct {
@@ -638,10 +648,13 @@ type updateBotRequest struct {
 	// MaxConcurrency 是 Bot 的本地调度名额上限。它和 enabled 一样只影响未来派发：
 	// 已经占住名额的执行（含未知结果与被隔离的）继续占用。
 	MaxConcurrency *int64 `json:"max_concurrency"`
+	// Name 是可选的新名字：带上它就一起改名；不带时行为与之前完全一致。
+	Name *string `json:"name"`
 }
 
 // handleUpdateBot changes the enabled flag and/or the local scheduling ceiling
-// of a bot. It affects future dispatches only (§4.2 "PATCH enabled 仅影响未来派发").
+// of a bot, and optionally its name. It affects future dispatches only (§4.2
+// "PATCH enabled 仅影响未来派发").
 func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 	r, sc, ok := s.guard(w, r)
 	if !ok {
@@ -654,9 +667,20 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, apiErr)
 		return
 	}
-	if req.Enabled == nil && req.MaxConcurrency == nil {
+	newName := ""
+	if req.Name != nil {
+		if trimmed := strings.TrimSpace(*req.Name); trimmed != "" {
+			checked, nameErr := checkName("name", trimmed)
+			if nameErr != nil {
+				writeError(w, r, nameErr)
+				return
+			}
+			newName = checked
+		}
+	}
+	if req.Enabled == nil && req.MaxConcurrency == nil && newName == "" {
 		writeError(w, r, newError(http.StatusUnprocessableEntity, CodeInvalidBody,
-			"必须提供 enabled 或 max_concurrency").with("field", "enabled"))
+			"必须提供 enabled、max_concurrency 或 name").with("field", "enabled"))
 		return
 	}
 	if req.MaxConcurrency != nil && *req.MaxConcurrency <= 0 {
@@ -710,6 +734,28 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 			revision++
 			summary += " max_concurrency=" + strconv.FormatInt(*req.MaxConcurrency, 10)
 		}
+		if newName != "" {
+			// UpdateBotMeta writes the whole metadata row in one revision-guarded
+			// update, so the enabled flag and ceiling carried along are the ones
+			// this same request just produced (or the stored ones when untouched).
+			enabledNow := bot.Enabled
+			if req.Enabled != nil {
+				enabledNow = *req.Enabled
+			}
+			maxNow := bot.MaxConcurrency
+			if req.MaxConcurrency != nil {
+				maxNow = *req.MaxConcurrency
+			}
+			if _, err := s.deps.Store.UpdateBotMeta(ctx, tx, bot.ID, newName, enabledNow, maxNow, revision, now); err != nil {
+				if errors.Is(err, sqlite.ErrRevisionConflict) {
+					return result{}, newError(http.StatusPreconditionFailed, CodeRevisionConflict,
+						"Bot 修订已变化，请重新读取后重试")
+				}
+				return result{}, lifecycleError(err)
+			}
+			revision++
+			summary += " 改名为 " + newName
+		}
 		updated, err := s.deps.Store.Bot(ctx, tx, bot.ID)
 		if err != nil {
 			return result{}, err
@@ -741,7 +787,7 @@ func (s *Server) handleListBots(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, storeError(err))
 		return
 	}
-	bots, err := s.deps.Store.ListBots(ctx, s.deps.Store.Read(), projectID)
+	bots, err := s.deps.Store.ListBotsAll(ctx, s.deps.Store.Read(), projectID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return
@@ -798,6 +844,7 @@ func botViewOf(bot sqlite.Bot, version *sqlite.BotVersion) botView {
 		ID: bot.ID, ProjectID: bot.ProjectID, Name: bot.Name, Enabled: bot.Enabled,
 		MaxConcurrency: bot.MaxConcurrency, CurrentVersionID: bot.CurrentVersionID,
 		Revision: bot.Revision, CreatedAt: bot.CreatedAt, UpdatedAt: bot.UpdatedAt,
+		ArchivedAt: bot.ArchivedAt,
 	}
 	if version != nil {
 		var config preflight.BotConfig
@@ -884,6 +931,7 @@ type bindingView struct {
 	Revision      int64   `json:"revision"`
 	CreatedAt     int64   `json:"created_at"`
 	UpdatedAt     int64   `json:"updated_at"`
+	ArchivedAt    *int64  `json:"archived_at,omitempty"`
 }
 
 func viewOfBinding(b sqlite.Binding) bindingView {
@@ -892,6 +940,7 @@ func viewOfBinding(b sqlite.Binding) bindingView {
 		CanonicalPath: b.CanonicalPath, PathKey: b.PathKey, State: b.State,
 		ObservedHead: b.ObservedHead, ObservedDirty: b.ObservedDirty, ObservedAt: b.ObservedAt,
 		Revision: b.Revision, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt,
+		ArchivedAt: b.ArchivedAt,
 	}
 }
 
@@ -963,6 +1012,65 @@ func (s *Server) handleCreateBinding(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			head = &trimmed
+		}
+		// A binding the same project, repository and node already had and that
+		// was archived is revived in place. UNIQUE(project_id, repo_id, node_id)
+		// still covers the archived row, so inserting a second one would be a
+		// conflict; the path edit clears the archive mark, and this request's
+		// confirmation is recorded again when it asks for one.
+		existing, err := s.deps.Store.ListBindingsAll(ctx, tx, projectID, true)
+		if err != nil {
+			return result{}, err
+		}
+		var archived *sqlite.Binding
+		for i := range existing {
+			if existing[i].ArchivedAt != nil && existing[i].RepoID == repo.ID && existing[i].NodeID == node.ID {
+				archived = &existing[i]
+				break
+			}
+		}
+		if archived != nil {
+			updated, err := s.deps.Store.UpdateBindingPath(ctx, tx, archived.ID, canonical, pathKey, archived.Revision, now)
+			if err != nil {
+				if errors.Is(err, sqlite.ErrConflict) {
+					return result{}, newError(http.StatusConflict, CodeInvalidRequest,
+						"该路径或该仓库已在此节点上绑定；同一节点的多个入口共用同一份占用").
+						with("path", canonical).with("node_id", node.ID)
+				}
+				return result{}, lifecycleError(err)
+			}
+			if req.Confirmed {
+				dirty := false
+				if req.Dirty != nil {
+					dirty = *req.Dirty
+				}
+				if err := s.deps.Store.ConfirmBinding(ctx, tx, updated.ID, *head, dirty, now); err != nil {
+					return result{}, err
+				}
+				revived, err := s.deps.Store.Binding(ctx, tx, updated.ID)
+				if err != nil {
+					return result{}, err
+				}
+				updated = *revived
+			}
+			if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+				RequestID: requestID(r), ActorID: sc.actorID, ObjectID: updated.ID,
+				Action: audit.ActionBindingCreate, Result: audit.ResultOK,
+				Summary: "重新启用已归档的绑定 " + repo.LogicalKey + " 到 " + canonical + " (" + state + ")",
+			}, now); err != nil {
+				return result{}, err
+			}
+			if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "binding.created", updated.ID,
+				map[string]any{"binding_id": updated.ID, "node_id": node.ID, "path_key": pathKey, "revived": true}, now); err != nil {
+				return result{}, err
+			}
+			revision := updated.Revision
+			return result{
+				status:   http.StatusCreated,
+				data:     map[string]any{"binding": viewOfBinding(updated)},
+				revision: &revision,
+				location: "/api/v1/bindings/" + updated.ID,
+			}, nil
 		}
 		binding := sqlite.Binding{
 			ID: uuid.NewString(), ProjectID: projectID, RepoID: repo.ID, NodeID: node.ID,
@@ -1083,7 +1191,7 @@ func (s *Server) handleListBindings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, storeError(err))
 		return
 	}
-	bindings, err := s.deps.Store.ListBindingsByProject(ctx, s.deps.Store.Read(), projectID)
+	bindings, err := s.deps.Store.ListBindingsAll(ctx, s.deps.Store.Read(), projectID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return

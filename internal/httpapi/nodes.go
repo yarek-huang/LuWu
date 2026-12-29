@@ -34,6 +34,7 @@ type nodeView struct {
 	Revision             int64          `json:"revision"`
 	CreatedAt            int64          `json:"created_at"`
 	UpdatedAt            int64          `json:"updated_at"`
+	ArchivedAt           *int64         `json:"archived_at,omitempty"`
 	Endpoints            []endpointView `json:"endpoints"`
 }
 
@@ -94,6 +95,7 @@ func viewOfNode(n sqlite.Node, endpoints []sqlite.NodeEndpoint) nodeView {
 		Revision:             n.Revision,
 		CreatedAt:            n.CreatedAt,
 		UpdatedAt:            n.UpdatedAt,
+		ArchivedAt:           n.ArchivedAt,
 		Endpoints:            eps,
 	}
 }
@@ -299,7 +301,7 @@ func (s *Server) handleListNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, storeError(err))
 		return
 	}
-	nodes, err := s.deps.Store.ListNodes(ctx, s.deps.Store.Read(), identity.Workspace.ID)
+	nodes, err := s.deps.Store.ListNodesAll(ctx, s.deps.Store.Read(), identity.Workspace.ID, includeArchivedQuery(r))
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return
