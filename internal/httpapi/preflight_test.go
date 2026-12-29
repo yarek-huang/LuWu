@@ -1833,3 +1833,149 @@ func TestConfirmedCredentialIsConsumedOnlyOnce(t *testing.T) {
 		t.Fatalf("consumed_by_request = %v after a refused re-stamp", again["consumed_by_request"])
 	}
 }
+
+// TestRepositoryCreationRecordsTrustedRemoteAndListsAliases covers #74 at the
+// HTTP boundary: a trusted remote given at registration is stored as the
+// repository's confirmed alias, every repository view carries its aliases as an
+// array (never null), and a remote already owned by another repository of the
+// project refuses the whole registration instead of leaving a repository
+// without its alias behind.
+func TestRepositoryCreationRecordsTrustedRemoteAndListsAliases(t *testing.T) {
+	h, _ := newProbeHarness(t, nil)
+	csrf := h.mustBootstrap()
+
+	project := projectID(t, h.createProject(csrf, "p-"+uuidKey(), "别名项目"))
+	const remote = "git@example.com:team/app.git"
+
+	h.runSub(t, "registration with a trusted remote records and returns the alias", func(t *testing.T, h *harness) {
+		resp := h.do(http.MethodPost, "/api/v1/projects/"+project+"/repositories",
+			map[string]any{"logical_key": "app", "trusted_remote": remote},
+			h.writeHeaders(csrf, "repo-"+uuidKey()))
+		if resp.status != http.StatusCreated {
+			t.Fatalf("create repository: status=%d body=%s", resp.status, resp.body)
+		}
+		repo := resp.data()["repository"].(map[string]any)
+		repoID := fmt.Sprint(repo["id"])
+		aliases, ok := repo["aliases"].([]any)
+		if !ok || len(aliases) != 1 {
+			t.Fatalf("created repository aliases = %#v, want one alias", repo["aliases"])
+		}
+		alias := aliases[0].(map[string]any)
+		if alias["trusted_remote"] != remote || alias["repo_id"] != repoID || alias["project_id"] != project {
+			t.Fatalf("alias = %#v", alias)
+		}
+		if alias["id"] == "" || alias["confirmed_by"] == "" || alias["confirmed_at"].(float64) <= 0 {
+			t.Fatalf("alias misses confirmation fields: %#v", alias)
+		}
+		if strings.Contains(string(resp.body), `"aliases":null`) {
+			t.Fatalf("aliases serialized as null: %s", resp.body)
+		}
+
+		// The registration audit trail records the alias confirmation too.
+		ctx := context.Background()
+		rows, err := h.ctrl.Store().Read().QueryContext(ctx,
+			`SELECT COUNT(*) FROM audit_events WHERE object_id = ? AND action = ?`,
+			repoID, "repository.alias_create")
+		if err != nil {
+			t.Fatalf("query audit: %v", err)
+		}
+		defer rows.Close()
+		var audits int
+		if rows.Next() {
+			if err := rows.Scan(&audits); err != nil {
+				t.Fatalf("scan audit: %v", err)
+			}
+		}
+		if audits != 1 {
+			t.Fatalf("alias audit events = %d, want 1", audits)
+		}
+
+		list := h.do(http.MethodGet, "/api/v1/projects/"+project+"/repositories", nil, nil)
+		if list.status != http.StatusOK {
+			t.Fatalf("list repositories: status=%d body=%s", list.status, list.body)
+		}
+		repos := list.data()["repositories"].([]any)
+		if len(repos) != 1 {
+			t.Fatalf("repositories = %s", list.body)
+		}
+		listed := repos[0].(map[string]any)
+		listedAliases, ok := listed["aliases"].([]any)
+		if !ok || len(listedAliases) != 1 {
+			t.Fatalf("listed aliases = %#v, want one", listed["aliases"])
+		}
+		if got := listedAliases[0].(map[string]any)["trusted_remote"]; got != remote {
+			t.Fatalf("listed trusted_remote = %v, want %q", got, remote)
+		}
+		if strings.Contains(string(list.body), `"aliases":null`) {
+			t.Fatalf("listed aliases serialized as null: %s", list.body)
+		}
+	})
+
+	h.runSub(t, "a conflicting trusted remote refuses creation and leaves no dirty repository", func(t *testing.T, h *harness) {
+		resp := h.do(http.MethodPost, "/api/v1/projects/"+project+"/repositories",
+			map[string]any{"logical_key": "app-fork", "trusted_remote": remote},
+			h.writeHeaders(csrf, "repo-"+uuidKey()))
+		if resp.status != http.StatusConflict {
+			t.Fatalf("status = %d, want 409: %s", resp.status, resp.body)
+		}
+		if got := resp.errorCode(); got != "REPOSITORY_ALIAS_CONFLICT" {
+			t.Fatalf("code = %q, want REPOSITORY_ALIAS_CONFLICT", got)
+		}
+		if got := resp.errorField("trusted_remote"); got != remote {
+			t.Fatalf("details.trusted_remote = %v", got)
+		}
+		if repoID, _ := resp.errorField("repo_id").(string); repoID == "" {
+			t.Fatalf("details.repo_id missing: %s", resp.body)
+		}
+
+		list := h.do(http.MethodGet, "/api/v1/projects/"+project+"/repositories", nil, nil)
+		repos := list.data()["repositories"].([]any)
+		if len(repos) != 1 {
+			t.Fatalf("conflicting creation left a repository behind: %s", list.body)
+		}
+		if key := repos[0].(map[string]any)["logical_key"]; key != "app" {
+			t.Fatalf("logical_key = %v, want app", key)
+		}
+	})
+
+	h.runSub(t, "registration without a trusted remote lists aliases as an empty array", func(t *testing.T, h *harness) {
+		resp := h.do(http.MethodPost, "/api/v1/projects/"+project+"/repositories",
+			map[string]any{"logical_key": "docs"},
+			h.writeHeaders(csrf, "repo-"+uuidKey()))
+		if resp.status != http.StatusCreated {
+			t.Fatalf("create repository: status=%d body=%s", resp.status, resp.body)
+		}
+		repo := resp.data()["repository"].(map[string]any)
+		aliases, ok := repo["aliases"].([]any)
+		if !ok || len(aliases) != 0 {
+			t.Fatalf("aliases = %#v, want empty array", repo["aliases"])
+		}
+		if strings.Contains(string(resp.body), `"aliases":null`) {
+			t.Fatalf("aliases serialized as null: %s", resp.body)
+		}
+
+		list := h.do(http.MethodGet, "/api/v1/projects/"+project+"/repositories", nil, nil)
+		if strings.Contains(string(list.body), `"aliases":null`) {
+			t.Fatalf("listed aliases serialized as null: %s", list.body)
+		}
+		for _, raw := range list.data()["repositories"].([]any) {
+			repo := raw.(map[string]any)
+			aliases, ok := repo["aliases"].([]any)
+			if !ok {
+				t.Fatalf("repository %v has no aliases array: %s", repo["logical_key"], list.body)
+			}
+			switch repo["logical_key"] {
+			case "docs":
+				if len(aliases) != 0 {
+					t.Fatalf("docs aliases = %v, want empty", aliases)
+				}
+			case "app":
+				if len(aliases) != 1 {
+					t.Fatalf("app aliases = %v, want one", aliases)
+				}
+			default:
+				t.Fatalf("unexpected repository %v", repo["logical_key"])
+			}
+		}
+	})
+}

@@ -160,6 +160,40 @@ func (s *Store) ListRepositories(ctx context.Context, q Querier, projectID strin
 	return out, rows.Err()
 }
 
+// RepositoryAlias is one human confirmed remote alias of a logical repository.
+type RepositoryAlias struct {
+	ID            string
+	RepoID        string
+	ProjectID     string
+	TrustedRemote string
+	ConfirmedBy   string
+	ConfirmedAt   int64
+}
+
+// ListRepositoryAliases returns every confirmed alias of a project ordered by
+// confirmation time, then id. The empty result is a non-nil empty slice.
+func (s *Store) ListRepositoryAliases(ctx context.Context, q Querier, projectID string) ([]RepositoryAlias, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, repo_id, project_id, trusted_remote, confirmed_by, confirmed_at
+		   FROM repository_aliases WHERE project_id = ? ORDER BY confirmed_at ASC, id ASC`, projectID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list repository aliases: %w", err)
+	}
+	defer rows.Close()
+	out := []RepositoryAlias{}
+	for rows.Next() {
+		var a RepositoryAlias
+		if err := rows.Scan(&a.ID, &a.RepoID, &a.ProjectID, &a.TrustedRemote, &a.ConfirmedBy, &a.ConfirmedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // InsertRepositoryAlias records a human confirmed remote alias. The composite
 // foreign key (repo_id, project_id) rejects an alias that claims a different
 // project than the one that owns the repository.

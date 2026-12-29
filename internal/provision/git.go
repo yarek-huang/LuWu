@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -480,6 +481,55 @@ func splitScp(value string) (host, path string, ok bool) {
 		return "", "", false
 	}
 	return host, path, true
+}
+
+// ParseSSHHostPort extracts the SSH host and port of a validated SSH remote:
+// `ssh://[user@]host[:port]/path` or the scp-like `user@host:path` form. An
+// omitted port is 22 and an IPv6 host loses its square brackets. Anything
+// that is not an SSH remote — HTTPS, plaintext HTTP, a local path, a malformed
+// value — is not one, and returns ok=false rather than a guess.
+func ParseSSHHostPort(remote string) (host string, port int, ok bool) {
+	value := strings.TrimSpace(remote)
+	if value == "" {
+		return "", 0, false
+	}
+	if strings.Contains(value, "://") {
+		u, err := url.Parse(value)
+		if err != nil || !strings.EqualFold(u.Scheme, "ssh") {
+			return "", 0, false
+		}
+		if _, err := parseRemote(value); err != nil {
+			return "", 0, false
+		}
+		host = u.Hostname()
+		if host == "" {
+			return "", 0, false
+		}
+		if strings.Contains(host, ":") {
+			if net.ParseIP(host) == nil {
+				return "", 0, false
+			}
+		} else if !safeHostName(host) {
+			return "", 0, false
+		}
+		port = 22
+		if p := u.Port(); p != "" {
+			n, err := strconv.Atoi(p)
+			if err != nil || n < 1 || n > 65535 {
+				return "", 0, false
+			}
+			port = n
+		}
+		return strings.ToLower(host), port, true
+	}
+	if _, err := parseRemote(value); err != nil {
+		return "", 0, false
+	}
+	host, _, ok = splitScp(value)
+	if !ok || host == "" {
+		return "", 0, false
+	}
+	return strings.ToLower(host), 22, true
 }
 
 func safeLoginName(user string) bool {
@@ -1402,6 +1452,29 @@ type Fetcher interface {
 	Bundle(ctx context.Context, in FetchInput, oid string) (Bundle, error)
 }
 
+// The two kinds of reference a remote advertises that this service lists.
+const (
+	refKindBranch = "branch"
+	refKindTag    = "tag"
+)
+
+// RemoteRef is one branch or tag a remote advertises. Name has the
+// refs/heads/ or refs/tags/ prefix stripped, Kind is "branch" or "tag", and OID
+// is the full object id — for an annotated tag it is the commit the tag peels
+// to, not the tag object itself.
+type RemoteRef struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	OID  string `json:"oid"`
+}
+
+// RefLister is the optional half of a Fetcher that can list what a remote
+// advertises. It is separate from Fetcher so a fetcher that only resolves and
+// bundles stays usable.
+type RefLister interface {
+	ListRefs(ctx context.Context, in FetchInput) ([]RemoteRef, error)
+}
+
 // GitFetcher is the central Git source: a bare mirror per trusted remote under
 // the data directory, and one bundle per distribution.
 //
@@ -1863,6 +1936,124 @@ func pickResolved(ref, out string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%w: 远端没有引用 %q", GitError, ref)
+}
+
+// ListRefs asks a trusted remote for the branches and tags it advertises
+// without fetching any object.
+//
+// It goes through the same source validation, transport allowlist, host trust
+// record and credential reference as Resolve: the command is the same `git
+// ls-remote` Resolve runs, only without naming a ref. A remote that cannot be
+// listed is refused for the same reasons a fetch from it would be.
+func (f *GitFetcher) ListRefs(ctx context.Context, in FetchInput) ([]RemoteRef, error) {
+	src, env, _, err := f.resolveSource(ctx, FetchInput{Remote: in.Remote, CredentialRef: in.CredentialRef})
+	if err != nil {
+		return nil, err
+	}
+	dir, err := f.prepareCache(ctx, src, env)
+	if err != nil {
+		return nil, err
+	}
+	lock := f.lockFor(dir)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// --heads --tags is the narrow command: the remote's notes, replace refs
+	// and other namespaces are not candidate refs for a distribution.
+	argv := withHTTPGuard(src, []string{"ls-remote", "--heads", "--tags", "--", src.Value})
+	res, err := f.runner().Run(ctx, dir, argv, env)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 无法读取远端引用: %v", GitError, err)
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%w: 无法读取远端引用: %s", GitError, src.problem(res))
+	}
+	return parseRemoteRefs(res.Stdout), nil
+}
+
+// parseRemoteRefs reads `git ls-remote --heads --tags` output.
+//
+// A tag appears twice when it is annotated: the tag object and its peeled
+// `^{}` commit. The peeled commit is what a pin can name, so it replaces the
+// tag object id and each tag is reported once. A line whose object id is not a
+// full commit/object id is dropped rather than guessed at.
+//
+// Branches sort before tags. Inside a kind main comes first, then master, then
+// the rest in name order.
+func parseRemoteRefs(out string) []RemoteRef {
+	branches := map[string]string{}
+	tags := map[string]string{}
+	peeled := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		oid, name := strings.ToLower(fields[0]), fields[1]
+		if !IsFullOID(oid) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(name, "refs/heads/"):
+			ref := strings.TrimPrefix(name, "refs/heads/")
+			if ref != "" {
+				branches[ref] = oid
+			}
+		case strings.HasPrefix(name, "refs/tags/"):
+			ref := strings.TrimPrefix(name, "refs/tags/")
+			if ref == "" {
+				continue
+			}
+			if base, isPeeled := strings.CutSuffix(ref, "^{}"); isPeeled {
+				if base != "" {
+					peeled[base] = oid
+				}
+				continue
+			}
+			tags[ref] = oid
+		}
+	}
+	refs := make([]RemoteRef, 0, len(branches)+len(tags))
+	for _, name := range sortedRefNames(branches) {
+		refs = append(refs, RemoteRef{Name: name, Kind: refKindBranch, OID: branches[name]})
+	}
+	for _, name := range sortedRefNames(tags) {
+		oid := tags[name]
+		if commit, ok := peeled[name]; ok {
+			oid = commit
+		}
+		refs = append(refs, RemoteRef{Name: name, Kind: refKindTag, OID: oid})
+	}
+	return refs
+}
+
+// sortedRefNames orders the names of one kind: main first, then master, then
+// the rest lexicographically.
+func sortedRefNames(refs map[string]string) []string {
+	names := make([]string, 0, len(refs))
+	for name := range refs {
+		names = append(names, name)
+	}
+	rank := func(name string) int {
+		switch name {
+		case "main":
+			return 0
+		case "master":
+			return 1
+		}
+		return 2
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if ri, rj := rank(names[i]), rank(names[j]); ri != rj {
+			return ri < rj
+		}
+		return names[i] < names[j]
+	})
+	return names
 }
 
 func uniqueStrings(in []string) []string {

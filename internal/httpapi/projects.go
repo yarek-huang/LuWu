@@ -42,15 +42,37 @@ func viewOfProject(p sqlite.Project) projectView {
 	}
 }
 
+// repositoryAliasView is the API shape of one confirmed remote alias.
+type repositoryAliasView struct {
+	ID            string `json:"id"`
+	RepoID        string `json:"repo_id"`
+	ProjectID     string `json:"project_id"`
+	TrustedRemote string `json:"trusted_remote"`
+	ConfirmedBy   string `json:"confirmed_by"`
+	ConfirmedAt   int64  `json:"confirmed_at"`
+}
+
+func viewOfRepositoryAlias(a sqlite.RepositoryAlias) repositoryAliasView {
+	return repositoryAliasView{
+		ID:            a.ID,
+		RepoID:        a.RepoID,
+		ProjectID:     a.ProjectID,
+		TrustedRemote: a.TrustedRemote,
+		ConfirmedBy:   a.ConfirmedBy,
+		ConfirmedAt:   a.ConfirmedAt,
+	}
+}
+
 // repositoryView is the API shape of a logical repository.
 type repositoryView struct {
-	ID              string  `json:"id"`
-	ProjectID       string  `json:"project_id"`
-	LogicalKey      string  `json:"logical_key"`
-	DefaultBaseline *string `json:"default_baseline"`
-	Revision        int64   `json:"revision"`
-	CreatedAt       int64   `json:"created_at"`
-	UpdatedAt       int64   `json:"updated_at"`
+	ID              string                `json:"id"`
+	ProjectID       string                `json:"project_id"`
+	LogicalKey      string                `json:"logical_key"`
+	DefaultBaseline *string               `json:"default_baseline"`
+	Revision        int64                 `json:"revision"`
+	CreatedAt       int64                 `json:"created_at"`
+	UpdatedAt       int64                 `json:"updated_at"`
+	Aliases         []repositoryAliasView `json:"aliases"`
 }
 
 type createProjectRequest struct {
@@ -64,6 +86,7 @@ type renameProjectRequest struct {
 type createRepositoryRequest struct {
 	LogicalKey      string `json:"logical_key"`
 	DefaultBaseline string `json:"default_baseline"`
+	TrustedRemote   string `json:"trusted_remote"`
 }
 
 // requireWritable refuses business writes while the installation is in
@@ -334,6 +357,36 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		}, now); err != nil {
 			return result{}, err
 		}
+		aliases := []repositoryAliasView{}
+		if remote := strings.TrimSpace(req.TrustedRemote); remote != "" {
+			aliasID := uuid.NewString()
+			if err := s.deps.Store.InsertRepositoryAlias(ctx, tx, aliasID, repo.ID, projectID, remote, sc.actorID, now); err != nil {
+				if errors.Is(err, sqlite.ErrConflict) {
+					return result{}, newError(http.StatusConflict, CodeAliasConflict,
+						"该远端已归属本项目中的另一个逻辑仓库，不按名称合并").
+						with("trusted_remote", remote).with("repo_id", repo.ID)
+				}
+				return result{}, err
+			}
+			if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+				RequestID: requestID(r),
+				ActorID:   sc.actorID,
+				ObjectID:  repo.ID,
+				Action:    audit.ActionRepoAliasCreate,
+				Result:    audit.ResultOK,
+				Summary:   "确认远端别名 " + remote + " -> " + repo.LogicalKey,
+			}, now); err != nil {
+				return result{}, err
+			}
+			aliases = append(aliases, repositoryAliasView{
+				ID:            aliasID,
+				RepoID:        repo.ID,
+				ProjectID:     projectID,
+				TrustedRemote: remote,
+				ConfirmedBy:   sc.actorID,
+				ConfirmedAt:   now,
+			})
+		}
 		if _, err := s.deps.Store.AppendBusinessEvent(ctx, tx, "repository.created", repo.ID,
 			map[string]any{"repository_id": repo.ID, "project_id": projectID, "logical_key": repo.LogicalKey}, now); err != nil {
 			return result{}, err
@@ -347,6 +400,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 			Revision:        repo.Revision,
 			CreatedAt:       repo.CreatedAt,
 			UpdatedAt:       repo.UpdatedAt,
+			Aliases:         aliases,
 		}
 		return result{
 			status:   http.StatusCreated,
@@ -373,8 +427,21 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, storeError(err))
 		return
 	}
+	aliasRows, err := s.deps.Store.ListRepositoryAliases(r.Context(), s.deps.Store.Read(), projectID)
+	if err != nil {
+		writeError(w, r, storeError(err))
+		return
+	}
+	aliasesByRepo := make(map[string][]repositoryAliasView, len(repos))
+	for _, a := range aliasRows {
+		aliasesByRepo[a.RepoID] = append(aliasesByRepo[a.RepoID], viewOfRepositoryAlias(a))
+	}
 	views := make([]repositoryView, 0, len(repos))
 	for _, repo := range repos {
+		aliases := aliasesByRepo[repo.ID]
+		if aliases == nil {
+			aliases = []repositoryAliasView{}
+		}
 		views = append(views, repositoryView{
 			ID:              repo.ID,
 			ProjectID:       repo.ProjectID,
@@ -383,6 +450,7 @@ func (s *Server) handleListRepositories(w http.ResponseWriter, r *http.Request) 
 			Revision:        repo.Revision,
 			CreatedAt:       repo.CreatedAt,
 			UpdatedAt:       repo.UpdatedAt,
+			Aliases:         aliases,
 		})
 	}
 	s.writeResult(w, r, result{

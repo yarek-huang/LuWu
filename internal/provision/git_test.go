@@ -2580,3 +2580,431 @@ func TestDirCredentialSourceLeavesAnEmptyTokenReferenceEmpty(t *testing.T) {
 		t.Fatalf("agent 用于 HTTPS 凭据应当被拒绝: %v", err)
 	}
 }
+
+// refsKey turns a []RemoteRef into a comparable spelling.
+func refsKey(refs []RemoteRef) string {
+	parts := make([]string, 0, len(refs))
+	for _, r := range refs {
+		parts = append(parts, r.Kind+":"+r.Name+":"+r.OID)
+	}
+	return strings.Join(parts, ",")
+}
+
+// TestListRefsReturnsSortedBranchesAndPeeledTags drives ListRefs against a real
+// repository with several branches, a lightweight tag and an annotated tag: the
+// result is sorted (branch before tag, main/master first, then by name) and the
+// annotated tag carries the peeled commit, not the tag object id.
+func TestListRefsReturnsSortedBranchesAndPeeledTags(t *testing.T) {
+	git := testGit(t)
+	dirs := newManagedDirs(t)
+	repo := filepath.Join(dirs.sources, "app")
+	first := initRepo(t, git, repo)
+	second := commitFile(t, git, repo, "app.txt", "second commit\n", "second")
+	if second == first {
+		t.Fatal("second commit did not change HEAD")
+	}
+	// Branches deliberately spelled out of order: main stays HEAD, master and
+	// the rest sort after it.
+	for name, oid := range map[string]string{"master": first, "zeta": first, "alpha": second, "feature": second} {
+		gitAt(t, git, repo, "branch", name, oid)
+	}
+	gitAt(t, git, repo, "tag", "v0.1.0", first)
+	gitAt(t, git, repo, "tag", "-a", "v0.2.0", "-m", "release 0.2.0", second)
+	tagObj := gitAt(t, git, repo, "rev-parse", "refs/tags/v0.2.0")
+	if tagObj == second {
+		t.Fatalf("annotated tag object equals its commit; the test cannot prove peeling")
+	}
+	if peeled := gitAt(t, git, repo, "rev-parse", "refs/tags/v0.2.0^{}"); peeled != second {
+		t.Fatalf("peeled tag commit = %s, want %s", peeled, second)
+	}
+
+	f := dirs.fetcher(t)
+	refs, err := f.ListRefs(context.Background(), FetchInput{Remote: repo})
+	if err != nil {
+		t.Fatalf("ListRefs: %v", err)
+	}
+	want := []RemoteRef{
+		{Name: "main", Kind: "branch", OID: second},
+		{Name: "master", Kind: "branch", OID: first},
+		{Name: "alpha", Kind: "branch", OID: second},
+		{Name: "feature", Kind: "branch", OID: second},
+		{Name: "zeta", Kind: "branch", OID: first},
+		{Name: "v0.1.0", Kind: "tag", OID: first},
+		{Name: "v0.2.0", Kind: "tag", OID: second},
+	}
+	if got := refsKey(refs); got != refsKey(want) {
+		t.Fatalf("ListRefs = %s\nwant        %s", got, refsKey(want))
+	}
+
+	// A repository with no ref at all is an empty slice, never nil.
+	empty := filepath.Join(dirs.sources, "empty")
+	gitAt(t, git, t.TempDir(), "init", "--bare", "--quiet", empty)
+	emptyRefs, err := f.ListRefs(context.Background(), FetchInput{Remote: empty})
+	if err != nil {
+		t.Fatalf("ListRefs(empty): %v", err)
+	}
+	if emptyRefs == nil || len(emptyRefs) != 0 {
+		t.Fatalf("empty repository refs = %#v, want non-nil empty slice", emptyRefs)
+	}
+	if parsed := parseRemoteRefs(""); parsed == nil || len(parsed) != 0 {
+		t.Fatalf("parseRemoteRefs(\"\") = %#v, want non-nil empty slice", parsed)
+	}
+}
+
+// TestListRefsPlaintextHTTPKeepsGuardAndAllowList lists tags and branches over
+// a real plaintext HTTP smart server: nothing is dialled before the exact
+// host:port is on the allow list, and the command carries the same
+// followRedirects/credential.helper guard a credentialed fetch does.
+func TestListRefsPlaintextHTTPKeepsGuardAndAllowList(t *testing.T) {
+	git := testGit(t)
+	dirs := newManagedDirs(t)
+
+	src := filepath.Join(t.TempDir(), "src")
+	head := initRepo(t, git, src)
+	second := commitFile(t, git, src, "app.txt", "second commit\n", "second")
+	gitAt(t, git, src, "branch", "topic", head)
+	gitAt(t, git, src, "tag", "v0.1.0", head)
+	gitAt(t, git, src, "tag", "-a", "v0.2.0", "-m", "release 0.2.0", second)
+	bare := filepath.Join(t.TempDir(), "repo.git")
+	gitAt(t, git, t.TempDir(), "clone", "--bare", "--quiet", src, bare)
+
+	const username = "luwu-bot"
+	const token = "plain-http-token-value"
+	writeManagedToken(t, dirs.dir, "github_ro", username, token, 0o600)
+
+	handler := &smartHTTPGit{git: git, repo: bare, env: testGitEnv(t), username: username, password: token}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	host, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		t.Fatalf("解析测试服务器地址失败: %v", err)
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil {
+		t.Fatalf("解析测试服务器端口失败: %v", err)
+	}
+	otherPort := port + 1
+	if otherPort > 65535 {
+		otherPort = port - 1
+	}
+	in := FetchInput{Remote: srv.URL + "/repo.git", CredentialRef: "github_ro"}
+	ctx := context.Background()
+
+	// Default: refused before anything is dialled.
+	denied := dirs.fetcher(t)
+	if _, err := denied.ListRefs(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("默认应当拒绝明文 HTTP: %v", err)
+	}
+	if hits, rejected := handler.counters(); hits != 0 || rejected != 0 {
+		t.Fatalf("被拒绝的明文 HTTP 仍触达了服务器: hits=%d denied=%d", hits, rejected)
+	}
+
+	allow, err := ParseHTTPAllowHosts([]string{hostPort})
+	if err != nil {
+		t.Fatalf("ParseHTTPAllowHosts: %v", err)
+	}
+	mismatch := dirs.fetcher(t)
+	mismatch.HTTPAllowHosts = []string{net.JoinHostPort(host, fmt.Sprint(otherPort))}
+	if _, err := mismatch.ListRefs(ctx, in); !errors.Is(err, GitError) {
+		t.Fatalf("不同端口的白名单不该放行: %v", err)
+	}
+
+	f := dirs.fetcher(t)
+	f.HTTPAllowHosts = allow
+	rec := &recordingGitRunner{inner: f.Runner}
+	f.Runner = rec
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("找不到测试可执行文件: %v", err)
+	}
+	f.AskpassCommand = []string{exe, "__git-askpass"}
+
+	refs, err := f.ListRefs(ctx, in)
+	if err != nil {
+		t.Fatalf("ListRefs: %v", err)
+	}
+	want := []RemoteRef{
+		{Name: "main", Kind: "branch", OID: second},
+		{Name: "topic", Kind: "branch", OID: head},
+		{Name: "v0.1.0", Kind: "tag", OID: head},
+		{Name: "v0.2.0", Kind: "tag", OID: second},
+	}
+	if got := refsKey(refs); got != refsKey(want) {
+		t.Fatalf("ListRefs = %s\nwant        %s", got, refsKey(want))
+	}
+	if hits, _ := handler.counters(); hits == 0 {
+		t.Fatal("白名单放行的明文 HTTP 没有带着凭据触达服务器")
+	}
+
+	wantArgv := []string{
+		"-c", "http.followRedirects=false", "-c", "credential.helper=",
+		"ls-remote", "--heads", "--tags", "--", in.Remote,
+	}
+	seenLS := false
+	for _, run := range rec.snapshot() {
+		joined := strings.Join(run.argv, " ")
+		mustNotContain(t, joined, token, username)
+		if got := envValue(run.env, "GIT_ALLOW_PROTOCOL"); got != "http" {
+			t.Errorf("GIT_ALLOW_PROTOCOL = %q, want http", got)
+		}
+		if len(run.argv) > 0 && run.argv[0] == "-c" {
+			for i, arg := range run.argv {
+				if arg == "ls-remote" {
+					if got := strings.Join(run.argv, " "); got != strings.Join(wantArgv, " ") {
+						t.Errorf("ls-remote argv = %v, want %v (offset %d)", run.argv, wantArgv, i)
+					}
+					seenLS = true
+				}
+			}
+		}
+	}
+	if !seenLS {
+		t.Fatalf("没有找到带 http.followRedirects=false 的 ls-remote 调用: %+v", rec.snapshot())
+	}
+}
+
+// listingFetcher is a Fetcher that also lists refs, recording what the service
+// handed it.
+type listingFetcher struct {
+	inputs []FetchInput
+	refs   []RemoteRef
+}
+
+func (f *listingFetcher) Resolve(context.Context, FetchInput) (string, error) {
+	return "", errors.New("listingFetcher: Resolve 不应被调用")
+}
+
+func (f *listingFetcher) Bundle(context.Context, FetchInput, string) (Bundle, error) {
+	return Bundle{}, errors.New("listingFetcher: Bundle 不应被调用")
+}
+
+func (f *listingFetcher) ListRefs(_ context.Context, in FetchInput) ([]RemoteRef, error) {
+	f.inputs = append(f.inputs, in)
+	return f.refs, nil
+}
+
+// TestServiceListRemoteRefs covers the service wrapper: a disabled service
+// refuses with ErrUnavailable, a bad source or credential reference fails
+// before anything is listed and keeps its *SourceValidationError, a fetcher
+// that cannot list refs is refused, and the listing path reaches a real local
+// repository through the default fetcher.
+func TestServiceListRemoteRefs(t *testing.T) {
+	git := testGit(t)
+	ctx := context.Background()
+
+	disabledStore := newRunnerFixture(t)
+	disabled := New(Options{Store: disabledStore.store})
+	if _, _, err := disabled.ListRemoteRefs(ctx, "https://git.example.test/org/app.git", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("disabled service err = %v, want ErrUnavailable", err)
+	}
+
+	f := newRunnerFixture(t)
+	repo := filepath.Join(f.conn.dir, SourcesDir, "app")
+	if err := os.MkdirAll(filepath.Dir(repo), 0o700); err != nil {
+		t.Fatalf("创建 sources 目录: %v", err)
+	}
+	first := initRepo(t, git, repo)
+	second := commitFile(t, git, repo, "app.txt", "second commit\n", "second")
+	gitAt(t, git, repo, "branch", "topic", first)
+	gitAt(t, git, repo, "tag", "v0.1.0", first)
+	gitAt(t, git, repo, "tag", "-a", "v0.2.0", "-m", "release 0.2.0", second)
+
+	svc := New(Options{
+		Store:     f.store,
+		Connector: f.conn,
+		WorkRoot:  filepath.Join(f.dir, "work"),
+	})
+	t.Cleanup(svc.Close)
+
+	cleaned, refs, err := svc.ListRemoteRefs(ctx, "  "+repo+"  ", "  ")
+	if err != nil {
+		t.Fatalf("ListRemoteRefs: %v", err)
+	}
+	if cleaned != repo {
+		t.Fatalf("cleaned remote = %q, want %q", cleaned, repo)
+	}
+	want := []RemoteRef{
+		{Name: "main", Kind: "branch", OID: second},
+		{Name: "topic", Kind: "branch", OID: first},
+		{Name: "v0.1.0", Kind: "tag", OID: first},
+		{Name: "v0.2.0", Kind: "tag", OID: second},
+	}
+	if got := refsKey(refs); got != refsKey(want) {
+		t.Fatalf("refs = %s\nwant    %s", got, refsKey(want))
+	}
+
+	// A malformed source is a validation error on remote, before any listing.
+	if _, _, err := svc.ListRemoteRefs(ctx, "ext::sh -c evil", ""); err == nil {
+		t.Fatal("非法来源不该成功")
+	} else {
+		var validation *SourceValidationError
+		if !errors.As(err, &validation) || validation.Field != "remote" {
+			t.Fatalf("bad remote err = %v, want *SourceValidationError on remote", err)
+		}
+	}
+	// A credential reference that names no token file is refused on
+	// credential_ref, and also as a validation error.
+	if _, _, err := svc.ListRemoteRefs(ctx, "https://git.example.test/org/app.git", "missing_token"); err == nil {
+		t.Fatal("不存在的凭据引用不该成功")
+	} else {
+		var validation *SourceValidationError
+		if !errors.As(err, &validation) || validation.Field != "credential_ref" {
+			t.Fatalf("bad credential err = %v, want *SourceValidationError on credential_ref", err)
+		}
+	}
+
+	// A fetcher without the optional half is refused by name, not silently
+	// treated as an empty remote.
+	stuck := New(Options{Store: f.store, Connector: f.conn, Git: &stubFetcher{dir: f.dir, resolveOID: fxCommit}, WorkRoot: filepath.Join(f.dir, "work2")})
+	t.Cleanup(stuck.Close)
+	if _, _, err := stuck.ListRemoteRefs(ctx, repo, ""); !errors.Is(err, GitError) {
+		t.Fatalf("stub fetcher err = %v, want GitError", err)
+	}
+
+	// The service hands the lister the cleaned remote and the trimmed
+	// credential reference — the same normalisation a distribution uses.
+	lister := &listingFetcher{
+		refs: []RemoteRef{{Name: "main", Kind: "branch", OID: fxCommit}},
+	}
+	withLister := New(Options{Store: f.store, Connector: f.conn, Git: lister, WorkRoot: filepath.Join(f.dir, "work3")})
+	t.Cleanup(withLister.Close)
+	gotCleaned, gotRefs, err := withLister.ListRemoteRefs(ctx, "  "+repo+"  ", "")
+	if err != nil {
+		t.Fatalf("listing fetcher: %v", err)
+	}
+	if gotCleaned != repo || refsKey(gotRefs) != "branch:main:"+fxCommit {
+		t.Fatalf("cleaned=%q refs=%s", gotCleaned, refsKey(gotRefs))
+	}
+	if len(lister.inputs) != 1 || lister.inputs[0].Remote != repo || lister.inputs[0].CredentialRef != "" {
+		t.Fatalf("lister inputs = %+v", lister.inputs)
+	}
+}
+
+// TestServiceListRemoteRefsPlaintextHTTP lists refs over a real plaintext HTTP
+// smart server through the service: the operator's allow list rejects an
+// unlisted host:port on the remote field before anything is dialled, the
+// default fetcher inherits the same list for the listing itself, and a wrong
+// token fails without leaking the credential.
+func TestServiceListRemoteRefsPlaintextHTTP(t *testing.T) {
+	git := testGit(t)
+	ctx := context.Background()
+	f := newRunnerFixture(t)
+
+	src := filepath.Join(t.TempDir(), "src")
+	head := initRepo(t, git, src)
+	second := commitFile(t, git, src, "app.txt", "second commit\n", "second")
+	gitAt(t, git, src, "branch", "topic", head)
+	gitAt(t, git, src, "tag", "v0.1.0", head)
+	gitAt(t, git, src, "tag", "-a", "v0.2.0", "-m", "release 0.2.0", second)
+	bare := filepath.Join(t.TempDir(), "repo.git")
+	gitAt(t, git, t.TempDir(), "clone", "--bare", "--quiet", src, bare)
+
+	const username = "luwu-bot"
+	const token = "plain-http-token-value"
+	writeManagedToken(t, f.conn.dir, "github_ro", username, token, 0o600)
+
+	handler := &smartHTTPGit{git: git, repo: bare, env: testGitEnv(t), username: username, password: token}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	allow, err := ParseHTTPAllowHosts([]string{hostPort})
+	if err != nil {
+		t.Fatalf("ParseHTTPAllowHosts: %v", err)
+	}
+	remote := srv.URL + "/repo.git"
+
+	// Without the allow list the source is refused at validation time.
+	denied := New(Options{Store: f.store, Connector: f.conn, WorkRoot: filepath.Join(f.dir, "work-denied")})
+	t.Cleanup(denied.Close)
+	_, _, err = denied.ListRemoteRefs(ctx, remote, "github_ro")
+	if err == nil {
+		t.Fatal("未放行的明文 HTTP 不该成功")
+	}
+	var validation *SourceValidationError
+	if !errors.As(err, &validation) || validation.Field != "remote" {
+		t.Fatalf("no allow list err = %v, want *SourceValidationError on remote", err)
+	}
+	if hits, rejected := handler.counters(); hits != 0 || rejected != 0 {
+		t.Fatalf("未放行的明文 HTTP 仍触达服务器: hits=%d denied=%d", hits, rejected)
+	}
+
+	allowed := New(Options{
+		Store:             f.store,
+		Connector:         f.conn,
+		WorkRoot:          filepath.Join(f.dir, "work-http"),
+		GitHTTPAllowHosts: allow,
+	})
+	t.Cleanup(allowed.Close)
+
+	// A credential reference naming no token file is refused on credential_ref
+	// before anything is dialled.
+	if _, _, err := allowed.ListRemoteRefs(ctx, remote, "missing_token"); !errors.As(err, &validation) || validation.Field != "credential_ref" {
+		t.Fatalf("missing token err = %v, want *SourceValidationError on credential_ref", err)
+	}
+
+	cleaned, refs, err := allowed.ListRemoteRefs(ctx, remote, "github_ro")
+	if err != nil {
+		t.Fatalf("ListRemoteRefs: %v", err)
+	}
+	if cleaned != remote {
+		t.Fatalf("cleaned = %q, want %q", cleaned, remote)
+	}
+	want := []RemoteRef{
+		{Name: "main", Kind: "branch", OID: second},
+		{Name: "topic", Kind: "branch", OID: head},
+		{Name: "v0.1.0", Kind: "tag", OID: head},
+		{Name: "v0.2.0", Kind: "tag", OID: second},
+	}
+	if got := refsKey(refs); got != refsKey(want) {
+		t.Fatalf("refs = %s\nwant    %s", got, refsKey(want))
+	}
+	if hits, _ := handler.counters(); hits == 0 {
+		t.Fatal("放行的明文 HTTP 没有触达服务器")
+	}
+
+	writeManagedToken(t, f.conn.dir, "wrong_ro", username, "wrong-token-value", 0o600)
+	if _, _, err := allowed.ListRemoteRefs(ctx, remote, "wrong_ro"); err == nil {
+		t.Fatal("错误令牌不该成功")
+	} else {
+		mustNotContain(t, err.Error(), "wrong-token-value", username, token)
+	}
+}
+
+// TestParseSSHHostPort covers the host/port extraction used to record which SSH
+// host a trust decision is about: SSH URLs and scp-like forms yield host and
+// port (22 when omitted), everything that is not SSH is not one.
+func TestParseSSHHostPort(t *testing.T) {
+	cases := []struct {
+		remote string
+		host   string
+		port   int
+		ok     bool
+	}{
+		{"git@github.com:org/repo.git", "github.com", 22, true},
+		{"ssh://git@gitlab.corp.com:2222/org/repo.git", "gitlab.corp.com", 2222, true},
+		{"ssh://git@github.com/org/repo.git", "github.com", 22, true},
+		{"ssh://git@[::1]:2200/org/repo.git", "::1", 2200, true},
+		{"ssh://[2001:db8::1]/org/repo.git", "2001:db8::1", 22, true},
+		{" https://github.com/org/repo.git ", "", 0, false},
+		{"https://github.com/org/repo.git", "", 0, false},
+		{"http://git.internal:8080/org/app.git", "", 0, false},
+		{"https://git.example.test/org/app.git", "", 0, false},
+		{"/srv/luwu/sources/app", "", 0, false},
+		{"", "", 0, false},
+		{"   ", "", 0, false},
+		{"not a remote", "", 0, false},
+		{"ext::sh -c evil", "", 0, false},
+		{"ssh://git:secret@github.com/org/repo.git", "", 0, false},
+		{"ssh://git@github.com:0/org/repo.git", "", 0, false},
+		{"ssh://git@github.com:70000/org/repo.git", "", 0, false},
+		{"git@host:", "", 0, false},
+	}
+	for _, c := range cases {
+		host, port, ok := ParseSSHHostPort(c.remote)
+		if host != c.host || port != c.port || ok != c.ok {
+			t.Errorf("ParseSSHHostPort(%q) = (%q, %d, %v), want (%q, %d, %v)",
+				c.remote, host, port, ok, c.host, c.port, c.ok)
+		}
+	}
+}
