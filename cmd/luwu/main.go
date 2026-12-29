@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -97,6 +98,7 @@ func usage(w io.Writer) {
 
   luwu serve   --data-dir DIR [--listen 127.0.0.1:7777] [--allow-origin URL ...]
                [--runtime-config FILE] [--managed-nodes-dir DIR]
+               [--disable-managed-nodes]
                [--git-http-allow-host host:port ...]
                [--session-ttl 720h] [--idle-ttl 168h]
   luwu backup  --data-dir DIR --out DIR
@@ -138,7 +140,8 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	runtimeConfig := fs.String("runtime-config", "",
 		"节点运行时配置（JSON）；不给出时不连接任何节点")
 	managedDir := fs.String("managed-nodes-dir", "",
-		"托管节点目录（凭据、受管 known_hosts、暂存离线包）；显式给出才启用托管连接")
+		"托管节点目录（钥匙串、令牌、受管 known_hosts、暂存离线包）；默认 <data-dir>/managed")
+	disableManaged := fs.Bool("disable-managed-nodes", false, "禁用受管节点连接与托管钥匙串")
 	defaultSessionTTL, err := durationFromEnv("LUWU_SESSION_TTL", 720*time.Hour)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -163,6 +166,10 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	}
 	if *dataDir == "" {
 		fmt.Fprintln(stderr, "--data-dir 必填")
+		return 2
+	}
+	if *disableManaged && *managedDir != "" {
+		fmt.Fprintln(stderr, "--disable-managed-nodes 与 --managed-nodes-dir 不能同时指定：前者禁用受管节点，后者要启用")
 		return 2
 	}
 	allowHosts, err := provision.ParseHTTPAllowHosts(httpAllowHosts.values)
@@ -210,14 +217,25 @@ func serve(args []string, stdout, stderr io.Writer) int {
 		}
 		staticCfg = cfg
 	}
-	// The managed directory is the opt in for the service connecting to nodes
-	// it registered itself. Without it nothing managed exists: no registry, no
-	// credential, no host key pin and no staged package is read at all.
+	// Managed nodes are on by default: the managed directory is the operator's
+	// to name or <data-dir>/managed, and on start the keyring and the git host
+	// keys are made ready in it. --disable-managed-nodes turns all of it off:
+	// no registry, no credential, no host key pin and no staged package is read
+	// at all.
 	var managed *managedssh.Manager
-	if *managedDir != "" {
-		mgr, err := managedssh.New(*managedDir)
+	if !*disableManaged {
+		effectiveManagedDir := *managedDir
+		if effectiveManagedDir == "" {
+			effectiveManagedDir = filepath.Join(*dataDir, "managed")
+		}
+		mgr, err := managedssh.New(effectiveManagedDir)
 		if err != nil {
 			fmt.Fprintf(stderr, "托管节点目录不可用：%v\n", err)
+			return 1
+		}
+		if err := managedssh.BootstrapDir(mgr.Dir()); err != nil {
+			_ = mgr.Close()
+			fmt.Fprintf(stderr, "托管钥匙串初始化失败：%v\n", err)
 			return 1
 		}
 		managed = mgr
