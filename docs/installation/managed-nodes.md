@@ -33,7 +33,7 @@
 节点工具直接用同版本发布产物里的独立归档，不用自己装 Go：`luwu-node-<版本>-linux-amd64.tar.gz` 与 `luwu-node-<版本>-linux-arm64.tar.gz` 各对应一个节点架构。归档里只有两件平铺的文件：可执行的 `luwu-node` 与 `LICENSE`。在空目录里解开，把 `luwu-node` 放进对应架构的 `packages/` 目录，再写入它的摘要。
 
 ```sh
-ver=0.2.1
+ver=0.2.2
 arch=amd64                      # arm64 节点换成 arm64，目录名与归档名同时换
 tar -tzf "luwu-node-$ver-linux-$arch.tar.gz"   # 先看一眼成员，应当只有 luwu-node 与 LICENSE
 mkdir -p unpack && tar -xzf "luwu-node-$ver-linux-$arch.tar.gz" -C unpack

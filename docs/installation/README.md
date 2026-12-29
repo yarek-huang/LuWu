@@ -4,7 +4,7 @@
 
 ## 离线阅读
 
-若外层 ZIP 中有 `luwu-guide-0.2.1.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.2.1.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转；交互流程泳道图是 HTML 页面，用浏览器打开 `docs/usage/interaction-swimlane.html`（无外链，离线可用）。旧构建没有手册时可直接阅读仓库在线版。
+若外层 ZIP 中有 `luwu-guide-0.2.2.tar.gz`，在空目录中运行 `tar -xzf luwu-guide-0.2.2.tar.gz`，用 Markdown 阅读器打开 `docs/installation/README.md`。请保留整个 `docs` 目录，便于跳转；交互流程泳道图是 HTML 页面，用浏览器打开 `docs/usage/interaction-swimlane.html`（无外链，离线可用）。旧构建没有手册时可直接阅读仓库在线版。
 
 ## 选包
 
@@ -12,18 +12,18 @@
 
 | 主机 | 平台包 | 其中的控制服务 | 桌面端任选一种 |
 | --- | --- | --- | --- |
-| Ubuntu 等 Linux，Intel / AMD 64 位 | `luwu-linux-x64` | `luwu-0.2.1-linux-amd64.tar.gz` | AppImage、DEB |
-| Linux，ARM64 | `luwu-linux-arm64` | `luwu-0.2.1-linux-arm64.tar.gz` | AppImage、DEB |
-| Ubuntu 等 Linux，用 Docker 运行 | `docker-luwu-0.2.1` | 镜像归档 `luwu-0.2.1-docker-amd64.tar.gz`、`luwu-0.2.1-docker-arm64.tar.gz` | 同上，客户端不变 |
-| Mac，Apple 芯片 | `luwu-mac-arm64` | `luwu-0.2.1-darwin-arm64.tar.gz` | DMG、ZIP |
-| Mac，Intel | `luwu-mac-x64` | `luwu-0.2.1-darwin-amd64.tar.gz` | DMG、ZIP |
-| Windows，x64 | `luwu-win-x64` | `luwu-0.2.1-windows-amd64.zip` | EXE、ZIP |
+| Ubuntu 等 Linux，Intel / AMD 64 位 | `luwu-linux-x64` | `luwu-0.2.2-linux-amd64.tar.gz` | AppImage、DEB |
+| Linux，ARM64 | `luwu-linux-arm64` | `luwu-0.2.2-linux-arm64.tar.gz` | AppImage、DEB |
+| Ubuntu 等 Linux，用 Docker 运行 | `docker-luwu-0.2.2` | 镜像归档 `luwu-0.2.2-docker-amd64.tar.gz`、`luwu-0.2.2-docker-arm64.tar.gz` | 同上，客户端不变 |
+| Mac，Apple 芯片 | `luwu-mac-arm64` | `luwu-0.2.2-darwin-arm64.tar.gz` | DMG、ZIP |
+| Mac，Intel | `luwu-mac-x64` | `luwu-0.2.2-darwin-amd64.tar.gz` | DMG、ZIP |
+| Windows，x64 | `luwu-win-x64` | `luwu-0.2.2-windows-amd64.zip` | EXE、ZIP |
 
-文件名以 0.2.1 举例，其他版本换成实际版本号。`amd64` 与 `x64` 指同一架构。**只装一套控制服务**。在服务器上不需要安装桌面端，客户端机器也不需要再开一套服务。需要一次下载全部平台及 `SHA256SUMS` 时选同次运行的 `luwu-0.2.1-bundle`。校验和能发现文件损坏，不能代替开发者签名。
+文件名以 0.2.2 举例，其他版本换成实际版本号。`amd64` 与 `x64` 指同一架构。**只装一套控制服务**。在服务器上不需要安装桌面端，客户端机器也不需要再开一套服务。需要一次下载全部平台及 `SHA256SUMS` 时选同次运行的 `luwu-0.2.2-bundle`。校验和能发现文件损坏，不能代替开发者签名。
 
-托管节点还要给节点准备节点工具，不用自己装 Go：Linux amd64 与 arm64 的平台包里另有 `luwu-node-0.2.1-linux-amd64.tar.gz` 与 `luwu-node-0.2.1-linux-arm64.tar.gz`。归档里只有两件平铺的文件——带可执行位的 `luwu-node` 与 `LICENSE`，与同架构节点的 `packages/linux-<架构>/` 一一对应，具体放法见 [SSH 接入托管节点](managed-nodes.md)。它与控制服务包 `luwu-0.2.1-linux-<架构>.tar.gz` 不是同一个东西，别混用。
+托管节点还要给节点准备节点工具，不用自己装 Go：Linux amd64 与 arm64 的平台包里另有 `luwu-node-0.2.2-linux-amd64.tar.gz` 与 `luwu-node-0.2.2-linux-arm64.tar.gz`。归档里只有两件平铺的文件——带可执行位的 `luwu-node` 与 `LICENSE`，与同架构节点的 `packages/linux-<架构>/` 一一对应，具体放法见 [SSH 接入托管节点](managed-nodes.md)。它与控制服务包 `luwu-0.2.2-linux-<架构>.tar.gz` 不是同一个东西，别混用。
 
-用 Docker 运行是另一条路，只在 Linux 上成立（服务只监听回环，compose 走宿主网络）：见 [Docker 部署](docker.md)。那条路是离线优先的，`docker-luwu-0.2.1` 里带镜像归档、`compose.yaml`、`DOCKER-SHA256SUMS` 与本手册的 `docker.md`。
+用 Docker 运行是另一条路，只在 Linux 上成立（服务只监听回环，compose 走宿主网络）：见 [Docker 部署](docker.md)。那条路是离线优先的，`docker-luwu-0.2.2` 里带镜像归档、`compose.yaml`、`DOCKER-SHA256SUMS` 与本手册的 `docker.md`。
 
 ## Ubuntu 服务器与 Mac 客户端示例
 
