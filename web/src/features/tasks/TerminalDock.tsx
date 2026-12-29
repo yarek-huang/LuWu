@@ -16,13 +16,73 @@
 // 待处理阻塞可以就地处理：标记已读（已读不解除阻塞）与解除阻塞（BlockResolveDialog，
 // 填写原因后调用 resolveBlock 并重读本会话），解除后通知外壳刷新收件箱角标。
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 
 import type { BlockView, FactHistoryRecord, LuWuClient, TerminalSessionView } from "../../api/client";
 import { TerminalPane } from "../../terminal/TerminalPane";
-import { FactsBlock, statusText } from "../facts/FactsSummary";
+import { useBusinessEvents } from "../events/eventBus";
+import { FactsBlock, statusText, tickOf } from "../facts/FactsSummary";
 import { BlockResolveDialog, describeError, formatTime, useAction } from "../ui/controls";
 import { IconArrowsIn, IconArrowsOut, IconDockBottom, IconDockRight, IconMinimize } from "../ui/icons";
+
+// 分屏比例与底部停靠高度的范围与持久化键；localStorage 读写全包 try/catch，
+// 存不了就只在本次会话生效。
+const RIGHT_PCT_KEY = "luwu.dock.rightPct";
+const RIGHT_PCT_MIN = 32;
+const RIGHT_PCT_MAX = 65;
+const RIGHT_PCT_DEFAULT = 46;
+const RIGHT_PCT_STEP = 2;
+const BOTTOM_PX_KEY = "luwu.dock.bottomPx";
+const BOTTOM_PX_MIN = 240;
+const BOTTOM_PX_MAX = 680;
+const BOTTOM_PX_DEFAULT = 380;
+const BOTTOM_PX_STEP = 24;
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    if (typeof localStorage === "undefined") return fallback;
+    const raw = localStorage.getItem(key);
+    if (raw === null) return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return fallback;
+    return clampNumber(parsed, min, max);
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStoredNumber(key: string, value: number): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, String(value));
+  } catch {
+    // 存不了（隐私模式 / 配额满）就只在本次会话生效，不报错。
+  }
+}
+
+/** processTick 取进程状态的方刻度；读数缺失时按未上报处理，不猜。 */
+function processTick(item: TerminalSessionView): string {
+  const fact = item.facts?.process;
+  if (!fact) return "pending";
+  try {
+    return tickOf("process", fact);
+  } catch {
+    return "pending";
+  }
+}
 
 export type DockMode = "bottom" | "right" | "minimized" | "focus";
 
@@ -70,7 +130,17 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
   // 每次读取带一个序号：换了任务或会话之后，晚到的旧响应不许再写回来。
   const loadRef = useRef(0);
   const dockRef = useRef<HTMLElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const blockAction = useAction();
+  // 分屏比例（右列宽 %）与底部停靠高度（px）：写入 localStorage，受限时静默降级。
+  const [rightPct, setRightPct] = useState<number>(() =>
+    readStoredNumber(RIGHT_PCT_KEY, RIGHT_PCT_DEFAULT, RIGHT_PCT_MIN, RIGHT_PCT_MAX),
+  );
+  const [bottomPx, setBottomPx] = useState<number>(() =>
+    readStoredNumber(BOTTOM_PX_KEY, BOTTOM_PX_DEFAULT, BOTTOM_PX_MIN, BOTTOM_PX_MAX),
+  );
+  // 尺寸提交（拖拽结束 / 键盘步进）后递增：只让 xterm 重新 fit，绝不重挂面板。
+  const [refitKey, setRefitKey] = useState(0);
 
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
@@ -191,6 +261,17 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
     [client, taskId],
   );
 
+  // 会话的当前 id 走 ref：业务事件到达时读到的是「此刻」激活的会话，不是订阅时抓到的。
+  const activeSessionRef = useRef<string | null>(null);
+  activeSessionRef.current = session?.session_id ?? null;
+
+  // 业务事件驱动：事实 / 阻塞 / 终端 / 运行有变化时静默重读当前会话（不重建终端连接、
+  // 不翻 loading 文案、不改停靠形态，也不绕过 reloadActive 里的绑定核对）。
+  useBusinessEvents(() => {
+    const active = activeSessionRef.current;
+    if (active) void reloadActive(active);
+  }, ["fact.", "block.", "terminal.", "run."]);
+
   // 专注全屏下 Escape 退出——但只在只读时：可写（.terminal--writable）时 ESC
   // 属于终端程序（vim / claude / codex 都用它），界面绝不截走。
   useEffect(() => {
@@ -206,6 +287,116 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [mode, session]);
+
+  // ------------------------------------------------------ 可拖拽分隔条（比例）
+
+  /** 拖拽右侧分屏宽度：pointermove 实时改比例，pointerup 才提交并触发 xterm 适配。 */
+  const onPointerDownRight = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      const rect = wrapRef.current?.getBoundingClientRect();
+      const size = rect && rect.width > 0 ? rect.width : 1000;
+      const startX = event.clientX;
+      const startPct = rightPct;
+      let latest = startPct;
+      const move = (ev: PointerEvent) => {
+        latest = clampNumber(startPct + ((startX - ev.clientX) / size) * 100, RIGHT_PCT_MIN, RIGHT_PCT_MAX);
+        setRightPct(latest);
+      };
+      const up = () => {
+        if (typeof window !== "undefined") {
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", up);
+        }
+        writeStoredNumber(RIGHT_PCT_KEY, latest);
+        setRefitKey((n) => n + 1);
+      };
+      if (typeof window !== "undefined") {
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", up);
+      }
+    },
+    [rightPct],
+  );
+
+  /** 拖拽底部停靠高度：向上拖变高，向下拖变矮，240–680px。 */
+  const onPointerDownBottom = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      const startY = event.clientY;
+      const startPx = bottomPx;
+      let latest = startPx;
+      const move = (ev: PointerEvent) => {
+        latest = clampNumber(startPx + (startY - ev.clientY), BOTTOM_PX_MIN, BOTTOM_PX_MAX);
+        setBottomPx(latest);
+      };
+      const up = () => {
+        if (typeof window !== "undefined") {
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", up);
+        }
+        writeStoredNumber(BOTTOM_PX_KEY, latest);
+        setRefitKey((n) => n + 1);
+      };
+      if (typeof window !== "undefined") {
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", up);
+      }
+    },
+    [bottomPx],
+  );
+
+  const commitRightPct = useCallback((next: number) => {
+    const clamped = clampNumber(next, RIGHT_PCT_MIN, RIGHT_PCT_MAX);
+    setRightPct(clamped);
+    writeStoredNumber(RIGHT_PCT_KEY, clamped);
+    setRefitKey((n) => n + 1);
+  }, []);
+
+  const commitBottomPx = useCallback((next: number) => {
+    const clamped = clampNumber(next, BOTTOM_PX_MIN, BOTTOM_PX_MAX);
+    setBottomPx(clamped);
+    writeStoredNumber(BOTTOM_PX_KEY, clamped);
+    setRefitKey((n) => n + 1);
+  }, []);
+
+  const onKeyDownRight = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        commitRightPct(rightPct + RIGHT_PCT_STEP);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        commitRightPct(rightPct - RIGHT_PCT_STEP);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        commitRightPct(RIGHT_PCT_MIN);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        commitRightPct(RIGHT_PCT_MAX);
+      }
+    },
+    [commitRightPct, rightPct],
+  );
+
+  const onKeyDownBottom = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        commitBottomPx(bottomPx + BOTTOM_PX_STEP);
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        commitBottomPx(bottomPx - BOTTOM_PX_STEP);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        commitBottomPx(BOTTOM_PX_MIN);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        commitBottomPx(BOTTOM_PX_MAX);
+      }
+    },
+    [bottomPx, commitBottomPx],
+  );
 
   const minimized = mode === "minimized";
   const focused = mode === "focus";
@@ -225,17 +416,57 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
     .filter(Boolean)
     .join(" ");
 
+  // 右侧分屏用百分比列宽，底部停靠用像素高度；折叠与专注全屏不显示拖拽条。
+  const wrapperStyle: CSSProperties | undefined =
+    session && mode === "right"
+      ? { gridTemplateColumns: `minmax(0, 1fr) 10px minmax(0, ${rightPct}%)` }
+      : undefined;
+  const dockStyle: CSSProperties | undefined =
+    session && mode === "bottom" ? { height: bottomPx } : undefined;
+
   return (
     <div
+      ref={wrapRef}
       className={`workbench-with-dock${mode === "right" ? " workbench-with-dock--right" : ""}`}
       data-dock-mode={mode}
+      style={wrapperStyle}
     >
       <div className="workbench-with-dock__main" style={{ minWidth: 0 }}>
         {children}
       </div>
 
+      {session && mode === "right" && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整终端宽度"
+          aria-valuemin={RIGHT_PCT_MIN}
+          aria-valuemax={RIGHT_PCT_MAX}
+          aria-valuenow={rightPct}
+          tabIndex={0}
+          className="dock-gutter dock-gutter--vertical"
+          onPointerDown={onPointerDownRight}
+          onKeyDown={onKeyDownRight}
+        />
+      )}
+
+      {session && mode === "bottom" && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="调整终端高度"
+          aria-valuemin={BOTTOM_PX_MIN}
+          aria-valuemax={BOTTOM_PX_MAX}
+          aria-valuenow={bottomPx}
+          tabIndex={0}
+          className="dock-gutter dock-gutter--horizontal"
+          onPointerDown={onPointerDownBottom}
+          onKeyDown={onKeyDownBottom}
+        />
+      )}
+
       {session ? (
-        <aside ref={dockRef} className={dockClass} aria-label="常驻终端停靠栏">
+        <aside ref={dockRef} className={dockClass} aria-label="常驻终端停靠栏" style={dockStyle}>
           <div className="terminal-dock__toolbar" role="group" aria-label="终端停靠位置">
             {DOCK_MODES.map((item) => {
               const active = mode === item.key;
@@ -278,6 +509,10 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
                     aria-pressed={active}
                     onClick={() => void switchSession(item.session_id)}
                   >
+                    <span
+                      className={`tick tick--${processTick(item)}`}
+                      aria-hidden="true"
+                    />
                     <span>{item.display_name}</span>
                     {item.pending_blocks > 0 && (
                       <span
@@ -301,6 +536,7 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
             displayName={session.display_name}
             control={session.control}
             automaticInput={false}
+            refitKey={refitKey}
           />
 
           <div

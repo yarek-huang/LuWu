@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { LuWuClient, ProjectView, TaskView } from "../../api/client";
+import type { InboxItem, LuWuClient, ProjectView, TaskView } from "../../api/client";
 import {
   Alert,
   CheckField,
@@ -57,11 +57,60 @@ const STATE_FILTERS: { value: string; label: string }[] = [
   { value: "cancelled", label: "已取消" },
 ];
 
+type SituationFilter = "" | "blocked" | "running" | "review";
+
+const SITUATION_FILTERS: { value: SituationFilter; label: string }[] = [
+  { value: "", label: "全部" },
+  { value: "blocked", label: "有阻塞" },
+  { value: "running", label: "执行中" },
+  { value: "review", label: "待复核" },
+];
+
+/** 必需分工里还有未复核（review_state !== "passed"）的，就算待复核。 */
+function needsReview(task: TaskView): boolean {
+  return task.assignments.some((item) => item.required && (item.review_state ?? "none") !== "passed");
+}
+
+/** SituationBadges 在服务端状态徽标旁并列显示真实正交的执行态势。 */
+function SituationBadges(props: { task: TaskView; pendingBlocks: number }): JSX.Element {
+  const { task, pendingBlocks } = props;
+  const activeRuns = typeof task.active_run_count === "number" ? task.active_run_count : 0;
+  const totalAssignments = task.assignments.length;
+  const passedAssignments = task.assignments.filter((item) => item.review_state === "passed").length;
+  const requiredItems = task.acceptance_items.filter((item) => item.required).length;
+  return (
+    <>
+      {activeRuns > 0 && (
+        <span className="badge badge--situation" title={`活跃执行 ${activeRuns} 个`}>
+          <span className="tick tick--ok" aria-hidden="true" />
+          <span>{`${activeRuns} 执行中`}</span>
+        </span>
+      )}
+      {totalAssignments > 0 && (
+        <span className="badge badge--situation" title="已通过复核的分工数 / 分工总数">
+          <span>{`分工 ${passedAssignments}/${totalAssignments} 已过`}</span>
+        </span>
+      )}
+      <span className="badge badge--situation" title="任务里的必需验收项数">
+        <span>{`必需验收 ${requiredItems} 项`}</span>
+      </span>
+      {pendingBlocks > 0 && (
+        <span className="badge badge--danger badge--situation" title={`关联的待解阻塞 ${pendingBlocks} 条`}>
+          <span>{`${pendingBlocks} 待解阻塞`}</span>
+        </span>
+      )}
+    </>
+  );
+}
+
 export function TasksPage(props: TasksPageProps): JSX.Element {
   const { client } = props;
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [projectId, setProjectId] = useState(props.initialProjectId ?? "");
   const [stateFilter, setStateFilter] = useState("");
+  const [situationFilter, setSituationFilter] = useState<SituationFilter>("");
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [tasks, setTasks] = useState<TaskView[] | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -129,6 +178,19 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       if (ticket !== loadRef.current) return;
       setTasks(list);
       setLoadError(null);
+      // 待解阻塞数：按收件箱快照里的 session.task_id 精确关联到任务；读不到就不显示
+      // 阻塞徽标，也绝不把未绑定会话的阻塞猜到任何任务上。
+      if (typeof client.inbox === "function") {
+        let items: InboxItem[] = [];
+        try {
+          const page = await client.inbox();
+          items = Array.isArray(page?.items) ? page.items : [];
+        } catch {
+          items = [];
+        }
+        if (ticket !== loadRef.current) return;
+        setInboxItems(items);
+      }
     } catch (err) {
       if (ticket !== loadRef.current) return;
       setLoadError(describeError(err));
@@ -168,7 +230,26 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     if (!create.busy) setCreateOpen(false);
   }, [create.busy]);
 
-  const visibleTasks = (tasks ?? []).filter((task) => !stateFilter || task.state === stateFilter);
+  /** pendingBlocksFor 只数绑定了该任务、且仍然待处理的阻塞。 */
+  const pendingBlocksFor = (taskId: string): number =>
+    inboxItems.filter((item) => item?.block?.pending === true && item?.session?.task_id === taskId).length;
+
+  const matchesSituation = (task: TaskView): boolean => {
+    switch (situationFilter) {
+      case "blocked":
+        return pendingBlocksFor(task.id) > 0;
+      case "running":
+        return (task.active_run_count ?? 0) > 0;
+      case "review":
+        return needsReview(task);
+      default:
+        return true;
+    }
+  };
+
+  const visibleTasks = (tasks ?? []).filter(
+    (task) => (!stateFilter || task.state === stateFilter) && matchesSituation(task),
+  );
   const hasProjects = projects !== null && projects.length > 0;
 
   return (
@@ -211,6 +292,35 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                 ))}
               </Select>
             </Field>
+            <div
+              className="chip-row"
+              role="group"
+              aria-label="态势筛选"
+              style={{ alignItems: "center", alignSelf: "flex-end" }}
+            >
+              {SITUATION_FILTERS.map((option) => {
+                const active = situationFilter === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={`chip${active ? " chip--active" : ""}`}
+                    aria-pressed={active}
+                    onClick={() => setSituationFilter(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="button button--quiet"
+              aria-expanded={!listCollapsed}
+              onClick={() => setListCollapsed((value) => !value)}
+            >
+              {listCollapsed ? "展开任务列表" : "收起任务列表"}
+            </button>
             <button type="button" className="button button--primary" onClick={openCreate}>
               新建任务
             </button>
@@ -243,76 +353,101 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
       )}
 
       {hasProjects && (
-        <div className="master-detail" style={{ marginTop: 16 }}>
-          <div>
-            {tasks === null && projectId && <p className="label loading-line">正在读取任务……</p>}
+        <div
+          className={`master-detail${listCollapsed ? " master-detail--collapsed" : ""}`}
+          style={{ marginTop: 16 }}
+        >
+          {!listCollapsed && (
+            <div>
+              {tasks === null && projectId && <p className="label loading-line">正在读取任务……</p>}
 
-            {tasks !== null && tasks.length === 0 && projectId && (
-              <div className="empty">
-                <strong>这个项目还没有任务</strong>
-                用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
-                <div className="form-row" style={{ marginTop: 10 }}>
-                  <button type="button" className="button button--primary" onClick={openCreate}>
-                    新建任务
-                  </button>
+              {tasks !== null && tasks.length === 0 && projectId && (
+                <div className="empty">
+                  <strong>这个项目还没有任务</strong>
+                  用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
+                  <div className="form-row" style={{ marginTop: 10 }}>
+                    <button type="button" className="button button--primary" onClick={openCreate}>
+                      新建任务
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {tasks !== null && tasks.length > 0 && visibleTasks.length === 0 && (
-              <p className="label">没有符合状态筛选的任务。</p>
-            )}
+              {tasks !== null && tasks.length > 0 && visibleTasks.length === 0 && (
+                <p className="label">没有符合状态筛选的任务。</p>
+              )}
 
-            {tasks !== null && tasks.length > 0 && visibleTasks.length > 0 && (
-              <ul className="rows master-detail__list" style={{ marginTop: 0 }}>
-                {visibleTasks.map((task) => {
-                  const selected = selectedTaskId === task.id;
-                  return (
-                    <li
-                      className={`row row--stack row--selectable${selected ? " row--selected" : ""}`}
-                      key={task.id}
-                      tabIndex={0}
-                      data-selectable-row="true"
-                      aria-current={selected ? "true" : undefined}
-                      onClick={(ev) => handleSelectableRowClick(ev, () => selectTask(task.id))}
-                      onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectTask(task.id))}
-                    >
-                      <div>
-                        <div className="row__headline">
-                          <span className="row__title">{task.title}</span>
-                          <span className="badge">{taskStateLabel(task.state)}</span>
-                          <span className="label mono">修订 {task.revision}</span>
+              {tasks !== null && tasks.length > 0 && visibleTasks.length > 0 && (
+                <ul className="rows master-detail__list" style={{ marginTop: 0 }}>
+                  {visibleTasks.map((task) => {
+                    const selected = selectedTaskId === task.id;
+                    return (
+                      <li
+                        className={`row row--stack row--selectable${selected ? " row--selected" : ""}`}
+                        key={task.id}
+                        tabIndex={0}
+                        data-selectable-row="true"
+                        aria-current={selected ? "true" : undefined}
+                        onClick={(ev) => handleSelectableRowClick(ev, () => selectTask(task.id))}
+                        onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectTask(task.id))}
+                      >
+                        <div>
+                          <div className="row__headline">
+                            <span className="row__title">{task.title}</span>
+                            <span className="badge">{taskStateLabel(task.state)}</span>
+                            <SituationBadges task={task} pendingBlocks={pendingBlocksFor(task.id)} />
+                            <span className="label mono">修订 {task.revision}</span>
+                          </div>
+                          <p className="label row__goal">{task.goal}</p>
+                          <p className="label mono row__id">{task.id}</p>
                         </div>
-                        <p className="label row__goal">{task.goal}</p>
-                        <p className="label mono row__id">{task.id}</p>
-                      </div>
-                      <div className="row__actions">
-                        <button
-                          type="button"
-                          className="button button--sm"
-                          aria-current={selected ? "true" : undefined}
-                          onClick={() => selectTask(task.id)}
-                        >
-                          管理工作台
-                        </button>
-                        {props.onOpenDetail && (
+                        <div className="row__actions">
                           <button
                             type="button"
-                            className="button button--sm button--quiet"
-                            onClick={() => props.onOpenDetail?.(task.id)}
+                            className="button button--sm"
+                            aria-current={selected ? "true" : undefined}
+                            onClick={() => selectTask(task.id)}
                           >
-                            详情与终端
+                            管理工作台
                           </button>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
+                          {props.onOpenDetail && (
+                            <button
+                              type="button"
+                              className="button button--sm button--quiet"
+                              onClick={() => props.onOpenDetail?.(task.id)}
+                            >
+                              详情与终端
+                            </button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
 
           <div className="master-detail__detail">
+            {listCollapsed && (
+              <div className="dock-quickswitch">
+                <span className="label">快速切换任务</span>
+                <Select
+                  aria-label="快速切换任务"
+                  value={selectedTaskId ?? ""}
+                  onChange={(ev) => {
+                    if (ev.target.value) selectTask(ev.target.value);
+                  }}
+                >
+                  <option value="">选择一个任务</option>
+                  {visibleTasks.map((task) => (
+                    <option key={task.id} value={task.id}>
+                      {task.title}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
             {selectedTaskId ? (
               <TaskWorkbench
                 client={client}

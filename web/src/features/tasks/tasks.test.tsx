@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -9,6 +9,7 @@ import type {
   BotView,
   FactView,
   FactsView,
+  InboxItem,
   LuWuClient,
   NodeView,
   PreflightView,
@@ -18,6 +19,7 @@ import type {
   TaskView,
   TerminalSessionView,
 } from "../../api/client";
+import { EventBusProvider, type EventSocketLike } from "../events/eventBus";
 import { TaskDetailPage } from "./TaskDetailPage";
 import { TasksPage } from "./TasksPage";
 
@@ -1912,5 +1914,543 @@ describe("分工运行与交付持久读模型、编辑与名额释放（#65）"
     // 释放后刷新运行与分工：占用的 getRun 次数从 1 变 2。
     await waitFor(() => expect(getRun).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(assignmentPanel).queryByRole("button", { name: "释放 Bot 名额" })).toBeNull());
+  });
+});
+
+// --------------------------------------------------------------------------- #
+// #70：多维执行态势胶囊、态势筛选、全宽编排、事件驱动与可行动阻塞
+// --------------------------------------------------------------------------- #
+
+const situationFact = (status: string, extra: Partial<FactView> = {}): FactView => ({
+  status,
+  source: "node_observed",
+  stale: false,
+  ...extra,
+});
+
+const situationFacts: FactsView = {
+  connection: situationFact("online"),
+  process: situationFact("running"),
+  agent: situationFact("blocked", { source: "program_report" }),
+  delivery: situationFact("none", { source: "human" }),
+};
+
+function inboxItemOf(blockId: string, taskId?: string, pending = true): InboxItem {
+  return {
+    block: {
+      block_id: blockId,
+      session_id: `ses-${blockId}`,
+      kind: "agent_permission",
+      occurrence: `occ-${blockId}`,
+      detail: "等待权限确认",
+      state: "open",
+      occurrence_no: 1,
+      opened_at: 1,
+      pending,
+    },
+    session: {
+      session_id: `ses-${blockId}`,
+      display_name: `终端 ${blockId}`,
+      node_label: "本机",
+      facts: situationFacts,
+      control: { writable: false, control_epoch: 0 },
+      node_trusted: true,
+      isolated: false,
+      ...(taskId ? { task_id: taskId, run_id: `run-${blockId}`, assignment_id: "asg-1" } : {}),
+    },
+  };
+}
+
+/** FakeEventSocket 是最小的事件流 WebSocket 替身：测试推事件帧进 Provider。 */
+class FakeEventSocket implements EventSocketLike {
+  readyState = 1;
+  closed = false;
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onclose: ((ev: unknown) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+
+  constructor(readonly url: string) {}
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+  }
+
+  push(frame: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+}
+
+function eventBusHarness() {
+  const sockets: FakeEventSocket[] = [];
+  const bus = {
+    eventsTicket: vi.fn(async () => ({ ticket: "tk-1", path: "/api/v1/events/ws" })),
+    eventsAfter: vi.fn(async (after: number) => ({ kinds: [], cursor: after })),
+  };
+  const socketFactory = (url: string) => {
+    const socket = new FakeEventSocket(url);
+    sockets.push(socket);
+    return socket;
+  };
+  return { sockets, bus, socketFactory };
+}
+
+async function flushEvents(): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  });
+}
+
+describe("任务列表的多维执行态势与态势筛选（#70）", () => {
+  it("任务行并列显示真实正交执行态势：执行中、分工复核进度、必需验收项与精确关联的待解阻塞", async () => {
+    const first = task({
+      id: "task-1",
+      title: "任务甲",
+      active_run_count: 2,
+      acceptance_items: [
+        { item_id: "item-1", stable_key: "k1", text: "a", required: true, verification_method: "automated_test" },
+        { item_id: "item-2", stable_key: "k2", text: "b", required: true, verification_method: "manual_test" },
+        { item_id: "item-3", stable_key: "k3", text: "c", required: false, verification_method: "manual_test" },
+      ],
+      assignments: [
+        { id: "asg-1", bot_id: "bot-1", required: true, goal: "一", review_state: "passed", revision: 1 },
+        { id: "asg-2", bot_id: "bot-1", required: true, goal: "二", review_state: "none", revision: 1 },
+      ],
+    });
+    const second = task({
+      id: "task-2",
+      title: "任务乙",
+      active_run_count: 0,
+      acceptance_items: [
+        { item_id: "item-1", stable_key: "k1", text: "x", required: true, verification_method: "automated_test" },
+      ],
+      assignments: [],
+    });
+    const client = makeClient({
+      listTasks: vi.fn(async () => [first, second]),
+      inbox: vi.fn(async () => ({
+        items: [
+          inboxItemOf("blk-1", "task-1", true),
+          inboxItemOf("blk-2", "task-1", false), // 已解除的不算
+          inboxItemOf("blk-3", undefined, true), // 未绑定的会话不猜给任何任务
+        ],
+        cursor: 3,
+      })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("任务甲")).toBeTruthy());
+    const row = screen.getByText("任务甲").closest("li") as HTMLElement;
+    await waitFor(() => expect(within(row).getByText("1 待解阻塞")).toBeTruthy());
+
+    // 服务端状态文案不改，态势徽标并列在其旁。
+    expect(within(row).getByText("草稿")).toBeTruthy();
+    expect(within(row).getByText("2 执行中").closest(".badge")?.querySelector(".tick--ok")).toBeTruthy();
+    expect(within(row).getByText("分工 1/2 已过")).toBeTruthy();
+    expect(within(row).getByText("必需验收 2 项")).toBeTruthy();
+    expect(within(row).getByText("1 待解阻塞").closest(".badge")?.className).toContain("badge--danger");
+
+    // 另一条任务：未绑定会话的阻塞不会被算到它头上；没有分工就不显示复核进度。
+    const other = screen.getByText("任务乙").closest("li") as HTMLElement;
+    expect(within(other).queryByText(/待解阻塞/)).toBeNull();
+    expect(within(other).queryByText(/执行中/)).toBeNull();
+    expect(within(other).queryByText(/分工 /)).toBeNull();
+    expect(within(other).getByText("必需验收 1 项")).toBeTruthy();
+  });
+
+  it("态势筛选芯片与状态筛选可叠加：全部 / 有阻塞 / 执行中 / 待复核", async () => {
+    const blocked = task({
+      id: "task-1",
+      title: "有阻塞任务",
+      active_run_count: 2,
+      assignments: [
+        { id: "asg-1", bot_id: "bot-1", required: true, goal: "g", review_state: "passed", revision: 1 },
+      ],
+    });
+    const waitingReview = task({
+      id: "task-2",
+      title: "待复核任务",
+      active_run_count: 0,
+      assignments: [{ id: "asg-2", bot_id: "bot-1", required: true, goal: "g", review_state: "none", revision: 1 }],
+    });
+    const client = makeClient({
+      listTasks: vi.fn(async () => [blocked, waitingReview]),
+      inbox: vi.fn(async () => ({ items: [inboxItemOf("blk-1", "task-1", true)], cursor: 1 })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("有阻塞任务")).toBeTruthy());
+    await waitFor(() =>
+      expect(within(screen.getByText("有阻塞任务").closest("li") as HTMLElement).getByText("1 待解阻塞")).toBeTruthy(),
+    );
+
+    const group = screen.getByRole("group", { name: "态势筛选" });
+    const chip = (label: string) => within(group).getByRole("button", { name: label });
+    expect(chip("全部").getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(chip("有阻塞"));
+    expect(chip("有阻塞").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("有阻塞任务")).toBeTruthy();
+    expect(screen.queryByText("待复核任务")).toBeNull();
+
+    fireEvent.click(chip("待复核"));
+    expect(screen.queryByText("有阻塞任务")).toBeNull();
+    expect(screen.getByText("待复核任务")).toBeTruthy();
+
+    fireEvent.click(chip("执行中"));
+    expect(screen.getByText("有阻塞任务")).toBeTruthy();
+    expect(screen.queryByText("待复核任务")).toBeNull();
+
+    // 与状态筛选叠加：状态选「已验收」时两条都是草稿，一律不显示。
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "accepted" } });
+    expect(screen.queryByText("有阻塞任务")).toBeNull();
+    expect(screen.getByText("没有符合状态筛选的任务。")).toBeTruthy();
+
+    // 状态回到全部，态势筛选仍然保留。
+    fireEvent.change(screen.getByLabelText("任务状态筛选"), { target: { value: "" } });
+    expect(screen.getByText("有阻塞任务")).toBeTruthy();
+    expect(screen.queryByText("待复核任务")).toBeNull();
+  });
+});
+
+describe("全宽编排模式与验收概览胶囊（#70）", () => {
+  it("收起任务列表切到全宽编排，工作台顶部用「快速切换任务」下拉切换；展开后列表与整行语义原样回来", async () => {
+    const first = task({ id: "task-1", title: "任务甲" });
+    const second = task({ id: "task-2", title: "任务乙", goal: "乙任务的目标" });
+    const getTask = vi.fn(async (id: string) => (id === "task-2" ? second : first));
+    const client = makeClient({ listTasks: vi.fn(async () => [first, second]), getTask });
+    const view = render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("任务甲")).toBeTruthy());
+    const rowA = screen.getByText("任务甲").closest("li") as HTMLElement;
+    fireEvent.click(within(rowA).getByRole("button", { name: "管理工作台" }));
+    await screen.findByLabelText("任务 任务甲");
+
+    const collapse = screen.getByRole("button", { name: "收起任务列表" });
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(collapse);
+
+    expect(view.container.querySelector(".master-detail")?.className).toContain("master-detail--collapsed");
+    // 左侧列表列隐藏。
+    expect(screen.queryByRole("button", { name: "管理工作台" })).toBeNull();
+    const expand = screen.getByRole("button", { name: "展开任务列表" });
+    expect(expand.getAttribute("aria-expanded")).toBe("false");
+
+    // 工作台顶部快速切换器列出全部可见任务，onChange 即切换选中任务。
+    const quick = screen.getByLabelText("快速切换任务") as HTMLSelectElement;
+    expect(Array.from(quick.options).map((option) => option.textContent)).toEqual([
+      "选择一个任务",
+      "任务甲",
+      "任务乙",
+    ]);
+    fireEvent.change(quick, { target: { value: "task-2" } });
+    await waitFor(() => expect(screen.getByText("乙任务的目标")).toBeTruthy());
+    expect(getTask).toHaveBeenLastCalledWith("task-2");
+
+    // 展开：列表列回来，整行选中与按钮语义不变。
+    fireEvent.click(screen.getByRole("button", { name: "展开任务列表" }));
+    expect(view.container.querySelector(".master-detail")?.className).not.toContain("master-detail--collapsed");
+    expect(screen.getAllByRole("button", { name: "管理工作台" })).toHaveLength(2);
+    expect(screen.queryByLabelText("快速切换任务")).toBeNull();
+  });
+
+  it("工作台顶部显示验收项概览胶囊：必需验收 M/K 已满足；读不到验收视图时只显示项数", async () => {
+    const client = makeClient({
+      acceptanceReview: vi.fn(async () =>
+        review({
+          review: {
+            ...review().review,
+            items: [
+              { item_id: "item-1", revision: 1, required: true, satisfied: true, evidence_ids: ["ev-1"] },
+              { item_id: "item-2", revision: 1, required: true, satisfied: false, evidence_ids: [] },
+            ],
+          },
+        }),
+      ),
+      getTask: vi.fn(async () =>
+        task({
+          acceptance_items: [
+            { item_id: "item-1", stable_key: "k1", text: "a", required: true, verification_method: "automated_test" },
+            { item_id: "item-2", stable_key: "k2", text: "b", required: true, verification_method: "manual_test" },
+            { item_id: "item-3", stable_key: "k3", text: "c", required: false, verification_method: "manual_test" },
+          ],
+        }),
+      ),
+    });
+    const view = render(<TasksPage client={client} />);
+    await openWorkbench();
+    expect(await screen.findByText("必需验收 1/2 已满足")).toBeTruthy();
+    view.unmount();
+
+    // 验收视图读不到（抛错）：只显示必需项数，不猜结论。
+    const failing = makeClient({
+      acceptanceReview: vi.fn(async () => {
+        throw new Error("验收视图不可用");
+      }),
+    });
+    render(<TasksPage client={failing} />);
+    const panel = await openWorkbench();
+    expect(await within(panel).findByText("必需验收 1 项")).toBeTruthy();
+  });
+
+  it("工作台把 task / repositories / nodes 透传给验收面板，验收面板不再重复读取", async () => {
+    const nodeView: NodeView = {
+      id: "node-1",
+      workspace_id: "ws-1",
+      display_name: "本机节点",
+      identity_state: "trusted",
+      os: "linux",
+      allowed_root: "/srv",
+      revision: 1,
+      created_at: 1,
+      updated_at: 1,
+      endpoints: [],
+    };
+    const getTask = vi.fn(async () => task());
+    const listRepositories = vi.fn(async () => [
+      { id: "repo-1", project_id: "proj-1", logical_key: "luwu-core", revision: 1, created_at: 1, updated_at: 1 },
+    ]);
+    const listNodes = vi.fn(async () => [nodeView]);
+    const client = makeClient({ getTask, listRepositories, listNodes });
+    render(<TasksPage client={client} />);
+    await openWorkbench();
+    await waitFor(() => expect(listNodes).toHaveBeenCalledTimes(1));
+    const getTaskCalls = getTask.mock.calls.length;
+    const repoCalls = listRepositories.mock.calls.length;
+    const nodeCalls = listNodes.mock.calls.length;
+
+    fireEvent.click(screen.getByRole("button", { name: /人工验收/ }));
+    await screen.findByText("验收条件已满足");
+    // AcceptancePanel 拿到 task / repositories / nodes 后不再自己去读它们。
+    expect(getTask.mock.calls.length).toBe(getTaskCalls);
+    expect(listRepositories.mock.calls.length).toBe(repoCalls);
+    expect(listNodes.mock.calls.length).toBe(nodeCalls);
+  });
+});
+
+describe("实时事件驱动工作台与修订横幅（#70）", () => {
+  it("业务事件到达时静默刷新工作台；编辑中收到事件只出修订横幅、不覆盖草稿", async () => {
+    const getTask = vi.fn(async () => task());
+    const client = makeClient({ updateTask: vi.fn(async () => task()), getTask });
+    const { sockets, bus, socketFactory } = eventBusHarness();
+    render(
+      <EventBusProvider client={bus} socketFactory={socketFactory} pollIntervalMs={60_000}>
+        <TasksPage client={client} />
+      </EventBusProvider>,
+    );
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    await act(async () => {
+      sockets[0]!.push({ type: "ready", cursor: 0 });
+    });
+
+    const before = getTask.mock.calls.length;
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 1, event: { seq: 1, kind: "assignment.updated" } });
+      await flushEvents();
+    });
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThan(before));
+
+    // 打开「编辑任务」抽屉开始输入。
+    fireEvent.click(screen.getByRole("button", { name: "编辑任务" }));
+    const titleInput = screen.getByLabelText("任务标题") as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "我改了一半的标题" } });
+    expect(titleInput.value).toBe("我改了一半的标题");
+    const whileEditing = getTask.mock.calls.length;
+
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 2, event: { seq: 2, kind: "task.updated" } });
+      await flushEvents();
+    });
+    // 只亮横幅，不后台刷新、不覆盖草稿。
+    await waitFor(() => expect(screen.getByText("服务端状态已更新 ·")).toBeTruthy());
+    expect(getTask.mock.calls.length).toBe(whileEditing);
+    expect((screen.getByLabelText("任务标题") as HTMLInputElement).value).toBe("我改了一半的标题");
+
+    // 点击横幅上的按钮才刷新，并收起横幅。
+    fireEvent.click(screen.getByRole("button", { name: "刷新最新状态" }));
+    await waitFor(() => expect(getTask.mock.calls.length).toBeGreaterThan(whileEditing));
+    await waitFor(() => expect(screen.queryByText("服务端状态已更新 ·")).toBeNull());
+  });
+
+  it("分工面板收到 run 事件时静默重读当前运行；编辑抽屉开着时只出横幅不覆盖", async () => {
+    const getRun = vi.fn(async () => run);
+    const client = makeClient({
+      getRun,
+      updateAssignment: vi.fn(async () => assignment()),
+      getAssignment: vi.fn(async () =>
+        assignment({
+          runs: [
+            {
+              run_id: "run-1",
+              attempt_no: 1,
+              active: true,
+              phase: "running",
+              isolated: false,
+              bot_slot_released: false,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ],
+        }),
+      ),
+    });
+    const { sockets, bus, socketFactory } = eventBusHarness();
+    render(
+      <EventBusProvider client={bus} socketFactory={socketFactory} pollIntervalMs={60_000}>
+        <TasksPage client={client} />
+      </EventBusProvider>,
+    );
+    await openWorkbench();
+    await screen.findByLabelText("分工 asg-1");
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    await act(async () => {
+      sockets[0]!.push({ type: "ready", cursor: 0 });
+    });
+    // 运行 ID 从历史尝试里自动带出后，run 事件会静默重读 getRun。
+    const before = getRun.mock.calls.length;
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 1, event: { seq: 1, kind: "run.phase_changed" } });
+      await flushEvents();
+    });
+    await waitFor(() => expect(getRun.mock.calls.length).toBeGreaterThan(before));
+
+    // 打开编辑分工抽屉、改目标；此时再来 run 事件只亮横幅。
+    fireEvent.click(within(screen.getByLabelText("分工 asg-1")).getByRole("button", { name: "编辑分工" }));
+    const goal = screen.getByLabelText("编辑分工目标") as HTMLInputElement;
+    fireEvent.change(goal, { target: { value: "我改了一半的分工目标" } });
+    const whileEditing = getRun.mock.calls.length;
+    await act(async () => {
+      sockets[0]!.push({ type: "event", seq: 2, event: { seq: 2, kind: "run.phase_changed" } });
+      await flushEvents();
+    });
+    await waitFor(() => expect(screen.getAllByText("服务端状态已更新 ·").length).toBeGreaterThan(0));
+    expect(getRun.mock.calls.length).toBe(whileEditing);
+    expect((screen.getByLabelText("编辑分工目标") as HTMLInputElement).value).toBe("我改了一半的分工目标");
+  });
+});
+
+describe("可行动的阻塞项（#70）", () => {
+  it("分工就绪阻塞给出就地修复按钮：节点观测、补绑或确认仓库、启用 Bot；未知码不给动作", async () => {
+    const bot: BotView = {
+      id: "bot-1",
+      project_id: "proj-1",
+      name: "实现 Bot",
+      enabled: false,
+      max_concurrency: 1,
+      revision: 5,
+      created_at: 1,
+      updated_at: 1,
+    };
+    const nodeCheck = vi.fn(async () => ({}));
+    const updateBot = vi.fn(async () => ({ ...bot, enabled: true, revision: 6 }));
+    const updateAssignment = vi.fn(async () => assignment());
+    const assignmentReadiness = vi.fn(async () => ({
+      assignment_id: "asg-1",
+      verdict: "blocked",
+      ready: false,
+      auto_dispatch: false,
+      requires_user_ok: true,
+      note: "就绪只用于提醒；启动必须由用户确认，服务不会自动派发",
+      blockers: [
+        { code: "NODE_IDENTITY_UNVERIFIED", message: "节点身份没有可信观测证据", details: { node_id: "node-1" } },
+        { code: "BINDING_NOT_CONFIRMED", message: "绑定还没有经过人工确认" },
+        { code: "BOT_DISABLED", message: "Bot 已停用", details: { bot_id: "bot-1" } },
+        { code: "SOME_FUTURE_CODE", message: "未来才有的阻塞" },
+      ],
+      prerequisites: [],
+      plan: preflight().plan,
+    }));
+    const client = makeClient({
+      assignmentReadiness,
+      nodeCheck,
+      updateBot,
+      updateAssignment,
+      listBots: vi.fn(async () => [bot]),
+    });
+    render(<TasksPage client={client} />);
+    await openWorkbench();
+    const panel = await screen.findByLabelText("分工 asg-1");
+    fireEvent.click(within(panel).getByRole("button", { name: "查看就绪" }));
+    const blockers = await within(panel).findByLabelText("阻塞项");
+
+    // 未知阻塞码不显示任何动作按钮。
+    const unknown = within(blockers).getByText("SOME_FUTURE_CODE").closest("li") as HTMLElement;
+    expect(within(unknown).queryByRole("button")).toBeNull();
+
+    // 节点身份未确认 → 发起节点观测：probe 后重跑就绪。
+    const nodeRow = within(blockers).getByText("NODE_IDENTITY_UNVERIFIED").closest("li") as HTMLElement;
+    fireEvent.click(within(nodeRow).getByRole("button", { name: "发起节点观测" }));
+    await waitFor(() => expect(nodeCheck).toHaveBeenCalledWith("node-1", { mode: "probe" }));
+    await waitFor(() => expect(assignmentReadiness).toHaveBeenCalledTimes(2));
+
+    // Bot 已停用 → 启用该 Bot（带修订），并带只影响未来派发的说明。
+    const botRow = within(blockers).getByText("BOT_DISABLED").closest("li") as HTMLElement;
+    expect(within(botRow).getByRole("button", { name: "启用该 Bot填写说明" })).toBeTruthy();
+    fireEvent.click(within(botRow).getByRole("button", { name: "启用该 Bot" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { enabled: true }, 5));
+
+    // 绑定未确认 → 打开「编辑分工」抽屉补绑 / 确认仓库。
+    const bindRow = within(blockers).getByText("BINDING_NOT_CONFIRMED").closest("li") as HTMLElement;
+    fireEvent.click(within(bindRow).getByRole("button", { name: "补绑或确认仓库" }));
+    expect(await screen.findByRole("dialog", { name: "编辑分工" })).toBeTruthy();
+  });
+
+  it("验收阻塞给出就地修复按钮：装配候选、登记证据、裁决冲突、去复核交付", async () => {
+    const createCandidateSet = vi.fn();
+    const createEvidence = vi.fn();
+    const reviewEvidenceConflict = vi.fn();
+    const baseReview = review();
+    const blockedReview = review({
+      review: {
+        ...baseReview.review,
+        acceptable: false,
+        blockers: [
+          { code: "MISSING_REPO_CANDIDATE", message: "缺少逻辑仓库候选" },
+          { code: "MISSING_EVIDENCE", message: "缺少验收证据" },
+          { code: "EVIDENCE_CONFLICT", message: "存在未决证据冲突" },
+          { code: "ASSIGNMENT_DELIVERY_NOT_CONFIRMED", message: "必需分工尚未复核通过" },
+        ],
+      },
+      open_conflicts: [
+        { id: "conf-1", item_id: "item-1", item_revision: 1, scope_ref: "scope-1", state: "open", members: ["ev-1", "ev-2"] },
+      ],
+    });
+    const client = makeClient({
+      acceptanceReview: vi.fn(async () => blockedReview),
+      createCandidateSet,
+      createEvidence,
+      reviewEvidenceConflict,
+    });
+    render(<TasksPage client={client} />);
+    await openWorkbench();
+    fireEvent.click(screen.getByRole("button", { name: /人工验收/ }));
+    await screen.findByText("仍有阻塞，不能通过");
+
+    const blockers = screen.getAllByLabelText("阻塞项").find((el) => within(el).queryByText("MISSING_REPO_CANDIDATE"));
+    expect(blockers).toBeTruthy();
+    const list = blockers as HTMLElement;
+
+    // 缺候选集 → 装配抽屉。
+    const candidateRow = within(list).getByText("MISSING_REPO_CANDIDATE").closest("li") as HTMLElement;
+    fireEvent.click(within(candidateRow).getByRole("button", { name: "装配候选版本清单" }));
+    const candidateDialog = await screen.findByRole("dialog", { name: "装配候选版本清单" });
+    fireEvent.click(within(candidateDialog).getByRole("button", { name: "关闭抽屉" }));
+
+    // 缺证据 → 登记证据抽屉。
+    const evidenceRow = within(list).getByText("MISSING_EVIDENCE").closest("li") as HTMLElement;
+    fireEvent.click(within(evidenceRow).getByRole("button", { name: "登记验收证据" }));
+    const evidenceDialog = await screen.findByRole("dialog", { name: "登记验收证据" });
+    fireEvent.click(within(evidenceDialog).getByRole("button", { name: "关闭抽屉" }));
+
+    // 未决冲突 → 聚焦到冲突区（第一个可操作控件是「裁决冲突」）。
+    const conflictRow = within(list).getByText("EVIDENCE_CONFLICT").closest("li") as HTMLElement;
+    fireEvent.click(within(conflictRow).getByRole("button", { name: "去裁决冲突" }));
+    expect(document.activeElement?.textContent).toContain("裁决冲突");
+
+    // 必需分工未复核 → 切回分工推进页签。
+    const reviewRow = within(list).getByText("ASSIGNMENT_DELIVERY_NOT_CONFIRMED").closest("li") as HTMLElement;
+    fireEvent.click(within(reviewRow).getByRole("button", { name: "去复核交付" }));
+    expect(await screen.findByLabelText("分工 asg-1")).toBeTruthy();
+    expect(screen.queryByLabelText("验收")).toBeNull();
   });
 });

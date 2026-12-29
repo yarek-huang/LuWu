@@ -13,7 +13,17 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { BindingView, BotView, LuWuClient, RepositoryView, TaskView, TaskCancelView } from "../../api/client";
+import type {
+  AcceptanceReviewView,
+  BindingView,
+  BotView,
+  LuWuClient,
+  NodeView,
+  RepositoryView,
+  TaskView,
+  TaskCancelView,
+} from "../../api/client";
+import { useBusinessEvents } from "../events/eventBus";
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
@@ -57,6 +67,38 @@ export type TaskWorkbenchProps = {
 
 type WorkbenchTab = "assignments" | "acceptance" | "cancel";
 
+/**
+ * acceptanceCapsuleText 汇总「必需验收 M/K 已满足」：K 来自任务的必需验收项，
+ * M 来自验收视图里这些项的已满足判定；读不到验收视图时只如实报项数，不猜结论。
+ */
+export function acceptanceCapsuleText(task: TaskView, review?: AcceptanceReviewView | null): string {
+  const required = task.acceptance_items.filter((item) => item.required);
+  if (!review) return `必需验收 ${required.length} 项`;
+  const satisfied = new Map<string, boolean>();
+  for (const item of review.review?.items ?? []) satisfied.set(item.item_id, item.satisfied === true);
+  const done = required.filter((item) => satisfied.get(item.item_id) === true).length;
+  return `必需验收 ${done}/${required.length} 已满足`;
+}
+
+/** AcceptanceCapsule 是顶部内聚的验收项概览胶囊（任务详情与工作台共用）。 */
+export function AcceptanceCapsule(props: { task: TaskView; review?: AcceptanceReviewView | null }): JSX.Element {
+  const { task, review } = props;
+  const required = task.acceptance_items.filter((item) => item.required);
+  const satisfied = new Map<string, boolean>();
+  for (const item of review?.review?.items ?? []) satisfied.set(item.item_id, item.satisfied === true);
+  const done = required.filter((item) => satisfied.get(item.item_id) === true).length;
+  const allDone = Boolean(review) && required.length > 0 && done === required.length;
+  return (
+    <span
+      className={`badge acceptance-capsule${allDone ? " badge--ok" : ""}`}
+      title="必需验收项按验收视图汇总：已满足 / 必需项总数"
+    >
+      <span className={`tick tick--${allDone ? "ok" : review ? "pending" : "off"}`} aria-hidden="true" />
+      <span>{acceptanceCapsuleText(task, review)}</span>
+    </span>
+  );
+}
+
 /** 任务编辑抽屉里的单条验收项草稿：保留既有输入范围，不因改名而丢失。 */
 type TaskEditItem = {
   stable_key: string;
@@ -75,6 +117,9 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [bots, setBots] = useState<BotView[]>([]);
   const [bindings, setBindings] = useState<BindingView[]>([]);
   const [repositories, setRepositories] = useState<RepositoryView[]>([]);
+  const [nodes, setNodes] = useState<NodeView[]>([]);
+  const [acceptanceReview, setAcceptanceReview] = useState<AcceptanceReviewView | null>(null);
+  const [revisionBanner, setRevisionBanner] = useState(false);
   const [optionsReady, setOptionsReady] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tab, setTab] = useState<WorkbenchTab>("assignments");
@@ -109,7 +154,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       setTask(loaded);
       setLoadError(null);
       // 下拉里只放本项目的 Bot、绑定与仓库；没有该方法或读失败就留空，不猜。
-      const [botList, bindingList, repoList] = await Promise.all([
+      // 节点清单与验收视图是工作台的透传上下文：读不到就降级为空，不阻塞主流程。
+      const [botList, bindingList, repoList, nodeList, reviewView] = await Promise.all([
         typeof client.listBots === "function"
           ? client.listBots(loaded.project_id).catch(() => [] as BotView[])
           : Promise.resolve([] as BotView[]),
@@ -119,11 +165,19 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
         typeof client.listRepositories === "function"
           ? client.listRepositories(loaded.project_id).catch(() => [] as RepositoryView[])
           : Promise.resolve([] as RepositoryView[]),
+        typeof client.listNodes === "function"
+          ? client.listNodes().catch(() => [] as NodeView[])
+          : Promise.resolve([] as NodeView[]),
+        typeof client.acceptanceReview === "function"
+          ? client.acceptanceReview(taskId).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (ticket !== loadRef.current) return;
       setBots(botList ?? []);
       setBindings(bindingList ?? []);
       setRepositories(repoList ?? []);
+      setNodes(nodeList ?? []);
+      setAcceptanceReview(reviewView ?? null);
       setOptionsReady(true);
     } catch (err) {
       if (ticket !== loadRef.current) return;
@@ -142,11 +196,32 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     setEditTaskOpen(false);
     setCreatePrereqs([]);
     setCreatePrereqError(null);
+    setNodes([]);
+    setAcceptanceReview(null);
+    setRevisionBanner(false);
     void refresh();
     return () => {
       loadRef.current += 1;
     };
   }, [refresh]);
+
+  /** 是否有打开的模态层（抽屉 / 对话框）：有它时不后台刷新，只提示有远端修订。 */
+  const anyDialogOpen = useCallback(
+    () => typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+    [],
+  );
+
+  // 业务事件驱动：任务 / 分工 / 交付 / 候选 / 证据有变化时静默刷新。
+  // 若有抽屉或对话框开着（用户正在填表），不覆盖草稿——只在顶部亮一条修订提示，
+  // 等用户自己点「刷新最新状态」。
+  useBusinessEvents(() => {
+    if (anyDialogOpen()) {
+      setRevisionBanner(true);
+      return;
+    }
+    setRevisionBanner(false);
+    void refresh();
+  }, ["task.", "assignment.", "delivery.", "candidate", "evidence"]);
 
   const openCreate = useCallback(() => {
     createAssignment.clear();
@@ -192,11 +267,27 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
 
   const panel = (
     <div className="panel" aria-label={`任务 ${task.title}`}>
+      {revisionBanner && (
+        <div className="revision-banner" role="status">
+          <span>服务端状态已更新 ·</span>
+          <button
+            type="button"
+            className="button button--sm"
+            onClick={() => {
+              setRevisionBanner(false);
+              void refresh();
+            }}
+          >
+            刷新最新状态
+          </button>
+        </div>
+      )}
       <div className="panel__head">
         <div style={{ minWidth: 0 }}>
           <div className="row__headline">
             <h3 className="panel__title">{task.title}</h3>
             <span className="badge">{taskStateLabel(task.state)}</span>
+            <AcceptanceCapsule task={task} review={acceptanceReview} />
             <span className="label mono">修订 {task.revision}</span>
             {canEditTask && (
               <button type="button" className="button button--sm button--quiet" onClick={openEditTask}>
@@ -459,6 +550,10 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           taskRevision={task.revision}
           taskState={task.state}
           onChanged={refresh}
+          task={task}
+          repositories={repositories}
+          nodes={nodes}
+          onGoAssignments={() => setTab("assignments")}
         />
       )}
 

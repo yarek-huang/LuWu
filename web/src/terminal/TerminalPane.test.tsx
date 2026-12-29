@@ -18,6 +18,8 @@ const xterm = vi.hoisted(() => ({
   writes: 0,
   resets: 0,
   fit: 0,
+  /** 最近一次注册的 onData 回调：测试用它模拟「只读时用户敲了键」。 */
+  dataHandler: null as ((data: string) => void) | null,
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -33,7 +35,8 @@ vi.mock("@xterm/xterm", () => ({
       else if (cb) xterm.pending.push(cb);
     }
     dispose(): void {}
-    onData(): { dispose: () => void } {
+    onData(cb: (data: string) => void): { dispose: () => void } {
+      xterm.dataHandler = cb;
       return { dispose: () => undefined };
     }
     onResize(): { dispose: () => void } {
@@ -648,5 +651,103 @@ describe("终端面板的视口档位与专注全屏", () => {
     });
     expect(screen.getByText(/可写 · epoch 2/)).toBeTruthy();
     expect(terminal().className).toContain("terminal--writable");
+  });
+});
+
+describe("终端面板的接管引导与重新适配（#70）", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    xterm.autoAck = true;
+    xterm.pending = [];
+    xterm.writes = 0;
+    xterm.resets = 0;
+    xterm.fit = 0;
+    xterm.dataHandler = null;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("只读时按键被拒只给「立即接管输入」按钮，绝不自动接管；点击才调用 takeControl(false)", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({ type: "attached", session_id: "ses-1", writable: false, control_epoch: 1, credit_bytes: 1024 });
+    });
+    xterm.fit = 0;
+
+    await act(async () => {
+      xterm.dataHandler?.("ls\r");
+      await Promise.resolve();
+    });
+    // 只读被拒：通知栏出现接管引导，但一个请求都还没发——不自动越权接管。
+    expect(notice()).toContain("当前是只读");
+    const takeOver = screen.getByRole("button", { name: "立即接管输入" }) as HTMLButtonElement;
+    expect(f.grant).not.toHaveBeenCalled();
+
+    await act(async () => {
+      takeOver.click();
+      await Promise.resolve();
+    });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    expect(f.grant.mock.calls[0]?.[0]).toBe("ses-1");
+    // 第四个参数是 takeover：false —— 走普通接管而不是强制抢占。
+    expect(f.grant.mock.calls[0]?.[3]).toBe(false);
+  });
+
+  it("refitKey 变化只让 xterm 重新 fit，不重建连接（不重复取票）", async () => {
+    const f = fixture();
+    const control = { writable: false, control_epoch: 0 };
+    const view = render(
+      <TerminalPane
+        client={f.client}
+        sessionId="ses-1"
+        displayName="中文任务终端"
+        control={control}
+        socketFactory={f.socketFactory}
+        refitKey={0}
+      />,
+    );
+    await settle();
+    expect(f.tickets).toHaveBeenCalledTimes(1);
+    xterm.fit = 0;
+
+    view.rerender(
+      <TerminalPane
+        client={f.client}
+        sessionId="ses-1"
+        displayName="中文任务终端"
+        control={control}
+        socketFactory={f.socketFactory}
+        refitKey={1}
+      />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(xterm.fit).toBeGreaterThan(0);
+    // 连接没有重建：票据与 socket 都还是原来那一条。
+    expect(f.tickets).toHaveBeenCalledTimes(1);
+    expect(f.sockets).toHaveLength(1);
+    expect(f.sockets[0]!.closed).toBe(false);
+  });
+
+  it("可写态有 expires_at 时顶栏显示「输入权 HH:mm 到期」", async () => {
+    const f = fixture();
+    const expires = new Date(2026, 11, 29, 14, 35, 0).getTime();
+    render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({
+        type: "attached",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 3,
+        control_expires_at: expires,
+        credit_bytes: 1024,
+      });
+    });
+    expect(screen.getByText("输入权 14:35 到期")).toBeTruthy();
   });
 });
