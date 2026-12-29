@@ -148,6 +148,11 @@ function firstTriageButton(): HTMLElement {
   return button;
 }
 
+/** rowsOf 按 DOM 顺序取出可见的待处理阻塞行。 */
+function rowsOf(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('[data-selectable-row="true"]'));
+}
+
 /** optionAt 取下拉里第 index 个 option（取不到就让测试直接失败）。 */
 function optionAt(select: HTMLSelectElement, index: number): HTMLOptionElement {
   const option = select.options.item(index);
@@ -502,5 +507,252 @@ describe("收件箱快处解除原因的填写说明", () => {
       fireEvent.change(input, { target: { value: "人工确认解除" } });
       expect(input.value).toBe("人工确认解除");
     });
+  });
+});
+
+describe("收件箱与快处面板的全键盘心流（#66）", () => {
+  it("j / k 在可见待处理阻塞间切换并展开快处面板，边界处停住；未选中时 k 也选中第一条", async () => {
+    const first = inboxItem("blk-1", "task-1");
+    const second = inboxItem("blk-2", "task-2");
+    const third = inboxItem("blk-3", "task-3");
+    const { client, terminalTicket } = inboxClient([first, second, third]);
+
+    const { container } = render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull();
+
+    // 未选中时按 j：选中第一条并展开快处面板。
+    expect(fireEvent.keyDown(document, { key: "j" })).toBe(false);
+    await waitFor(() => expect(panel()).toBeTruthy());
+    expect(within(panel()).getByTitle("会话 · ses-blk-1")).toBeTruthy();
+    expect(rowsOf(container)[0]?.className).toContain("row--selected");
+    await waitFor(() =>
+      expect(terminalTicket.mock.calls.some((call) => call[0] === "ses-blk-1")).toBe(true),
+    );
+
+    // j 依次前进到第二、第三条；最后一条再按 j 停在第三条。
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-2")).toBeTruthy());
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-3")).toBeTruthy());
+    fireEvent.keyDown(document, { key: "j" });
+    expect(within(panel()).getByTitle("会话 · ses-blk-3")).toBeTruthy();
+    expect(rowsOf(container)[2]?.className).toContain("row--selected");
+
+    // k 退回第二条、第一条；再按 k 停在第一条。
+    fireEvent.keyDown(document, { key: "k" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-2")).toBeTruthy());
+    fireEvent.keyDown(document, { key: "k" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-1")).toBeTruthy());
+    fireEvent.keyDown(document, { key: "k" });
+    expect(within(panel()).getByTitle("会话 · ses-blk-1")).toBeTruthy();
+    expect(rowsOf(container)[0]?.className).toContain("row--selected");
+    expect(rowsOf(container)[2]?.className).not.toContain("row--selected");
+  });
+
+  it("带 Meta / Ctrl / Alt 的 j k m 不触发；未选中时按 k 选中第一条并展开快处", async () => {
+    const item = inboxItem("blk-x", "task-9");
+    const { client, markBlockRead } = inboxClient([item]);
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-x")).toBeTruthy());
+
+    fireEvent.keyDown(document, { key: "k", metaKey: true });
+    fireEvent.keyDown(document, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(document, { key: "k", altKey: true });
+    fireEvent.keyDown(document, { key: "j", metaKey: true });
+    fireEvent.keyDown(document, { key: "m", metaKey: true });
+    expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull();
+    expect(markBlockRead).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document, { key: "k" });
+    await waitFor(() => expect(panel()).toBeTruthy());
+    expect(within(panel()).getByTitle("会话 · ses-blk-x")).toBeTruthy();
+  });
+
+  it("快处展开时 1 / 2 / 3 切换快捷原因；输入框内、可写终端与打开的模态层里都不触发", async () => {
+    const first = inboxItem("blk-1", "task-1");
+    const second = inboxItem("blk-2", "task-2");
+    const { client, resolveBlock } = inboxClient([first, second]);
+
+    const { container } = render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+
+    // 快处面板未展开时 1/2/3 什么都不做。
+    fireEvent.keyDown(document, { key: "2" });
+    expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull();
+
+    fireEvent.click(firstTriageButton());
+    await waitFor(() => expect(panel()).toBeTruthy());
+    const input = () => within(panel()).getByLabelText("快处解除原因") as HTMLInputElement;
+    expect(input().value).toBe("已在终端里确认");
+
+    // 1/2/3 直接切换快捷原因，芯片选中态同步。
+    expect(fireEvent.keyDown(document, { key: "2" })).toBe(false);
+    expect(input().value).toBe("已补充权限");
+    expect(
+      within(panel()).getByRole("button", { name: "已补充权限" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.keyDown(document, { key: "3" });
+    expect(input().value).toBe("人工处理完毕");
+    fireEvent.keyDown(document, { key: "1" });
+    expect(input().value).toBe("已在终端里确认");
+
+    // 带修饰键不触发。
+    fireEvent.keyDown(document, { key: "2", metaKey: true });
+    fireEvent.keyDown(document, { key: "3", ctrlKey: true });
+    fireEvent.keyDown(document, { key: "2", altKey: true });
+    expect(input().value).toBe("已在终端里确认");
+
+    // 原因输入框内不抢键：数字只是输入文本。
+    input().focus();
+    fireEvent.keyDown(input(), { key: "2" });
+    expect(input().value).toBe("已在终端里确认");
+
+    // 可写终端里的一切按键归终端程序，1/2/3 与 ⌘Enter 都不拦截。
+    const terminal = document.createElement("div");
+    terminal.className = "terminal terminal--writable";
+    terminal.tabIndex = -1;
+    document.body.appendChild(terminal);
+    try {
+      terminal.focus();
+      fireEvent.keyDown(terminal, { key: "2" });
+      fireEvent.keyDown(terminal, { key: "3" });
+      expect(input().value).toBe("已在终端里确认");
+      fireEvent.keyDown(terminal, { key: "Enter", metaKey: true });
+      expect(resolveBlock).not.toHaveBeenCalled();
+    } finally {
+      terminal.remove();
+    }
+
+    // 信息浮层打开（焦点被移入浮层）时单键不触发。
+    const infoTrigger = within(panel()).getByRole("button", { name: "快处解除原因填写说明" });
+    fireEvent.click(infoTrigger);
+    const popover = screen.getByRole("region", { name: "快处解除原因填写说明" });
+    expect(popover.className).toContain("info-tip__popover");
+    fireEvent.keyDown(popover, { key: "2" });
+    expect(input().value).toBe("已在终端里确认");
+    fireEvent.click(infoTrigger);
+    expect(screen.queryByRole("region", { name: "快处解除原因填写说明" })).toBeNull();
+
+    // 打开的模态层存在时，本页与快处快捷键一律不触发。
+    const row = rowsOf(container)[0] as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "解除阻塞" }));
+    const dialog = screen.getByRole("dialog", { name: "解除阻塞" });
+    fireEvent.keyDown(document, { key: "2" });
+    expect(input().value).toBe("已在终端里确认");
+    fireEvent.keyDown(document, { key: "j" });
+    expect(within(panel()).getByTitle("会话 · ses-blk-1")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Enter", metaKey: true });
+    expect(resolveBlock).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog", { name: "解除阻塞" })).toBeNull();
+
+    // 模态层关掉后快捷键恢复可用。
+    fireEvent.keyDown(document, { key: "2" });
+    expect(input().value).toBe("已补充权限");
+  });
+
+  it("⌘Enter / Ctrl+Enter 在快处面板（含原因输入框内）立即解除并自动推进下一条，原因为空时不提交", async () => {
+    const first = inboxItem("blk-1", "task-1");
+    const second = inboxItem("blk-2", "task-2");
+    const { client, resolveBlock } = inboxClient([first, second]);
+
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    fireEvent.click(firstTriageButton());
+    await waitFor(() => expect(panel()).toBeTruthy());
+
+    const reason = () => within(panel()).getByLabelText("快处解除原因") as HTMLInputElement;
+    reason().focus();
+    fireEvent.click(within(panel()).getByRole("button", { name: "已补充权限" }));
+    expect(reason().value).toBe("已补充权限");
+
+    // 焦点就在原因输入框内，⌘Enter 也立即提交并推进到下一条。
+    expect(fireEvent.keyDown(reason(), { key: "Enter", metaKey: true })).toBe(false);
+    await waitFor(() =>
+      expect(resolveBlock).toHaveBeenCalledWith("ses-blk-1", "blk-1", "已补充权限"),
+    );
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-2")).toBeTruthy());
+    expect(reason().value).toBe("已在终端里确认");
+
+    // 原因为空（只有空白）时不提交。
+    fireEvent.change(reason(), { target: { value: "   " } });
+    fireEvent.keyDown(reason(), { key: "Enter", ctrlKey: true });
+    expect(resolveBlock).toHaveBeenCalledTimes(1);
+
+    // Ctrl+Enter 用当前填过的原因提交最后一条，列表清空后面板收起。
+    fireEvent.change(reason(), { target: { value: "人工处理完毕" } });
+    reason().focus();
+    fireEvent.keyDown(reason(), { key: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(resolveBlock).toHaveBeenCalledWith("ses-blk-2", "blk-2", "人工处理完毕"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "现场终端快处" })).toBeNull(),
+    );
+    expect(screen.getByText("没有待处理的阻塞")).toBeTruthy();
+  });
+
+  it("m 对快处选中或焦点所在行的未读阻塞标记已读；已读、输入框内与 busy 时忽略", async () => {
+    const first = inboxItem("blk-1", "task-1");
+    const second = inboxItem("blk-2", "task-2");
+    const read = inboxItem("blk-3", "task-3", { state: "read" });
+    const { client, markBlockRead } = inboxClient([first, second, read]);
+
+    const { container } = render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("终端 blk-1")).toBeTruthy());
+    const rows = rowsOf(container);
+
+    // 未展开快处：焦点在某条阻塞行上时 m 对该行触发标记已读。
+    rows[1]?.focus();
+    expect(fireEvent.keyDown(rows[1] as HTMLElement, { key: "m" })).toBe(false);
+    await waitFor(() => expect(markBlockRead).toHaveBeenCalledWith("ses-blk-2", "blk-2"));
+
+    // 已读的行上按 m 忽略（已读不解除阻塞）。
+    markBlockRead.mockClear();
+    rows[2]?.focus();
+    fireEvent.keyDown(rows[2] as HTMLElement, { key: "m" });
+    expect(markBlockRead).not.toHaveBeenCalled();
+
+    // 展开快处：m 作用于快处选中的阻塞，而不是焦点所在行。
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(panel()).toBeTruthy());
+    fireEvent.keyDown(document, { key: "j" });
+    await waitFor(() => expect(within(panel()).getByTitle("会话 · ses-blk-2")).toBeTruthy());
+    rows[0]?.focus();
+    fireEvent.keyDown(rows[0] as HTMLElement, { key: "m" });
+    await waitFor(() => expect(markBlockRead).toHaveBeenCalledWith("ses-blk-2", "blk-2"));
+
+    // 输入框聚焦时不触发 m。
+    markBlockRead.mockClear();
+    const reason = within(panel()).getByLabelText("快处解除原因") as HTMLInputElement;
+    reason.focus();
+    fireEvent.keyDown(reason, { key: "m" });
+    expect(markBlockRead).not.toHaveBeenCalled();
+
+    // busy 期间再次按 m 忽略（标记已读还没结束时只发一次请求）。
+    reason.blur();
+    markBlockRead.mockClear();
+    markBlockRead.mockImplementationOnce(() => new Promise<never>(() => undefined));
+    fireEvent.keyDown(document, { key: "m" });
+    await waitFor(() => expect(markBlockRead).toHaveBeenCalledTimes(1));
+    fireEvent.keyDown(document, { key: "m" });
+    expect(markBlockRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("快处面板底部渲染无 Emoji 的等宽按键提示", async () => {
+    const { client } = inboxClient([inboxItem("blk-1", "task-1")]);
+    render(<InboxPage client={client} />);
+    await waitFor(() => expect(screen.getByText("agent_permission")).toBeTruthy());
+    fireEvent.click(firstTriageButton());
+    await waitFor(() => expect(panel()).toBeTruthy());
+
+    const aside = panel();
+    expect(aside.textContent).toContain(
+      "快捷键：j/k 切换 · 1-3 快捷原因 · m 标记已读 · ⌘Enter 解除并下一条",
+    );
+    const kbds = Array.from(aside.querySelectorAll("kbd")).map((node) => node.textContent);
+    expect(kbds).toEqual(["j", "k", "1", "3", "m", "⌘Enter"]);
+    expect(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/u.test(aside.textContent ?? "")).toBe(false);
   });
 });

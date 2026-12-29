@@ -184,6 +184,16 @@
         border-radius: 3px;
         background: var(--surface-code);
       }
+      .cmd-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .cmd-row .cmd-block {
+        flex: 1 1 240px;
+        min-width: 0;
+      }
       .cmd {
         margin: 0;
         color: var(--text-primary);
@@ -195,10 +205,47 @@
       .cmd + .cmd {
         margin-top: 2px;
       }
+      .copy-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+        min-height: 30px;
+        padding: 0 10px;
+        border: 1px solid var(--border-strong);
+        border-radius: 3px;
+        background: var(--surface-card);
+        color: var(--text-primary);
+        font: 600 12px/1 var(--sans);
+        cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      }
+      .copy-btn:hover {
+        background: var(--surface-muted);
+      }
+      .copy-btn:focus-visible {
+        outline: 2px solid var(--fact-action);
+        outline-offset: 2px;
+      }
+      .copy-btn svg {
+        flex: none;
+        width: 14px;
+        height: 14px;
+      }
+      .copy-btn--copied {
+        border-color: var(--fact-action);
+        color: var(--fact-action);
+      }
       .start {
         margin: 16px 0 0;
         color: var(--text-secondary);
         font-size: 13px;
+      }
+      .start__row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 10px;
       }
       .actions {
         display: flex;
@@ -309,15 +356,61 @@
             <strong>端口有服务在响应，但没有交出 LuWu 根页面。</strong>
             多半是这份二进制没有用 <code>webui</code> 标签构建。请在仓库根目录重新构建后再启动：
           </p>
-          <div class="cmd-block">
-            <p class="cmd">cd web &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..</p>
-            <p class="cmd">go build -tags webui -o bin/luwu ./cmd/luwu</p>
+          <div class="cmd-row">
+            <div class="cmd-block">
+              <p class="cmd">cd web &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..</p>
+              <p class="cmd">go build -tags webui -o bin/luwu ./cmd/luwu</p>
+            </div>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy-text="cd web &amp;&amp; npm ci &amp;&amp; npm run build &amp;&amp; cd ..&#10;go build -tags webui -o bin/luwu ./cmd/luwu"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+              </svg>
+              <span class="copy-btn__label">复制构建命令</span>
+            </button>
           </div>
         </section>
-        <p class="start" id="start">
-          启动示例：<code>luwu serve --data-dir DIR --listen 127.0.0.1:7777</code>，服务需要用
-          <code>-tags webui</code> 构建才能提供根页面。
-        </p>
+        <div class="start" id="start">
+          <div class="start__row">
+            <span>
+              启动示例：<code>luwu serve --data-dir DIR --listen 127.0.0.1:7777</code>，服务需要用
+              <code>-tags webui</code> 构建才能提供根页面。
+            </span>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy-text="luwu serve --data-dir DIR --listen 127.0.0.1:7777"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+              </svg>
+              <span class="copy-btn__label">复制启动命令</span>
+            </button>
+          </div>
+        </div>
         <div class="actions">
           <a class="retry" id="retry" href="http://127.0.0.1:7777/">
             <svg
@@ -335,7 +428,7 @@
             </svg>
             <span>立即重试</span>
           </a>
-          <p class="hint">也可以按菜单里的「重试连接」，或等待自动重试。</p>
+          <p class="hint">也可以按 R 立即重试，或按菜单快捷键 ⌘R / Ctrl+R；等待时桌面端会自动重试。</p>
         </div>
         <p class="detail" id="detail"></p>
       </div>
@@ -366,6 +459,63 @@
         if (parts.length) {
           document.getElementById("detail").textContent = "上次失败：" + parts.join(" · ");
         }
+
+        // 一键复制命令：只用 navigator.clipboard.writeText（带 try/catch 保护），
+        // 成功后把按钮文字切成「已复制」，1.5 秒后恢复；失败时保持原样。
+        var copyButtons = document.querySelectorAll(".copy-btn");
+        for (var index = 0; index < copyButtons.length; index += 1) {
+          (function (button) {
+            var label = button.querySelector(".copy-btn__label") || button;
+            var original = label.textContent;
+            var timer = null;
+            button.addEventListener("click", function () {
+              var text = button.getAttribute("data-copy-text") || "";
+              var markCopied = function () {
+                if (button.classList) button.classList.add("copy-btn--copied");
+                label.textContent = "已复制";
+                if (timer !== null) window.clearTimeout(timer);
+                timer = window.setTimeout(function () {
+                  timer = null;
+                  if (button.classList) button.classList.remove("copy-btn--copied");
+                  label.textContent = original;
+                }, 1500);
+              };
+              try {
+                if (!text || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
+                var pending = navigator.clipboard.writeText(text);
+                if (pending && typeof pending.then === "function") pending.then(markCopied, function () {});
+                else markCopied();
+              } catch (err) {
+                // 剪贴板被禁用时静默失败：不改变按钮文字，也不打断页面其他状态。
+              }
+            });
+          })(copyButtons[index]);
+        }
+
+        // 无修饰单键 r / R 立即重试连接：焦点在按钮上或已选中文本时不抢键；
+        // 带 ⌘ / Ctrl / Alt 的组合键留给菜单（⌘R / Ctrl+R 重试连接）。
+        document.addEventListener("keydown", function (event) {
+          if (event.defaultPrevented || event.isComposing) return;
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          var key = event.key || "";
+          if (key !== "r" && key !== "R") return;
+          var active = document.activeElement;
+          if (active) {
+            var tag = active.tagName ? String(active.tagName).toUpperCase() : "";
+            if (tag === "BUTTON") return;
+            if (typeof active.closest === "function" && active.closest("button")) return;
+          }
+          try {
+            var selection = window.getSelection ? window.getSelection() : null;
+            if (selection && String(selection) !== "") return;
+          } catch (err) {
+            // 读不到选区时按「没有选中文本」处理。
+          }
+          var href = retry.getAttribute("href") || retry.href || "";
+          if (!href) return;
+          event.preventDefault();
+          window.location.href = href;
+        });
       })();
     </script>
   </body>

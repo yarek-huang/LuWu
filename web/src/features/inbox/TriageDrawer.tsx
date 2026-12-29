@@ -7,7 +7,7 @@
 // 面板不自己做授权判断，也不重复实现解除：终端面板沿用 TerminalPane（只读默认、
 // 接管才可写），解除动作交给上层 InboxPage 去调用 resolveBlock 与刷新列表。
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 
 import type { InboxItem, LuWuClient } from "../../api/client";
 import { TerminalPane } from "../../terminal/TerminalPane";
@@ -30,6 +30,41 @@ const TRIAGE_REASON_INFO: InfoContent = {
   examples: [{ value: "已在终端里确认" }],
 };
 
+const SHORTCUT_HINT_STYLE: CSSProperties = { margin: 0, lineHeight: 1.6 };
+const KBD_STYLE: CSSProperties = {
+  display: "inline-block",
+  padding: "0 4px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: "3px",
+  background: "var(--surface-muted)",
+  color: "var(--text-secondary)",
+  fontFamily: "var(--mono)",
+  fontSize: "11px",
+  lineHeight: "1.5",
+};
+
+// 与 InboxPage 相同的避让守卫：可写终端、输入控件、信息浮层与打开的模态层里，
+// 快处快捷键一律不拦截。
+function elementOf(target: EventTarget | null): Element | null {
+  return typeof Element !== "undefined" && target instanceof Element ? target : null;
+}
+
+function insideClosest(el: Element | null, selector: string): boolean {
+  return Boolean(el && typeof el.closest === "function" && el.closest(selector));
+}
+
+function isWritableTerminal(el: Element | null): boolean {
+  return insideClosest(el, ".terminal--writable");
+}
+
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if ((el as HTMLElement).isContentEditable) return true;
+  return insideClosest(el, '[contenteditable="true"]');
+}
+
 export type TriageDrawerProps = {
   client: LuWuClient;
   /** 当前正在快处的那一条阻塞。 */
@@ -47,7 +82,7 @@ export type TriageDrawerProps = {
 };
 
 export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
-  const { client, item, busy, error } = props;
+  const { client, item, busy, error, onResolve } = props;
   const block = item.block;
   const session = item.session;
   const read = block.state === "read";
@@ -60,6 +95,43 @@ export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
 
   const trimmed = reason.trim();
   const isBusy = Boolean(busy);
+
+  // 快处展开期间的键盘流：1/2/3 切换快捷原因（输入框内不抢键）；
+  // ⌘Enter / Ctrl+Enter 立即确认解除并推进下一条，输入框内同样生效，
+  // 但可写终端与打开的模态层里绝不拦截。
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const target = elementOf(event.target);
+      const active = elementOf(document.activeElement);
+      if (isWritableTerminal(target) || isWritableTerminal(active)) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const withModifier = event.metaKey || event.ctrlKey;
+      if (event.key === "Enter") {
+        if (!withModifier || event.altKey) return;
+        event.preventDefault();
+        if (trimmed === "" || isBusy) return;
+        void onResolve(trimmed);
+        return;
+      }
+      if (event.key !== "1" && event.key !== "2" && event.key !== "3") return;
+      if (withModifier || event.altKey) return;
+      if (isEditableElement(target) || isEditableElement(active)) return;
+      if (
+        insideClosest(target, ".info-tip__popover") ||
+        insideClosest(active, ".info-tip__popover")
+      ) {
+        return;
+      }
+      const chip = RESOLVE_REASON_CHIPS[Number(event.key) - 1];
+      if (!chip) return;
+      event.preventDefault();
+      setReason(chip);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [trimmed, isBusy, onResolve]);
 
   return (
     <aside className="triage-panel" aria-label="现场终端快处">
@@ -165,6 +237,9 @@ export function TriageDrawer(props: TriageDrawerProps): JSX.Element {
             确认解除并下一条
           </button>
         </div>
+        <p className="label triage-panel__shortcuts" style={SHORTCUT_HINT_STYLE}>
+          快捷键：<kbd style={KBD_STYLE}>j</kbd>/<kbd style={KBD_STYLE}>k</kbd> 切换 · <kbd style={KBD_STYLE}>1</kbd>-<kbd style={KBD_STYLE}>3</kbd> 快捷原因 · <kbd style={KBD_STYLE}>m</kbd> 标记已读 · <kbd style={KBD_STYLE}>⌘Enter</kbd> 解除并下一条
+        </p>
       </footer>
     </aside>
   );
