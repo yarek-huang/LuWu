@@ -299,33 +299,45 @@ export function SessionControls(props: {
         <button
           type="button"
           className="button button--sm"
+          aria-label="生成配对凭据"
           aria-haspopup="dialog"
+          title="生成配对凭据"
           onClick={() => void issue()}
           disabled={pairing.name === "issuing"}
         >
           <IconKey size={14} />
-          生成配对凭据
+          <span className="session-controls__label" aria-hidden="true">
+            生成配对凭据
+          </span>
         </button>
         {!readOnly && (
           <button
             type="button"
             className="button button--sm"
+            aria-label={enabled ? "管理口令（已启用）" : "设置登录口令"}
             aria-haspopup="dialog"
             aria-expanded={panelOpen}
+            title={enabled ? "管理口令（已启用）" : "设置登录口令"}
             onClick={togglePasswordPanel}
           >
             <IconLock size={14} />
-            {enabled ? "管理口令（已启用）" : "设置登录口令"}
+            <span className="session-controls__label" aria-hidden="true">
+              {enabled ? "管理口令（已启用）" : "设置登录口令"}
+            </span>
           </button>
         )}
         <button
           type="button"
           className="button button--sm button--quiet"
+          aria-label="退出本端"
+          title="退出本端"
           onClick={() => void logout()}
           disabled={busy}
         >
           <IconSignOut size={14} />
-          退出本端
+          <span className="session-controls__label" aria-hidden="true">
+            退出本端
+          </span>
         </button>
       </div>
 

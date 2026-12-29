@@ -718,6 +718,31 @@ svg {
   color: var(--text-secondary);
 }
 
+/* 脏表单防误关的内联放弃确认条（#64）：贴在模态框 / 抽屉页头下方，固定高度不抖布局。 */
+.dialog-dirty-guard {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--fact-pending);
+  background: var(--fact-pending-soft);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.dialog-dirty-guard__text {
+  font-weight: 600;
+}
+
+.dialog-dirty-guard__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .drawer-backdrop {
   position: fixed;
   inset: 0;
@@ -981,6 +1006,19 @@ svg {
   border-color: var(--fact-blocked);
   background: var(--fact-blocked-soft);
   color: var(--fact-blocked);
+}
+
+/* 可点击的状态徽标（如「只读恢复模式」诊断入口，#64）：保留徽标外观，补上按钮语义。 */
+.badge--interactive {
+  appearance: none;
+  font-family: var(--mono);
+  cursor: pointer;
+  transition: border-color 120ms linear, background-color 120ms linear, color 120ms linear;
+}
+
+.badge--interactive:hover {
+  border-color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 /* -------------------------------------------------------------- 控件 */
@@ -1978,11 +2016,45 @@ select.input {
   gap: 6px 8px;
 }
 
+/* 紧凑胶囊工具组（#64）：与 .theme-switch 视觉高度对齐，中等视口只留图标不折行。 */
 .session-controls__actions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--surface-muted);
+}
+
+.session-controls__actions .button {
+  min-height: 26px;
+  padding: 3px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.session-controls__actions .button:hover:not([disabled]) {
+  background: var(--surface-elevated);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.session-controls__label {
+  white-space: nowrap;
+}
+
+@media (max-width: 1220px) {
+  .session-controls__label {
+    display: none;
+  }
+
+  .session-controls__actions .button {
+    padding: 3px 7px;
+  }
 }
 
 .session-notice {
@@ -1995,6 +2067,109 @@ select.input {
 .session-controls .alert {
   flex-basis: 100%;
   margin: 0;
+}
+
+/* ------------------------------------------------- 操作回执轨（#64，ToastHost） */
+
+.toast-rail {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 130;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--fact-action);
+  border-radius: 6px;
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-shadow: 0 10px 28px rgba(8, 12, 22, 0.18);
+  pointer-events: auto;
+  animation: luwu-toast-in 160ms ease-out;
+}
+
+.toast--ok {
+  border-left-color: var(--fact-ok);
+}
+
+.toast--warning {
+  border-left-color: var(--fact-pending);
+}
+
+.toast--info {
+  border-left-color: var(--fact-action);
+}
+
+.toast .tick {
+  margin-top: 4px;
+  margin-right: 0;
+}
+
+.toast__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toast__close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+@keyframes luwu-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ------------------------------------------------- 账本骨架占位（#64，SkeletonRows） */
+
+.skeleton-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 0;
+}
+
+.skeleton-line {
+  display: block;
+  height: 12px;
+  border-radius: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--surface-muted) 0%,
+    var(--surface-card) 50%,
+    var(--surface-muted) 100%
+  );
+  background-size: 200% 100%;
+  animation: luwu-skeleton 1.4s ease-in-out infinite;
+}
+
+@keyframes luwu-skeleton {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
 }
 
 /* -------------------------------------------------------------- 终端面板 */
@@ -2901,6 +3076,10 @@ select.input {
   .auth-form__row {
     flex-wrap: wrap;
   }
+
+  .session-controls__actions .button {
+    min-height: 44px;
+  }
 }
 
 /* 动效：只在用户不排斥动画时启用非必要过渡；其余一律瞬时。 */
@@ -2926,12 +3105,19 @@ select.input {
   .info-tip__trigger,
   .breadcrumbs__back,
   .cmdk-trigger,
-  .entity-chip--interactive {
+  .entity-chip--interactive,
+  .badge--interactive {
     transition: none !important;
   }
 
   /* 加载圆环停在静态半环，不旋转。 */
   .loading-line::before {
+    animation: none;
+  }
+
+  /* 操作回执轨无位移动画；骨架屏停成静态线条。 */
+  .toast,
+  .skeleton-line {
     animation: none;
   }
 }

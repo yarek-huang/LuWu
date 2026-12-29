@@ -25,12 +25,18 @@ import { TasksPage } from "./features/tasks/TasksPage";
 import { TerminalsPage } from "./features/terminals/TerminalsPage";
 import {
   Alert,
+  CheckField,
+  Facts,
   Field,
   InfoTip,
   ModalDialog,
+  SkeletonRows,
   TextInput,
   ThemeSwitcher,
+  ToastHost,
+  clearToasts,
   describeError,
+  pushToast,
   shortEntityId,
   useTheme,
 } from "./features/ui/controls";
@@ -210,6 +216,15 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
   const [quickProjectName, setQuickProjectName] = useState("");
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const [quickCreateError, setQuickCreateError] = useState<string | null>(null);
+  // 只读恢复模式诊断与显式激活舱（#64）：只通过可选方法守卫访问 client，不改 client.ts。
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryHealth, setRecoveryHealth] = useState<Record<string, unknown> | null>(null);
+  const [recoveryHealthError, setRecoveryHealthError] = useState<string | null>(null);
+  const [recoveryHealthLoading, setRecoveryHealthLoading] = useState(false);
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [recoveryReason, setRecoveryReason] = useState("");
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const theme = useTheme();
 
   // 回调里要读最新值，又不想因此重新创建回调：放到 ref 上。
@@ -627,6 +642,84 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
     }
   }, [client, quickProjectName, refreshProjects]);
 
+  // ---- 只读恢复模式诊断与显式激活舱（#64）
+  // 能力守卫：client.ts 不改，只有当替身 / 服务端各自实现了这些方法时才启用对应能力。
+  const recoveryHealthFn = (client as { health?: () => Promise<Record<string, unknown>> }).health;
+  const recoveryActivateFn = (
+    client as {
+      activateInstallation?: (reason: string) => Promise<{ read_only?: boolean } | void>;
+    }
+  ).activateInstallation;
+  const canActivateInstallation = typeof recoveryActivateFn === "function";
+  const canReadRecoveryHealth = typeof recoveryHealthFn === "function";
+
+  useEffect(() => {
+    if (!recoveryOpen) return;
+    setRecoveryHealthError(null);
+    if (!canReadRecoveryHealth || typeof recoveryHealthFn !== "function") {
+      setRecoveryHealth(null);
+      setRecoveryHealthLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setRecoveryHealthLoading(true);
+    void Promise.resolve()
+      .then(() => recoveryHealthFn.call(client))
+      .then((data) => {
+        if (cancelled) return;
+        setRecoveryHealth(data ?? null);
+        setRecoveryHealthLoading(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRecoveryHealth(null);
+        setRecoveryHealthError(describeError(err));
+        setRecoveryHealthLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canReadRecoveryHealth, client, recoveryHealthFn, recoveryOpen]);
+
+  const openRecovery = useCallback(() => {
+    setRecoveryOpen(true);
+    setRecoveryConfirmed(false);
+    setRecoveryReason("");
+    setRecoveryError(null);
+  }, []);
+
+  const closeRecovery = useCallback(() => {
+    if (recoveryBusy) return;
+    setRecoveryOpen(false);
+    setRecoveryError(null);
+  }, [recoveryBusy]);
+
+  const activateInstallation = useCallback(async () => {
+    const reason = recoveryReason.trim();
+    if (!recoveryActivateFn || !recoveryConfirmed || reason === "") return;
+    setRecoveryBusy(true);
+    setRecoveryError(null);
+    try {
+      await recoveryActivateFn.call(client, reason);
+      setRecoveryBusy(false);
+      setReadOnly(false);
+      setRecoveryOpen(false);
+      setRecoveryConfirmed(false);
+      setRecoveryReason("");
+      pushToast({ kind: "ok", text: "已退出恢复只读模式，实例已切换为可写" });
+    } catch (err) {
+      setRecoveryBusy(false);
+      setRecoveryError(describeError(err));
+    }
+  }, [client, recoveryActivateFn, recoveryConfirmed, recoveryReason]);
+
+  const recoveryFact = (key: string): string | undefined => {
+    const value = recoveryHealth?.[key];
+    if (value === undefined || value === null || value === "") return undefined;
+    if (typeof value === "boolean") return value ? "是" : "否";
+    return String(value);
+  };
+
   if (auth === "checking") {
     return (
       <main className="auth-shell">
@@ -1026,10 +1119,16 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
               </span>
             </nav>
             {readOnly && (
-              <span className="badge badge--warning" role="note">
+              <button
+                type="button"
+                className="badge badge--warning badge--interactive"
+                aria-haspopup="dialog"
+                title="查看恢复只读模式的实例诊断并显式激活"
+                onClick={openRecovery}
+              >
                 <IconLock size={12} />
                 只读恢复模式
-              </span>
+              </button>
             )}
           </div>
           <div className="topbar__tools">
@@ -1062,6 +1161,11 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
                 setProjects([]);
                 setActiveProjectId("");
                 setQuickCreateOpen(false);
+                setRecoveryOpen(false);
+                setRecoveryConfirmed(false);
+                setRecoveryReason("");
+                setRecoveryError(null);
+                clearToasts();
               }}
             />
           </div>
@@ -1189,6 +1293,87 @@ export function App(props: { client?: LuWuClient; autoRestore?: boolean }): JSX.
         </form>
         <Alert message={quickCreateError} />
       </ModalDialog>
+
+      <ModalDialog
+        open={readOnly && recoveryOpen}
+        title="只读恢复模式与实例状态"
+        subtitle="核对恢复副本状态后，显式确认才能退出恢复只读模式。"
+        onClose={closeRecovery}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeRecovery}
+              disabled={recoveryBusy}
+            >
+              暂不激活
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void activateInstallation()}
+              disabled={
+                !canActivateInstallation ||
+                recoveryBusy ||
+                !recoveryConfirmed ||
+                recoveryReason.trim() === ""
+              }
+            >
+              激活为可写模式
+            </button>
+          </>
+        }
+      >
+        {canReadRecoveryHealth && (
+          <>
+            {recoveryHealthLoading && <SkeletonRows rows={2} label="正在读取实例状态" />}
+            {recoveryHealth && (
+              <Facts
+                rows={[
+                  ["状态", recoveryFact("status")],
+                  ["模式", recoveryFact("mode")],
+                  ["安装 ID", recoveryFact("installation_id")],
+                  ["Schema 版本", recoveryFact("schema_version")],
+                  ["服务版本", recoveryFact("version")],
+                  ["存储故障", recoveryFact("storage_fault")],
+                ]}
+              />
+            )}
+            <Alert message={recoveryHealthError} />
+          </>
+        )}
+        <p className="modal__hint">
+          恢复副本默认以只读方式打开，防止在核对现场前误写；退出只读模式会连同确认依据记入审计日志。
+        </p>
+        {!canActivateInstallation && (
+          <p className="modal__hint">当前客户端未接入激活接口，暂时无法在这里退出恢复只读模式。</p>
+        )}
+        <CheckField
+          label="我已核对恢复副本状态，确认退出恢复只读模式"
+          checked={recoveryConfirmed}
+          onChange={setRecoveryConfirmed}
+          disabled={recoveryBusy}
+        />
+        <Field
+          label="确认依据"
+          info={{
+            summary: "说明为什么确认恢复副本状态无误；退出恢复只读模式时，这段依据会随操作记入审计日志。",
+            constraints: ["必填", "只随本次激活请求提交，不写入页面存储。"],
+            examples: [{ label: "恢复副本核对", value: "已核对恢复副本数据完整，确认退出只读模式" }],
+          }}
+        >
+          <TextInput
+            aria-label="确认依据"
+            value={recoveryReason}
+            onChange={(ev) => setRecoveryReason(ev.target.value)}
+            placeholder="例如：已核对恢复副本数据完整，可重新接管写入"
+            disabled={recoveryBusy}
+          />
+        </Field>
+        <Alert message={recoveryError} />
+      </ModalDialog>
+      <ToastHost />
     </div>
   );
 }
