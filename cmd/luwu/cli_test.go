@@ -401,3 +401,58 @@ func TestGitAskpassSubcommand(t *testing.T) {
 		t.Fatalf("usage does not mention --git-http-allow-host: %q", usageText.String())
 	}
 }
+
+// TestServeRejectsDisableManagedNodesWithManagedDir: turning managed nodes off
+// while also naming a managed directory is a contradiction; the service stops
+// with the usage exit code before opening anything.
+func TestServeRejectsDisableManagedNodesWithManagedDir(t *testing.T) {
+	for _, extra := range [][]string{
+		{"--disable-managed-nodes", "--managed-nodes-dir", t.TempDir()},
+		{"--managed-nodes-dir", t.TempDir(), "--disable-managed-nodes"},
+	} {
+		args := append([]string{"serve", "--data-dir", t.TempDir()}, extra...)
+		var stdout, stderr strings.Builder
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("%v: exit code = %d, want 2 (stderr=%q)", extra, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "--disable-managed-nodes") ||
+			!strings.Contains(stderr.String(), "--managed-nodes-dir") {
+			t.Fatalf("%v: stderr does not name both flags: %q", extra, stderr.String())
+		}
+	}
+}
+
+// TestUsageMentionsDisableManagedNodes: the flag that turns managed nodes off
+// is part of the serve usage text.
+func TestUsageMentionsDisableManagedNodes(t *testing.T) {
+	var usageText strings.Builder
+	usage(&usageText)
+	if !strings.Contains(usageText.String(), "--disable-managed-nodes") {
+		t.Fatalf("usage does not mention --disable-managed-nodes: %q", usageText.String())
+	}
+	if !strings.Contains(usageText.String(), "--managed-nodes-dir") {
+		t.Fatalf("usage does not mention --managed-nodes-dir: %q", usageText.String())
+	}
+}
+
+// TestServeDisableManagedNodesIsAccepted: with --disable-managed-nodes the
+// flag passes validation and the run stops at the runtime configuration check,
+// like any other accepted serve option.
+func TestServeDisableManagedNodesIsAccepted(t *testing.T) {
+	var stdout, stderr strings.Builder
+	dataDir := t.TempDir()
+	code := run([]string{
+		"serve", "--data-dir", dataDir,
+		"--disable-managed-nodes",
+		"--runtime-config", filepath.Join(t.TempDir(), "absent.json"),
+	}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "运行时配置") {
+		t.Fatalf("serve stopped before the runtime config check: stderr=%q", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "managed")); !os.IsNotExist(err) {
+		t.Fatalf("--disable-managed-nodes still created the managed directory: %v", err)
+	}
+}
