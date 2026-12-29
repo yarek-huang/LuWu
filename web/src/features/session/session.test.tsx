@@ -711,3 +711,47 @@ describe("登录页与口令管理的 InfoTip（#56）", () => {
     expect(screen.queryByLabelText("一次性配对凭据")).toBeNull();
   });
 });
+
+describe("紧凑顶栏会话按钮（#64）", () => {
+  it("可见文字包在 .session-controls__label 并带 title，可访问名称不变，挂载不写 localStorage", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      const client = shellClient();
+      const { container, unmount } = render(<SessionControls client={client} onLogout={vi.fn()} />);
+
+      const pair = screen.getByRole("button", { name: "生成配对凭据" });
+      expect(pair.querySelector(".session-controls__label")?.textContent).toBe("生成配对凭据");
+      expect(pair.getAttribute("title")).toBe("生成配对凭据");
+      // 窄屏 display:none 会移出无障碍树，所以按钮显式带 aria-label、可见文字 aria-hidden。
+      expect(pair.getAttribute("aria-label")).toBe("生成配对凭据");
+      expect(pair.querySelector(".session-controls__label")?.getAttribute("aria-hidden")).toBe("true");
+
+      const password = screen.getByRole("button", { name: "设置登录口令" });
+      expect(password.querySelector(".session-controls__label")?.textContent).toBe("设置登录口令");
+      expect(password.getAttribute("title")).toBe("设置登录口令");
+      expect(password.getAttribute("aria-label")).toBe("设置登录口令");
+      expect(password.querySelector(".session-controls__label")?.getAttribute("aria-hidden")).toBe("true");
+
+      const logout = screen.getByRole("button", { name: "退出本端" });
+      expect(logout.querySelector(".session-controls__label")?.textContent).toBe("退出本端");
+      expect(logout.getAttribute("title")).toBe("退出本端");
+      expect(logout.getAttribute("aria-label")).toBe("退出本端");
+      expect(logout.querySelector(".session-controls__label")?.getAttribute("aria-hidden")).toBe("true");
+
+      expect(container.querySelectorAll(".session-controls__actions .session-controls__label").length).toBe(3);
+      expect(setItem).not.toHaveBeenCalled();
+      expect(window.localStorage.length).toBe(0);
+
+      unmount();
+      render(<SessionControls client={client} onLogout={vi.fn()} passwordEnabled />);
+      const manage = screen.getByRole("button", { name: "管理口令（已启用）" });
+      expect(manage.querySelector(".session-controls__label")?.textContent).toBe("管理口令（已启用）");
+      expect(manage.getAttribute("title")).toBe("管理口令（已启用）");
+      expect(manage.getAttribute("aria-label")).toBe("管理口令（已启用）");
+      expect(manage.querySelector(".session-controls__label")?.getAttribute("aria-hidden")).toBe("true");
+      expect(window.localStorage.length).toBe(0);
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+});

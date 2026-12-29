@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LuWuClient } from "../api/client";
 import { App } from "../App";
+import { clearToasts } from "./ui/controls";
 
 // 这一组用例只验证统一导航：四个页签都在，切换会真的换页面；收件箱与任务详情
 // 的既有行为保留（地址栏带 ?task= 直接进任务详情，导航里多出任务详情页签）。
@@ -163,6 +164,9 @@ function navInboxItem(blockId: string) {
 }
 
 afterEach(() => {
+  act(() => {
+    clearToasts();
+  });
   delete document.documentElement.dataset.theme;
   window.localStorage.clear();
   window.history.replaceState({}, "", "/");
@@ -725,5 +729,105 @@ describe("⌘K 命令面板（#52）", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
     expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+  });
+});
+
+describe("只读恢复模式诊断与显式激活舱（#64）", () => {
+  const readOnlySession = {
+    session_id: "ses-1",
+    actor_id: "act-1",
+    csrf_token: "csrf-1",
+    expires_at: 1,
+    mode: "active",
+    read_only: true,
+    password_enabled: true,
+  };
+
+  it("徽标可点开诊断弹窗：展示健康事实，勾选确认并填依据后才激活为可写", async () => {
+    const health = vi.fn(async () => ({
+      status: "ok",
+      mode: "recovery",
+      installation_id: "inst-restore-1",
+      schema_version: 7,
+      version: "0.2.1",
+      storage_fault: false,
+    }));
+    const activateInstallation = vi.fn(async (_reason: string) => ({ read_only: false }));
+    const client = shellClient({
+      session: vi.fn(async () => readOnlySession),
+      health,
+      activateInstallation,
+    });
+    render(<App client={client} autoRestore />);
+
+    const badge = await waitFor(() => screen.getByRole("button", { name: "只读恢复模式" }));
+    expect(badge.className).toContain("badge--interactive");
+    expect(badge.getAttribute("aria-haspopup")).toBe("dialog");
+
+    fireEvent.click(badge);
+    const dialog = await waitFor(() => screen.getByRole("dialog", { name: "只读恢复模式与实例状态" }));
+    await waitFor(() => expect(health).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(within(dialog).getByText("inst-restore-1")).toBeTruthy());
+    expect(within(dialog).getByText("ok")).toBeTruthy();
+    expect(within(dialog).getByText("recovery")).toBeTruthy();
+    expect(within(dialog).getByText("7")).toBeTruthy();
+    expect(within(dialog).getByText("0.2.1")).toBeTruthy();
+    expect(within(dialog).getByText("否")).toBeTruthy();
+
+    const submit = within(dialog).getByRole("button", { name: "激活为可写模式" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    // 只勾选不填依据：仍不可提交。
+    fireEvent.click(within(dialog).getByLabelText("我已核对恢复副本状态，确认退出恢复只读模式"));
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.change(within(dialog).getByLabelText("确认依据"), {
+      target: { value: "已核对恢复副本数据完整" },
+    });
+    expect(submit.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(submit);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    await waitFor(() => expect(activateInstallation).toHaveBeenCalledWith("已核对恢复副本数据完整"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // 激活成功后解除只读徽标，并弹出操作回执。
+    expect(screen.queryByRole("button", { name: "只读恢复模式" })).toBeNull();
+    const rail = await waitFor(() => screen.getByRole("region", { name: "操作通知" }));
+    expect(within(rail).getByText("已退出恢复只读模式，实例已切换为可写")).toBeTruthy();
+  });
+
+  it("客户端未接入 health / 激活接口：静默省略事实块，提交按钮禁用并给出提示", async () => {
+    const client = shellClient({ session: vi.fn(async () => readOnlySession) });
+    render(<App client={client} autoRestore />);
+
+    const badge = await waitFor(() => screen.getByRole("button", { name: "只读恢复模式" }));
+    fireEvent.click(badge);
+    const dialog = screen.getByRole("dialog", { name: "只读恢复模式与实例状态" });
+    expect(within(dialog).queryByText("安装 ID")).toBeNull();
+    expect(
+      within(dialog).getByText("当前客户端未接入激活接口，暂时无法在这里退出恢复只读模式。"),
+    ).toBeTruthy();
+    const submit = within(dialog).getByRole("button", { name: "激活为可写模式" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(within(dialog).getByRole("button", { name: "暂不激活" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("health 失败时给出错误提示，不阻塞关闭", async () => {
+    const health = vi.fn(async () => {
+      throw Object.assign(new Error("尚未初始化"), { error: { code: "INTERNAL", message: "尚未初始化" } });
+    });
+    const client = shellClient({ session: vi.fn(async () => readOnlySession), health });
+    render(<App client={client} autoRestore />);
+
+    const badge = await waitFor(() => screen.getByRole("button", { name: "只读恢复模式" }));
+    fireEvent.click(badge);
+    const dialog = screen.getByRole("dialog", { name: "只读恢复模式与实例状态" });
+    await waitFor(() => expect(within(dialog).getByText(/尚未初始化/)).toBeTruthy());
+    expect(within(dialog).queryByText("安装 ID")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "暂不激活" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

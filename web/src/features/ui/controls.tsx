@@ -16,6 +16,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactElement,
   type ReactNode,
 } from "react";
@@ -440,21 +441,109 @@ const FOCUSABLE =
 const FORM_CONTROL =
   'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled])';
 
+// 活动模态层栈（#64）：按打开顺序 LIFO 入栈，永远只有栈顶响应 Escape / Tab 焦点环。
+// 双层 Drawer + 子 ModalDialog 叠加时，Escape 只关最上层，底层抽屉与表单输入原样保留。
+const dialogStack: symbol[] = [];
+
+/** inWritableTerminal 判断元素是否位于可写终端内：终端里的 Escape 永远属于终端程序。 */
+function inWritableTerminal(node: Element | null | undefined): boolean {
+  if (!node || typeof node.closest !== "function") return false;
+  return Boolean(node.closest(".terminal--writable"));
+}
+
+type DialogFocus = {
+  ref: React.RefObject<HTMLDivElement>;
+  /** 脏表单放弃确认条是否展开。 */
+  guarded: boolean;
+  /** 请求关闭：脏表单先展示内联确认条，否则直接调用 onClose。 */
+  requestClose: () => void;
+  /** 收起确认条，回到编辑。 */
+  keepEditing: () => void;
+  /** 确认放弃更改并真正关闭。 */
+  discardAndClose: () => void;
+};
+
 /**
- * useDialogFocus 处理模态层打开时的焦点：
- *   * 打开时聚焦对话框内首个表单控件，没有才落到关闭按钮，再没有就落在对话框本身；
- *   * 键盘 Escape 关闭（只关最上面这一层，不冒泡给底下的页面）；
- *   * 关闭/卸载时把焦点还给打开前的那个元素。
+ * useDialogFocus 处理模态层的焦点、键盘与脏表单防护：
+ *   * 打开时把唯一 token 压入 LIFO 栈顶，聚焦对话框内首个表单控件，没有才落到关闭按钮，再没有就落在对话框本身；
+ *   * 只有栈顶对话框响应 Escape / Tab：Escape 关闭栈顶并截停冒泡；Tab / Shift+Tab 在当前对话框的
+ *     可聚焦元素之间首尾循环（焦点环锁定，不逃逸到遮罩背后的主页面）；
+ *   * dirty 为 true 时，Escape / 点遮罩 / 点关闭按钮都不直接关闭，而是展开内联放弃确认条；
+ *   * 关闭或卸载时出栈，并把焦点安全还给打开前的那个元素（仍在文档里时）。
  *
  * jsdom 对 <dialog>.showModal 支持不完整，所以模态层是普通的条件渲染 + role="dialog"。
  */
-function useDialogFocus(open: boolean, onClose: () => void): React.RefObject<HTMLDivElement> {
+function useDialogFocus(open: boolean, onClose: () => void, dirty = false): DialogFocus {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const [guarded, setGuarded] = useState(false);
+  const guardedRef = useRef(false);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+
+  const setGuardedBoth = useCallback((next: boolean) => {
+    guardedRef.current = next;
+    setGuarded(next);
+  }, []);
+
+  // 弹窗关闭或表单不再脏时，自动收起确认条。
+  useEffect(() => {
+    if (!open || !dirty) setGuardedBoth(false);
+  }, [open, dirty, setGuardedBoth]);
+
+  const requestClose = useCallback(() => {
+    if (dirtyRef.current) {
+      lastFocusedRef.current =
+        typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+      setGuardedBoth(true);
+      return;
+    }
+    closeRef.current();
+  }, [setGuardedBoth]);
+
+  const keepEditing = useCallback(() => {
+    setGuardedBoth(false);
+    const node = ref.current;
+    const previous = lastFocusedRef.current;
+    lastFocusedRef.current = null;
+    if (
+      previous &&
+      previous.isConnected !== false &&
+      typeof previous.focus === "function" &&
+      (!node || node.contains(previous))
+    ) {
+      previous.focus();
+      return;
+    }
+    if (node && typeof node.focus === "function") node.focus();
+  }, [setGuardedBoth]);
+
+  const discardAndClose = useCallback(() => {
+    lastFocusedRef.current = null;
+    setGuardedBoth(false);
+    closeRef.current();
+  }, [setGuardedBoth]);
+
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+  const keepEditingRef = useRef(keepEditing);
+  keepEditingRef.current = keepEditing;
+
+  // 确认条展开时把键盘焦点放到「继续编辑」，让人可以直接键盘回应。
+  useEffect(() => {
+    if (!guarded) return;
+    const node = ref.current;
+    if (!node) return;
+    const target = node.querySelector<HTMLElement>("[data-dirty-guard-keep]");
+    if (target && typeof target.focus === "function") target.focus();
+  }, [guarded]);
 
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("dialog");
+    dialogStack.push(token);
     const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
     const node = ref.current;
     if (node) {
@@ -465,18 +554,88 @@ function useDialogFocus(open: boolean, onClose: () => void): React.RefObject<HTM
       if (typeof target.focus === "function") target.focus();
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      // 只由栈顶对话框处理键盘；下层对话框直接忽略，不误关底层。
+      if (dialogStack[dialogStack.length - 1] !== token) return;
+      const targetEl = event.target as Element | null;
+      const activeEl =
+        typeof document !== "undefined" ? (document.activeElement as Element | null) : null;
+      if (inWritableTerminal(targetEl) || inWritableTerminal(activeEl)) return;
+      if (event.key === "Tab") {
+        const container = ref.current;
+        if (!container) return;
+        const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE));
+        if (focusables.length === 0) {
+          event.preventDefault();
+          if (typeof container.focus === "function") container.focus();
+          return;
+        }
+        const first = focusables[0] as HTMLElement;
+        const last = focusables[focusables.length - 1] as HTMLElement;
+        const active =
+          typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+        const outside = !active || !container.contains(active);
+        if (event.shiftKey) {
+          if (outside || active === first || active === container) {
+            event.preventDefault();
+            last.focus();
+          }
+          return;
+        }
+        if (outside || active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
       if (event.key !== "Escape") return;
       event.stopPropagation();
-      closeRef.current();
+      event.stopImmediatePropagation?.();
+      if (guardedRef.current) {
+        // 确认条已展开时再按 Escape = 继续编辑（留在对话框里，不丢输入）。
+        keepEditingRef.current();
+        return;
+      }
+      requestCloseRef.current();
     };
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
-      if (previous && typeof previous.focus === "function") previous.focus();
+      const index = dialogStack.lastIndexOf(token);
+      if (index >= 0) dialogStack.splice(index, 1);
+      if (previous && previous.isConnected !== false && typeof previous.focus === "function") {
+        previous.focus();
+      }
     };
   }, [open]);
 
-  return ref;
+  return { ref, guarded, requestClose, keepEditing, discardAndClose };
+}
+
+/** DialogDirtyGuard 是脏表单的内联放弃确认条：头部下方固定条，不抖布局。 */
+function DialogDirtyGuard(props: {
+  guarded: boolean;
+  onKeepEditing: () => void;
+  onDiscard: () => void;
+}): JSX.Element | null {
+  if (!props.guarded) return null;
+  return (
+    <div className="dialog-dirty-guard" role="alert">
+      <span className="dialog-dirty-guard__text">表单有未保存的改动</span>
+      <div className="dialog-dirty-guard__actions">
+        <button
+          type="button"
+          className="button button--sm button--quiet"
+          data-dirty-guard-keep="true"
+          onClick={props.onKeepEditing}
+        >
+          继续编辑
+        </button>
+        <button type="button" className="button button--danger button--sm" onClick={props.onDiscard}>
+          放弃更改并关闭
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export type ModalDialogProps = {
@@ -487,23 +646,25 @@ export type ModalDialogProps = {
   children: ReactNode;
   footer?: ReactNode;
   danger?: boolean;
+  /** 表单有未保存改动：Escape / 点遮罩 / 关闭按钮先展示内联放弃确认条。 */
+  dirty?: boolean;
 };
 
 /** ModalDialog 是居中的模态层：sticky 页头、可滚动主体、sticky 页脚动作栏。 */
 export function ModalDialog(props: ModalDialogProps): JSX.Element | null {
-  const { open, title, subtitle, onClose, children, footer, danger } = props;
-  const ref = useDialogFocus(open, onClose);
+  const { open, title, subtitle, onClose, children, footer, danger, dirty } = props;
+  const focus = useDialogFocus(open, onClose, dirty ?? false);
   if (!open) return null;
   return (
     <div
       className="modal-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) focus.requestClose();
       }}
     >
       <div
-        ref={ref}
+        ref={focus.ref}
         className={`modal${danger ? " modal--danger" : ""}`}
         role="dialog"
         aria-modal="true"
@@ -515,10 +676,15 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element | null {
             <h2 className="modal__title">{title}</h2>
             {subtitle && <p className="modal__subtitle">{subtitle}</p>}
           </div>
-          <button type="button" className="icon-button" aria-label="关闭" onClick={onClose}>
+          <button type="button" className="icon-button" aria-label="关闭" onClick={focus.requestClose}>
             <IconX size={16} />
           </button>
         </header>
+        <DialogDirtyGuard
+          guarded={focus.guarded}
+          onKeepEditing={focus.keepEditing}
+          onDiscard={focus.discardAndClose}
+        />
         <div className="modal__body">{children}</div>
         {footer && <footer className="modal__foot">{footer}</footer>}
       </div>
@@ -534,23 +700,25 @@ export type DrawerProps = {
   children: ReactNode;
   footer?: ReactNode;
   width?: "md" | "lg";
+  /** 表单有未保存改动：Escape / 点遮罩 / 关闭按钮先展示内联放弃确认条。 */
+  dirty?: boolean;
 };
 
 /** Drawer 是从右侧滑出的抽屉，结构与 ModalDialog 一致。 */
 export function Drawer(props: DrawerProps): JSX.Element | null {
-  const { open, title, subtitle, onClose, children, footer, width = "md" } = props;
-  const ref = useDialogFocus(open, onClose);
+  const { open, title, subtitle, onClose, children, footer, width = "md", dirty } = props;
+  const focus = useDialogFocus(open, onClose, dirty ?? false);
   if (!open) return null;
   return (
     <div
       className="drawer-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) focus.requestClose();
       }}
     >
       <div
-        ref={ref}
+        ref={focus.ref}
         className={`drawer drawer--${width}`}
         role="dialog"
         aria-modal="true"
@@ -562,10 +730,15 @@ export function Drawer(props: DrawerProps): JSX.Element | null {
             <h2 className="modal__title">{title}</h2>
             {subtitle && <p className="modal__subtitle">{subtitle}</p>}
           </div>
-          <button type="button" className="icon-button" aria-label="关闭抽屉" onClick={onClose}>
+          <button type="button" className="icon-button" aria-label="关闭抽屉" onClick={focus.requestClose}>
             <IconX size={16} />
           </button>
         </header>
+        <DialogDirtyGuard
+          guarded={focus.guarded}
+          onKeepEditing={focus.keepEditing}
+          onDiscard={focus.discardAndClose}
+        />
         <div className="drawer__body">{children}</div>
         {footer && <footer className="drawer__foot">{footer}</footer>}
       </div>
@@ -628,6 +801,173 @@ export function ConfirmDialog(props: ConfirmDialogProps): JSX.Element | null {
       <div className="confirm__description">{description}</div>
       {children}
     </ModalDialog>
+  );
+}
+
+// ---------------------------------------------------- 非侵入式操作回执轨（#64）
+
+export type ToastKind = "ok" | "info" | "warning";
+
+export type ToastInput = {
+  kind?: ToastKind;
+  text: string;
+  /** 覆盖默认 3200ms 的自动收起时长。 */
+  durationMs?: number;
+};
+
+export type Toast = {
+  id: string;
+  kind: ToastKind;
+  text: string;
+  durationMs: number;
+};
+
+const TOAST_DEFAULT_DURATION = 3200;
+const TOAST_MAX = 4;
+
+// 回执队列只活在内存里：不写 localStorage，也不落任何持久存储。
+let toastItems: Toast[] = [];
+let toastSeq = 0;
+const toastListeners = new Set<() => void>();
+
+function emitToasts(): void {
+  for (const listener of toastListeners) listener();
+}
+
+function subscribeToasts(listener: () => void): () => void {
+  toastListeners.add(listener);
+  return () => {
+    toastListeners.delete(listener);
+  };
+}
+
+function getToastSnapshot(): Toast[] {
+  return toastItems;
+}
+
+/** pushToast 推送一条操作回执；不抢焦点、不写本地存储，返回回执 id。 */
+export function pushToast(input: ToastInput): string {
+  const id = `toast-${++toastSeq}`;
+  const durationMs =
+    typeof input.durationMs === "number" && Number.isFinite(input.durationMs) && input.durationMs > 0
+      ? input.durationMs
+      : TOAST_DEFAULT_DURATION;
+  const next: Toast = { id, kind: input.kind ?? "info", text: input.text, durationMs };
+  toastItems = [...toastItems, next].slice(-TOAST_MAX);
+  emitToasts();
+  return id;
+}
+
+/** dismissToast 收起一条回执（点关闭按钮或到时自动收起）。 */
+export function dismissToast(id: string): void {
+  if (!toastItems.some((item) => item.id === id)) return;
+  toastItems = toastItems.filter((item) => item.id !== id);
+  emitToasts();
+}
+
+/** clearToasts 清空所有回执（退出登录或测试收尾时用）。 */
+export function clearToasts(): void {
+  if (toastItems.length === 0) return;
+  toastItems = [];
+  emitToasts();
+}
+
+const TOAST_TICK: Record<ToastKind, string> = {
+  ok: "tick--ok",
+  info: "tick--readonly",
+  warning: "tick--pending",
+};
+
+/** ToastRailItem 是一条回执：悬停或键盘焦点落入时暂停自动收起倒计时，离开后接着走。 */
+function ToastRailItem(props: { toast: Toast }): JSX.Element {
+  const { toast } = props;
+  const [paused, setPaused] = useState(false);
+  const remainingRef = useRef(toast.durationMs);
+
+  useEffect(() => {
+    if (paused) return;
+    const startedAt = Date.now();
+    const handle = window.setTimeout(() => {
+      dismissToast(toast.id);
+    }, remainingRef.current);
+    return () => {
+      window.clearTimeout(handle);
+      const elapsed = Date.now() - startedAt;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+    };
+  }, [paused, toast.id]);
+
+  const onBlurCapture = (event: React.FocusEvent<HTMLDivElement>) => {
+    const next = event.relatedTarget as Node | null;
+    if (next && event.currentTarget.contains(next)) return;
+    setPaused(false);
+  };
+
+  return (
+    <div
+      className={`toast toast--${toast.kind}`}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocusCapture={() => setPaused(true)}
+      onBlurCapture={onBlurCapture}
+    >
+      <span className={`tick ${TOAST_TICK[toast.kind]}`} aria-hidden="true" />
+      <span className="toast__text">{toast.text}</span>
+      <button
+        type="button"
+        className="icon-button toast__close"
+        aria-label="关闭通知"
+        title="关闭通知"
+        onClick={() => dismissToast(toast.id)}
+      >
+        <IconX size={14} />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * ToastHost 挂在已登录工作台外壳末尾：
+ *   * 常驻一个 .sr-only 的 aria-live="polite" 播报区，读屏能听到最新一条回执；
+ *   * 有活跃回执时渲染 .toast-rail（role="region" aria-label="操作通知"）；
+ *   * 不抢焦点、不写本地存储。
+ */
+export function ToastHost(): JSX.Element {
+  const toasts = useSyncExternalStore(subscribeToasts, getToastSnapshot, getToastSnapshot);
+  const announcement = toasts[toasts.length - 1]?.text ?? "";
+  return (
+    <>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement}
+      </div>
+      {toasts.length > 0 && (
+        <div className="toast-rail" role="region" aria-label="操作通知">
+          {toasts.map((toast) => (
+            <ToastRailItem key={toast.id} toast={toast} />
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+// -------------------------------------------------- 账本骨架占位（#64）
+
+/** SkeletonRows 是账本 / 列表的加载骨架：脉动线条仅作占位，prefers-reduced-motion 下静止。 */
+export function SkeletonRows(props: { rows?: number; label?: string }): JSX.Element {
+  const count = Math.max(1, Math.round(props.rows ?? 3));
+  const label = props.label ?? "正在读取";
+  return (
+    <div className="skeleton-rows" role="status" aria-busy="true" aria-label={label}>
+      {Array.from({ length: count }, (_, index) => (
+        <span
+          key={index}
+          className="skeleton-line"
+          style={{ width: `${100 - (index % 3) * 12}%` }}
+          aria-hidden="true"
+        />
+      ))}
+    </div>
   );
 }
 

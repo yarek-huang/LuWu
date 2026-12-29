@@ -18,16 +18,25 @@ import {
   ModalDialog,
   RESOLVE_REASON_CHIPS,
   SegmentedTabs,
+  SkeletonRows,
   TextInput,
   ThemeSwitcher,
+  ToastHost,
+  clearToasts,
+  dismissToast,
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
+  pushToast,
   useTheme,
   type ThemeMode,
 } from "./controls";
 import { IconInbox, IconInfo, IconX } from "./icons";
 
 afterEach(() => {
+  act(() => {
+    clearToasts();
+  });
+  vi.useRealTimers();
   delete document.documentElement.dataset.theme;
   window.localStorage.clear();
   vi.restoreAllMocks();
@@ -924,5 +933,261 @@ describe("BlockResolveDialog 的解除原因说明（#56）", () => {
     expect(within(popover).getByText("说明人工完成了什么处置使该终端不再等待；解除后移出待处理，后续若再次阻塞会记为新一次发生。")).toBeTruthy();
     expect(within(popover).getByText("已在终端里确认")).toBeTruthy();
     expect(within(popover).getByText("已补充权限并继续运行")).toBeTruthy();
+  });
+});
+
+describe("LIFO 模态栈与焦点闭环（#64）", () => {
+  function StackedHarness(): JSX.Element {
+    const [drawerOpen, setDrawerOpen] = useState(true);
+    const [modalOpen, setModalOpen] = useState(false);
+    const [title, setTitle] = useState("初始分工");
+    return (
+      <div>
+        <Drawer open={drawerOpen} title="创建分工" onClose={() => setDrawerOpen(false)}>
+          <label className="field">
+            <span className="field__label">分工名称</span>
+            <input
+              aria-label="分工名称"
+              className="input"
+              value={title}
+              onChange={(ev) => setTitle(ev.target.value)}
+            />
+          </label>
+          <button type="button" onClick={() => setModalOpen(true)}>
+            就地新建 Bot
+          </button>
+        </Drawer>
+        <ModalDialog open={modalOpen} title="就地新建 Bot" onClose={() => setModalOpen(false)}>
+          <input aria-label="Bot 名称" className="input" />
+        </ModalDialog>
+      </div>
+    );
+  }
+
+  it("双层 Drawer + ModalDialog：Escape 只关顶层 ModalDialog，底层抽屉与输入原样保留", () => {
+    render(<StackedHarness />);
+    const drawer = screen.getByRole("dialog", { name: "创建分工" });
+    const input = within(drawer).getByLabelText("分工名称") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "新分工草稿" } });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "就地新建 Bot" }));
+    expect(screen.getAllByRole("dialog").length).toBe(2);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "就地新建 Bot" })).toBeNull();
+    const stillDrawer = screen.getByRole("dialog", { name: "创建分工" });
+    expect((within(stillDrawer).getByLabelText("分工名称") as HTMLInputElement).value).toBe("新分工草稿");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("Tab / Shift+Tab 在栈顶对话框的可聚焦元素间首尾循环，焦点不逃逸", () => {
+    render(
+      <div>
+        <button type="button">页面上层按钮</button>
+        <ModalDialog open title="焦点环" onClose={() => undefined} footer={<button type="button">保存</button>}>
+          <input aria-label="名称" className="input" />
+        </ModalDialog>
+      </div>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "焦点环" });
+    const close = within(dialog).getByRole("button", { name: "关闭" });
+    const save = within(dialog).getByRole("button", { name: "保存" });
+
+    // 打开后焦点在首个表单控件。
+    expect(document.activeElement).toBe(within(dialog).getByLabelText("名称"));
+
+    save.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+
+    close.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+
+    // 焦点在对话框外（页面上层按钮）时，Tab / Shift+Tab 都拉回对话框两端。
+    const outside = screen.getByRole("button", { name: "页面上层按钮" });
+    outside.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+
+    outside.focus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+  });
+
+  it("脏表单：Escape / 点遮罩 / 关闭按钮都只展开确认条，确认放弃后才关闭", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <ModalDialog open dirty title="编辑分工" onClose={onClose}>
+        <input aria-label="分工名称" className="input" defaultValue="草稿" />
+      </ModalDialog>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "编辑分工" });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    const guard = within(dialog).getByRole("alert");
+    expect(guard.textContent).toContain("表单有未保存的改动");
+    expect(within(dialog).getByRole("button", { name: "继续编辑" })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "放弃更改并关闭" }).className).toContain("button--danger");
+    expect(dialog.querySelector(".dialog-dirty-guard")).toBeTruthy();
+
+    // 继续编辑：收起确认条、留在对话框并恢复原有焦点。
+    fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑" }));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // 点遮罩：同样不关闭。
+    const backdrop = dialog.parentElement as HTMLElement;
+    expect(backdrop.className).toContain("modal-backdrop");
+    fireEvent.mouseDown(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole("alert")).toBeTruthy();
+
+    // 关闭按钮：同样不关闭。
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole("alert")).toBeTruthy();
+
+    // 确认放弃才真正关闭。
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 表单不再脏时，确认条自动收起。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      within(screen.getByRole("dialog", { name: "编辑分工" })).getByRole("alert"),
+    ).toBeTruthy();
+    rerender(
+      <ModalDialog open dirty={false} title="编辑分工" onClose={onClose}>
+        <input aria-label="分工名称" className="input" defaultValue="草稿" />
+      </ModalDialog>,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Drawer 也支持 dirty：关闭抽屉按钮先弹出放弃确认条", () => {
+    const onClose = vi.fn();
+    render(
+      <Drawer open dirty title="任务详情" onClose={onClose}>
+        <input aria-label="任务标题" className="input" defaultValue="草稿" />
+      </Drawer>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "任务详情" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭抽屉" }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("操作回执轨 ToastHost（#64）", () => {
+  it("aria-live 播报、具名 region、状态刻度与关闭按钮；不写 localStorage", () => {
+    const { container } = render(<ToastHost />);
+    const live = container.querySelector('[aria-live="polite"]') as HTMLElement;
+    expect(live.className).toBe("sr-only");
+    expect(live.textContent).toBe("");
+    expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+
+    let id = "";
+    act(() => {
+      id = pushToast({ kind: "ok", text: "已退出恢复只读模式" });
+    });
+    expect(id).toMatch(/^toast-/);
+    expect(live.textContent).toBe("已退出恢复只读模式");
+
+    const rail = screen.getByRole("region", { name: "操作通知" });
+    expect(within(rail).getByText("已退出恢复只读模式")).toBeTruthy();
+    expect(rail.querySelector(".toast .tick")).toBeTruthy();
+    expect(within(rail).getByRole("button", { name: "关闭通知" })).toBeTruthy();
+    expect(window.localStorage.length).toBe(0);
+
+    fireEvent.click(within(rail).getByRole("button", { name: "关闭通知" }));
+    expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+    expect(live.textContent).toBe("");
+
+    act(() => {
+      pushToast({ kind: "warning", text: "存在存储故障" });
+    });
+    act(() => {
+      dismissToast("toast-not-exist");
+    });
+    expect(screen.getByRole("region", { name: "操作通知" }).textContent).toContain("存在存储故障");
+    act(() => {
+      clearToasts();
+    });
+    expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+  });
+
+  it("默认 3200ms 自动收起；悬停暂停倒计时，离开后接着走", () => {
+    vi.useFakeTimers();
+    render(<ToastHost />);
+    act(() => {
+      pushToast({ kind: "info", text: "正在保存" });
+    });
+    const rail = screen.getByRole("region", { name: "操作通知" });
+    const toast = rail.querySelector(".toast") as HTMLElement;
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    fireEvent.mouseEnter(toast);
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(screen.getByRole("region", { name: "操作通知" })).toBeTruthy();
+
+    fireEvent.mouseLeave(toast);
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(screen.getByRole("region", { name: "操作通知" })).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+  });
+
+  it("键盘焦点落入通知内同样暂停，移出后恢复；durationMs 可覆盖默认时长", () => {
+    vi.useFakeTimers();
+    render(<ToastHost />);
+    act(() => {
+      pushToast({ kind: "ok", text: "已复制", durationMs: 1000 });
+    });
+    const rail = screen.getByRole("region", { name: "操作通知" });
+    const closeBtn = within(rail).getByRole("button", { name: "关闭通知" });
+    act(() => {
+      closeBtn.focus();
+    });
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByRole("region", { name: "操作通知" })).toBeTruthy();
+
+    act(() => {
+      closeBtn.blur();
+    });
+    act(() => {
+      vi.advanceTimersByTime(1200);
+    });
+    expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+  });
+});
+
+describe("账本骨架 SkeletonRows（#64）", () => {
+  it("aria-busy 占位与可配置行数", () => {
+    const { container, rerender } = render(<SkeletonRows rows={4} label="正在读取任务" />);
+    const skeleton = screen.getByRole("status", { name: "正在读取任务" });
+    expect(skeleton.getAttribute("aria-busy")).toBe("true");
+    expect(skeleton.className).toBe("skeleton-rows");
+    expect(container.querySelectorAll(".skeleton-line").length).toBe(4);
+
+    rerender(<SkeletonRows />);
+    expect(container.querySelectorAll(".skeleton-line").length).toBe(3);
+    expect(screen.getByRole("status", { name: "正在读取" })).toBeTruthy();
   });
 });
