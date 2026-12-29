@@ -1343,7 +1343,6 @@ export function App(props: {
               value={quickProjectName}
               onChange={(ev) => setQuickProjectName(ev.target.value)}
               placeholder="例如：LuWu 控制面"
-              autoFocus
             />
           </Field>
         </form>

@@ -49,25 +49,8 @@ const BOTTOM_PX_STEP = 24;
 
 // 分隔条的命中区（WCAG 2.2 · 2.5.8 最小 24×24）：视觉上仍是 10px 的细条（背景只画
 // 在 content-box），命中区用透明内边距扩到 24px，再用负外边距把版面占位收回 10px。
-const GUTTER_HIT_VERTICAL: CSSProperties = {
-  position: "relative",
-  width: 24,
-  padding: "0 7px",
-  marginLeft: -7,
-  marginRight: -7,
-  backgroundClip: "content-box",
-  justifySelf: "center",
-};
-
-const GUTTER_HIT_HORIZONTAL: CSSProperties = {
-  position: "relative",
-  height: 24,
-  padding: "7px 0",
-  marginTop: -7,
-  marginBottom: -7,
-  backgroundClip: "content-box",
-  alignSelf: "center",
-};
+// 这组属性在 styles.css 的 `.dock-gutter--vertical / --horizontal` 类规则里（合流后
+// 从内联样式收进去的），这里不再逐项写内联。
 
 function clampNumber(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -481,7 +464,6 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           aria-valuenow={rightPct}
           tabIndex={0}
           className="dock-gutter dock-gutter--vertical"
-          style={GUTTER_HIT_VERTICAL}
           onPointerDown={onPointerDownRight}
           onKeyDown={onKeyDownRight}
         >
@@ -513,7 +495,6 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           aria-valuenow={bottomPx}
           tabIndex={0}
           className="dock-gutter dock-gutter--horizontal"
-          style={GUTTER_HIT_HORIZONTAL}
           onPointerDown={onPointerDownBottom}
           onKeyDown={onKeyDownBottom}
         >
@@ -578,20 +559,7 @@ export function TerminalDock(props: TerminalDockProps): JSX.Element {
           </div>
 
           {minimized && (
-            <div
-              className="terminal-dock__summary"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "6px 10px",
-                padding: "6px 10px",
-                borderBottom: "1px solid var(--terminal-rule)",
-                background: "var(--terminal-bg)",
-                color: "var(--terminal-ink)",
-                fontSize: 12.5,
-              }}
-            >
+            <div className="terminal-dock__summary">
               <span
                 className={`tick tick--${processTick(session)}`}
                 aria-hidden="true"

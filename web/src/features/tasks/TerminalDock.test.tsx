@@ -394,9 +394,11 @@ describe("终端停靠舱盲审修复（#73）", () => {
     await waitFor(() => expect(screen.getByText("本任务终端")).toBeTruthy());
 
     const bottom = screen.getByRole("separator", { name: "调整终端高度" });
-    // 命中区扩到 24px（视觉仍 10px：背景只画在 content-box）。
-    expect(bottom.style.height).toBe("24px");
-    expect(bottom.style.backgroundClip).toBe("content-box");
+    // 命中区扩到 24px（视觉仍 10px：背景只画在 content-box）——合流补录后这组
+    // 属性在 styles.css 的 `.dock-gutter--vertical / --horizontal` 类规则里，
+    // 这里核对分隔条挂着对应的方向类（不再写内联样式）。
+    expect(bottom.className).toContain("dock-gutter--horizontal");
+    expect(bottom.getAttribute("style")).toBeNull();
 
     const taller = within(bottom).getByRole("button", { name: "放宽终端高度（分隔条上移）" });
     const shorter = within(bottom).getByRole("button", { name: "收窄终端高度（分隔条下移）" });
@@ -419,7 +421,8 @@ describe("终端停靠舱盲审修复（#73）", () => {
     // 右侧分屏：收窄 = 终端列变窄（比例减小），放宽 = 变大。
     fireEvent.click(screen.getByRole("button", { name: /右侧分屏/ }));
     const right = screen.getByRole("separator", { name: "调整终端宽度" });
-    expect(right.style.width).toBe("24px");
+    expect(right.className).toContain("dock-gutter--vertical");
+    expect(right.getAttribute("style")).toBeNull();
     const narrower = within(right).getByRole("button", { name: "收窄终端宽度（分隔条右移）" });
     const wider = within(right).getByRole("button", { name: "放宽终端宽度（分隔条左移）" });
     fireEvent.click(narrower);

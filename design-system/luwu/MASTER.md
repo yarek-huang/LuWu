@@ -175,7 +175,7 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | `.copy-btn` / `.copy-btn--copied` | 一键复制按钮：固定 `24×24`，进入 1.5s「已复制」态只换图标与语义色，尺寸不变。 |
 | `.triage-layout` / `.triage-panel` | 收件箱现场快处分屏（左待处理列表 + 右 `minmax(420px, 50%)` 现场终端面板；`<= 1024px` 叠放）。`.triage-panel__head` / `__body` / `__resolve`（粘性底栏：快捷芯片 + 输入框 + 确认解除）。 |
 | `.workbench-with-dock` / `--right` | 统一任务编排台 + 常驻终端停靠栏：默认上下排布，`--right` 左右分屏 `minmax(0, 1fr) minmax(380px, 46%)`，`<= 1100px` 回退上下。 |
-| `.terminal-dock` | 常驻终端停靠栏：`.terminal-dock__toolbar` 顶条；`--minimized` 用 `display: none` 只藏 `.terminal__surface`（不卸载组件、保留连接），顶条仍显示会话状态与阻塞徽标；`--focus` 全屏覆盖层。 |
+| `.terminal-dock` | 常驻终端停靠栏：`.terminal-dock__toolbar` 顶条；`--minimized` 只藏 `.terminal__surface`（不卸载组件、保留连接），顶条常驻 `.terminal-dock__summary` 四格事实条（`FactsSummary`，`role="group" aria-label="四类状态"`）与待处理阻塞徽标（`.badge--danger`「待处理阻塞 N」）；`--focus` 全屏覆盖层，专注态默认收起状态面板、可用顶条「显示状态 / 隐藏状态」呼出。 |
 
 ## 7. 两段式项目空间外壳与头部原语（#52）
 
@@ -248,3 +248,5 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | 尺寸变化后的 xterm 适配（`refitKey`） | `TerminalPane` 的可选 prop `refitKey?: number`：变化时只 `fitRef.current?.fit()` 一次；**绝不**通过改 `key` 重挂面板（会断开 WebSocket 与 epoch）。`TerminalDock` 在尺寸提交（拖拽结束 / 键盘步进）后递增它。 |
 | 富状态会话标签 | `siblings.length > 1` 的切换芯片里，会话名旁加 `<span className="tick tick--…" aria-hidden="true" />`（`tickOf("process", item.facts.process)`）与已有的 `pending_blocks` 徽标。 |
 | 只读终端接管引导 | `TerminalPane` 的 `Notice` 支持可选 `action?: { label: string; run: () => void }`：只读时 `onData` 被拒的通知带「立即接管输入」按钮（`.terminal__notice` 内 `.terminal__notice-action`），点击才调用 `takeControl(false)`，`busy` 或 `writable` 时禁用；**绝不自动接管**。可写态且存在 `expiresAt` 时，`terminal__mode` 旁显示「输入权 HH:mm 到期」（`.terminal__expiry`，等宽数字）。 |
+| 分隔条 `role="separator"` 的免拖拽替代与 24px 命中区（`DockGutterButtons`，#73） | 两根 `role="separator"`（`aria-orientation="vertical"` 宽度 / `"horizontal"` 高度，`aria-valuemin / aria-valuemax / aria-valuenow` 随比例同步）内各渲染一对 `button.terminal__button.terminal__button--view`：「收窄 / 放宽」，`aria-label` 原样包含可见文字并带方向（如「收窄终端宽度（分隔条右移）」），单击步进与键盘方向键完全一致（宽度 ±2%、高度 ±24px），同样夹范围、写 `localStorage`、递增 `refitKey`；按钮 `stopPropagation` 吃掉 `pointerdown` / `click`，点按钮不会启动拖拽。命中区 24px（WCAG 2.2 · 2.5.8）：`.dock-gutter--vertical / --horizontal` 透明内边距 + 负外边距把版面占位收回 10px，`background-clip: content-box` 让视觉仍是 10px 细条（hover / focus-visible 用 `background-color` 变色，不用 `background` 简写以免重置 `background-clip`）。 |
+| 终端读屏镜像区（`TerminalPane`，#73） | xterm 以 `screenReaderMode: true` 创建；旁挂 `.sr-only` 镜像区 `<div role="log" aria-live="polite" aria-atomic="false" aria-label="终端最近输出">`，经 `stripAnsiText` 去掉 CSI / OSC 等转义后只保留最近 20 行（2000 字符上限），在 `onScreen` / `onOutput` 用 `TextDecoder({ stream: true })` 流式解码字节**副本**，不触碰写入 xterm 的字节本体；换会话 / 重连清空。`.xterm-helper-textarea` 的 `aria-label` 写成「终端会话 <名称>，只读 / 可写」。可写终端内按键仍归终端程序（`Escape` 避让不变）。 |

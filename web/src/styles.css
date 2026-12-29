@@ -2896,6 +2896,20 @@ select.input {
   font-size: 12.5px;
 }
 
+/* 折叠态摘要条（#73）：顶条常驻进程刻度、会话名、四类状态与待处理阻塞徽标。
+   样式原为内联，合流后收进类规则（同工时只改呈现，不改渲染与状态）。 */
+.terminal-dock__summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--terminal-rule);
+  background: var(--terminal-bg);
+  color: var(--terminal-ink);
+  font-size: 12.5px;
+}
+
 /* 收起只藏画布区（display: none 不改 DOM，连接保持），顶条仍显示状态与阻塞。 */
 .terminal-dock--minimized .terminal__surface {
   display: none;
@@ -3200,28 +3214,41 @@ select.input {
 }
 
 .dock-gutter {
+  position: relative;
   border-radius: 3px;
+  /* 命中区 24px（WCAG 2.2 · 2.5.8），视觉仍是 10px 细条：背景只画在 content-box。 */
   background: var(--border-subtle);
+  background-clip: content-box;
   touch-action: none;
   transition: background-color 120ms linear;
 }
 
 .dock-gutter--vertical {
-  width: 10px;
+  width: 24px;
+  padding: 0 7px;
+  margin-left: -7px;
+  margin-right: -7px;
+  justify-self: center;
   align-self: stretch;
   min-height: 48px;
   cursor: col-resize;
 }
 
 .dock-gutter--horizontal {
-  height: 10px;
+  height: 24px;
+  padding: 7px 0;
+  margin-top: -7px;
+  margin-bottom: -7px;
+  align-self: center;
   justify-self: stretch;
   cursor: row-resize;
 }
 
 .dock-gutter:hover,
 .dock-gutter:focus-visible {
-  background: var(--fact-action);
+  /* 用 background-color 而不是 background 简写：简写会把 background-clip 重置回
+     border-box，24px 命中区就整块变色了。 */
+  background-color: var(--fact-action);
 }
 
 .terminal__expiry {
