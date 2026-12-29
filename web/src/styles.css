@@ -3121,3 +3121,99 @@ select.input {
     animation: none;
   }
 }
+
+/* ------------------------------------- 统一编排台与常驻终端舱（#70） */
+
+.master-detail--collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.dock-quickswitch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.revision-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--fact-pending);
+  border-radius: 4px;
+  background: var(--fact-pending-soft);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.badge--situation,
+.acceptance-capsule {
+  white-space: nowrap;
+}
+
+.blockers__actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.blockers__action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dock-gutter {
+  border-radius: 3px;
+  background: var(--border-subtle);
+  touch-action: none;
+  transition: background-color 120ms linear;
+}
+
+.dock-gutter--vertical {
+  width: 10px;
+  align-self: stretch;
+  min-height: 48px;
+  cursor: col-resize;
+}
+
+.dock-gutter--horizontal {
+  height: 10px;
+  justify-self: stretch;
+  cursor: row-resize;
+}
+
+.dock-gutter:hover,
+.dock-gutter:focus-visible {
+  background: var(--fact-action);
+}
+
+.terminal__expiry {
+  margin-left: 6px;
+  color: var(--terminal-dim);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal__notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.terminal__notice-action {
+  margin-left: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-gutter {
+    transition: none !important;
+  }
+}

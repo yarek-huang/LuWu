@@ -38,9 +38,19 @@ export type TerminalPaneProps = {
   now?: () => number;
   /** 测试注入点：替换真实 WebSocket。 */
   socketFactory?: (url: string) => SocketLike;
+  /**
+   * 停靠栏尺寸变化后递增，让 xterm 重新适配列宽行数；绝不通过换 key 重挂面板
+   * （那会断开 WebSocket 与 epoch）。
+   */
+  refitKey?: number;
 };
 
-type Notice = { kind: "info" | "refused"; text: string };
+type Notice = {
+  kind: "info" | "refused";
+  text: string;
+  /** 可选跟进动作（如只读输入被拒时的「立即接管输入」）；绝不自动执行，必须用户点击。 */
+  action?: { label: string; run: () => void };
+};
 
 /** 视口高度档位：标准 380px / 加高 560px / 专注全屏（固定覆盖层）。 */
 type Viewport = "standard" | "tall" | "focus";
@@ -106,7 +116,11 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const [viewport, setViewport] = useState<Viewport>("standard");
   // 换会话那一帧里上一条连接的写权还没被清掉：连接号对不上就按只读看
   // （服务端会把我们送上去的 connection_id 原样回报回来，见 attached）。
-  const live = state.connectionId === connectionId ? state : { writable: false, controlEpoch: 0, connectionId };
+  const live: ControlState =
+    state.connectionId === connectionId ? state : { writable: false, controlEpoch: 0, connectionId };
+  // 接管/释放的回调在 xterm 的事件里被引用；用 ref 指向「此刻」的那一个，
+  // 不把 takeControl 塞进建连 effect 的依赖里（那会每次渲染重开连接）。
+  const takeControlRef = useRef<(takeover: boolean) => void>(() => undefined);
 
   // xterm 实例：字节按序写入，写完后才 ack 给服务端。
   useEffect(() => {
@@ -218,7 +232,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       }
       const sent = conn.sendInput(bytes);
       if (!sent) {
-        setNotice({ kind: "refused", text: "当前是只读，接管输入后才能输入。" });
+        // 只读被拒：给出「立即接管输入」按钮，但绝不自动接管——仍要用户显式点击。
+        setNotice({
+          kind: "refused",
+          text: "当前是只读，接管输入后才能输入。",
+          action: { label: "立即接管输入", run: () => void takeControlRef.current(false) },
+        });
       }
     });
     const resizeSub = term.onResize(({ cols, rows }) => conn.sendResize(cols, rows));
@@ -291,6 +310,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     },
     [client, connectionId, control.control_epoch, live.controlEpoch, sessionId],
   );
+  takeControlRef.current = (takeover: boolean) => void takeControl(takeover);
 
   const release = useCallback(async () => {
     const conn = connRef.current;
@@ -331,6 +351,15 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     }
   }, [viewport]);
 
+  // 停靠栏分隔条拖动 / 键盘调节后，refitKey 变化只重新 fit 一次；不重建连接。
+  useEffect(() => {
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // 布局尚未就绪时忽略，下一次尺寸变化再试。
+    }
+  }, [props.refitKey]);
+
   // 专注全屏下 Escape 退出——但只在只读时：可写时 ESC 属于终端程序
   // （vim / claude / codex 都用它），界面不能截走。
   useEffect(() => {
@@ -363,6 +392,9 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             >
               {writable ? `可写 · epoch ${live.controlEpoch}` : "只读"}
             </span>
+            {writable && typeof live.expiresAt === "number" && live.expiresAt > 0 && (
+              <span className="terminal__expiry label">{`输入权 ${clockOf(live.expiresAt)} 到期`}</span>
+            )}
           </div>
           <div className="terminal__view" role="group" aria-label="视口高度">
             {VIEWPORTS.map((option) => (
@@ -428,11 +460,28 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
           className={`terminal__notice${notice.kind === "refused" ? " terminal__notice--refused" : ""}`}
           role="status"
         >
-          {notice.text}
+          <span>{notice.text}</span>
+          {notice.action && (
+            <button
+              type="button"
+              className="button button--sm terminal__notice-action"
+              disabled={busy || writable}
+              onClick={() => notice.action?.run()}
+            >
+              {notice.action.label}
+            </button>
+          )}
         </div>
       </div>
     </section>
   );
+}
+
+/** clockOf 把到期时间戳（毫秒）显示成本地 HH:mm。 */
+function clockOf(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function wsOrigin(): string {

@@ -8,13 +8,14 @@
 //   * 候选版本不会因新交付静默自动切换：review_due 的候选必须由人重新确认；
 //   * 证据冲突解决不等于强制通过：裁决之后仍需要当前有效的通过证据。
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type {
   AcceptanceInputSuggestionView,
   AcceptanceItemVerdictView,
   AcceptanceReviewView,
   AvailabilityCheckView,
+  BlockerView,
   CandidateSetInput,
   CandidateView,
   DeliveryView,
@@ -44,7 +45,7 @@ import {
   pushToast,
   useAction,
 } from "../ui/controls";
-import { BlockerList } from "./AssignmentPanel";
+import { BlockerList, type BlockerAction } from "./AssignmentPanel";
 
 export type AcceptancePanelProps = {
   client: LuWuClient;
@@ -58,6 +59,8 @@ export type AcceptancePanelProps = {
   repositories?: RepositoryView[];
   materials?: MaterialView[];
   nodes?: NodeView[];
+  /** 可选：从验收阻塞一键回到分工推进页签复核交付（由 TaskWorkbench 提供）。 */
+  onGoAssignments?: () => void;
 };
 
 // ------------------------------------------------------------------ 枚举口径
@@ -170,6 +173,7 @@ function shortOid(oid: string): string {
 export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const { client, taskId, taskRevision, taskState, onChanged } = props;
   const { task: propTask, repositories: propRepositories, materials: propMaterials, nodes: propNodes } = props;
+  const onGoAssignments = props.onGoAssignments;
 
   const [view, setView] = useState<AcceptanceReviewView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -311,6 +315,54 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const canReviewConflict = typeof client.reviewEvidenceConflict === "function";
   const currentRevision = view?.task_revision ?? taskRevision;
 
+  // 未决冲突区的锚点：「去裁决冲突」把焦点落到冲突区的第一个可操作控件上。
+  const conflictSectionRef = useRef<HTMLElement | null>(null);
+  const focusConflicts = useCallback(() => {
+    const section = conflictSectionRef.current;
+    if (!section) return;
+    if (typeof section.scrollIntoView === "function") {
+      try {
+        section.scrollIntoView({ block: "start" });
+      } catch {
+        // 测试环境或不支持滚动参数时忽略，仍把焦点移过去。
+      }
+    }
+    const target =
+      typeof section.querySelector === "function"
+        ? section.querySelector<HTMLElement>("button, [href], input, select, textarea, [tabindex]")
+        : null;
+    if (target && typeof target.focus === "function") target.focus();
+  }, []);
+
+  /**
+   * 可行动阻塞：只为真实存在的验收阻塞码给出就地修复入口；未知码不给动作。
+   * 对应的抽屉 / 页签都已在 #67 落地，这里只是把入口挪到阻塞项旁边。
+   */
+  const acceptanceActions = useCallback(
+    (blocker: BlockerView): BlockerAction[] => {
+      switch (blocker.code) {
+        case "MISSING_REPO_CANDIDATE":
+          return canAssembleCandidates
+            ? [{ label: "装配候选版本清单", onClick: () => setCandidateDrawerOpen(true) }]
+            : [];
+        case "MISSING_EVIDENCE":
+        case "EVIDENCE_STALE":
+        case "EVIDENCE_FAILED":
+        case "EVIDENCE_UNVERIFIED":
+          return canCreateEvidence ? [{ label: "登记验收证据", onClick: () => setEvidenceDrawerOpen(true) }] : [];
+        case "EVIDENCE_CONFLICT":
+          return [{ label: "去裁决冲突", onClick: focusConflicts }];
+        case "ASSIGNMENT_DELIVERY_NOT_CONFIRMED": {
+          const go = onGoAssignments;
+          return go ? [{ label: "去复核交付", onClick: go }] : [];
+        }
+        default:
+          return [];
+      }
+    },
+    [canAssembleCandidates, canCreateEvidence, focusConflicts, onGoAssignments],
+  );
+
   return (
     <section className="section" aria-label="验收">
       <h4 className="section__title">人工验收</h4>
@@ -357,7 +409,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
               ["过期证据", review.stale_evidence_ids.length > 0 ? review.stale_evidence_ids.join("、") : "无"],
             ]}
           />
-          <BlockerList blockers={review.blockers} />
+          <BlockerList blockers={review.blockers} actions={acceptanceActions} />
           {review.changed_inputs.length > 0 && (
             <ul className="blockers" aria-label="变化的输入">
               {review.changed_inputs.map((input, index) => (
@@ -416,7 +468,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
 
       {/* ------------------------------------------------ 未决证据冲突（#67） */}
       {view && openConflicts.length > 0 && (
-        <section className="section danger-zone" aria-label="未决证据冲突">
+        <section className="section danger-zone" aria-label="未决证据冲突" ref={conflictSectionRef}>
           <h4 className="danger-zone__title">
             未决证据冲突 {openConflicts.length} 条（解决前任务不能通过验收）
           </h4>

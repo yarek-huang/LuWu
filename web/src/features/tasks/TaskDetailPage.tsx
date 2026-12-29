@@ -13,10 +13,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import type { FactsView, LuWuClient, TaskView } from "../../api/client";
+import type { AcceptanceReviewView, FactsView, LuWuClient, TaskView } from "../../api/client";
 import { SegmentedTabs, describeError } from "../ui/controls";
 import { taskStateLabel } from "./AcceptancePanel";
-import { TaskWorkbench } from "./TaskWorkbench";
+import { AcceptanceCapsule, TaskWorkbench } from "./TaskWorkbench";
 import { TerminalDock } from "./TerminalDock";
 
 export type TaskDetailPageProps = {
@@ -37,6 +37,7 @@ type DetailView = "overview" | "workbench";
 export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
   const { client, taskId, sessionId } = props;
   const [task, setTask] = useState<TaskView | null>(null);
+  const [review, setReview] = useState<AcceptanceReviewView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<DetailView>("overview");
   // 每次读取带一个序号：换了任务之后，晚到的旧响应不许再写回来。
@@ -45,11 +46,23 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
   const loadTask = useCallback(async () => {
     const ticket = ++loadRef.current;
     setTask(null);
+    setReview(null);
     setError(null);
     try {
       const loaded = await client.getTask(taskId);
       if (ticket !== loadRef.current) return;
       setTask(loaded);
+      // 验收项概览胶囊：验收视图读不到就只显示必需项数，不猜结论。
+      if (typeof client.acceptanceReview === "function") {
+        try {
+          const loadedReview = await client.acceptanceReview(taskId);
+          if (ticket !== loadRef.current) return;
+          setReview(loadedReview ?? null);
+        } catch {
+          if (ticket !== loadRef.current) return;
+          setReview(null);
+        }
+      }
     } catch (err) {
       if (ticket !== loadRef.current) return;
       setError(describeError(err));
@@ -85,6 +98,7 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
           <div className="row__headline">
             <h2 className="task__title">{task.title}</h2>
             <span className="badge">{taskStateLabel(task.state)}</span>
+            <AcceptanceCapsule task={task} review={review} />
             <span className="label mono">修订 {task.revision}</span>
           </div>
           <p className="task__goal">{task.goal}</p>

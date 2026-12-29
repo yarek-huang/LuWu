@@ -17,6 +17,7 @@ import type {
   AssignmentRunSummaryView,
   AssignmentView,
   BindingView,
+  BlockerView,
   BotView,
   DeliveryView,
   DispatchView,
@@ -29,6 +30,7 @@ import type {
   RepositoryView,
   RunView,
 } from "../../api/client";
+import { useBusinessEvents } from "../events/eventBus";
 import type { PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
@@ -38,6 +40,7 @@ import {
   EntityChip,
   Field,
   Facts,
+  InfoTip,
   Select,
   TextArea,
   TextInput,
@@ -388,6 +391,10 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const retryAction = useAction();
   const slotReleaseAction = useAction();
   const editAction = useAction();
+  const probeAction = useAction();
+  const botEnableAction = useAction();
+  // 远端修订提示：编辑抽屉开着时收到事件不覆盖草稿，只亮这条提示，等用户自己点刷新。
+  const [revisionBanner, setRevisionBanner] = useState(false);
 
   const refreshAssignment = useCallback(async () => {
     try {
@@ -455,8 +462,162 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
     setEditOpen(true);
   }, [assignment, editAction]);
 
+  /** 生成 / 重新生成预检：顶部按钮、过期提示与可行动阻塞共用同一段逻辑。 */
+  const generatePreflight = useCallback(async () => {
+    if (revision === undefined) return;
+    await preflightAction.run(async () => {
+      const created = await client.createPreflight(assignmentId, {}, revision);
+      setPreflight(created);
+      setConfirmed(false);
+      // 预检就绪：直接推进到派发确认，免得人再找下一步。
+      setStep(2);
+      await refreshAssignment();
+      await onChanged();
+    });
+  }, [assignmentId, client, onChanged, preflightAction, refreshAssignment, revision]);
+
+  /** 发起节点观测（probe），完成后重跑就绪预演让服务端重新判定。 */
+  const probeNode = useCallback(
+    async (nodeId: string) => {
+      if (typeof client.nodeCheck !== "function") return;
+      await probeAction.run(async () => {
+        await client.nodeCheck(nodeId, { mode: "probe" });
+        if (typeof client.assignmentReadiness === "function") {
+          setReadiness(await client.assignmentReadiness(assignmentId));
+        }
+        await refreshAssignment();
+        await onChanged();
+      });
+    },
+    [assignmentId, client, onChanged, probeAction, refreshAssignment],
+  );
+
+  /** 就地启用 Bot：只影响未来派发，必须带页面读到的修订。 */
+  const enableBot = useCallback(
+    async (botId: string) => {
+      if (typeof client.updateBot !== "function") return;
+      const bot = bots.find((item) => item.id === botId);
+      if (!bot) return;
+      await botEnableAction.run(async () => {
+        await client.updateBot(bot.id, { enabled: true }, bot.revision);
+        if (typeof client.assignmentReadiness === "function") {
+          setReadiness(await client.assignmentReadiness(assignmentId));
+        }
+        await refreshAssignment();
+        await onChanged();
+      });
+    },
+    [assignmentId, bots, botEnableAction, client, onChanged, refreshAssignment],
+  );
+
+  const nodeIdFor = useCallback(
+    (blocker: BlockerView): string | null => {
+      const fromDetails = blocker.details?.node_id;
+      if (typeof fromDetails === "string" && fromDetails !== "") return fromDetails;
+      const fromPlan = readiness?.plan?.node?.node_id ?? preflight?.plan?.node?.node_id;
+      return typeof fromPlan === "string" && fromPlan !== "" ? fromPlan : null;
+    },
+    [preflight, readiness],
+  );
+
+  /**
+   * blockerActions 把真实存在、可一键修复的阻塞码映射成动作；
+   * 不认识的码一律不给动作，绝不编造一个修不了它的按钮。
+   */
+  const blockerActions = useCallback(
+    (blocker: BlockerView): BlockerAction[] => {
+      switch (blocker.code) {
+        case "NODE_IDENTITY_UNVERIFIED": {
+          const nodeId = nodeIdFor(blocker);
+          if (nodeId && typeof client.nodeCheck === "function") {
+            return [{ label: "发起节点观测", onClick: () => void probeNode(nodeId) }];
+          }
+          return [];
+        }
+        case "BINDING_NOT_CONFIRMED":
+        case "BINDING_REQUIRED": {
+          if (canEditAssignment) {
+            return [{ label: "补绑或确认仓库", onClick: openEditAssignment }];
+          }
+          return [];
+        }
+        case "BOT_DISABLED": {
+          const detailBot = blocker.details?.bot_id;
+          const botId = typeof detailBot === "string" && detailBot !== "" ? detailBot : assignment?.bot_id;
+          const bot = bots.find((item) => item.id === botId);
+          if (bot && typeof client.updateBot === "function") {
+            return [
+              {
+                label: "启用该 Bot",
+                hint: "启用只影响未来派发：不会改变已经在进行的执行，也不代表自动派发。",
+                onClick: () => void enableBot(bot.id),
+              },
+            ];
+          }
+          return [];
+        }
+        case "PREFLIGHT_UNUSABLE": {
+          return [{ label: "重新生成预检", onClick: () => void generatePreflight() }];
+        }
+        default:
+          return [];
+      }
+    },
+    [assignment, bots, canEditAssignment, client, enableBot, generatePreflight, nodeIdFor, openEditAssignment, probeNode],
+  );
+
+  // 远端修订：编辑抽屉开着时不覆盖草稿，只在顶部亮提示；运行 / 分工事件到达且
+  // 没有对话框时静默重读当前运行。
+  const runIdRef = useRef(runId);
+  runIdRef.current = runId;
+  const editOpenRef = useRef(editOpen);
+  editOpenRef.current = editOpen;
+
+  const silentRunRefresh = useCallback(
+    async (id: string) => {
+      if (typeof client.getRun !== "function") return;
+      try {
+        setRun(await client.getRun(id));
+      } catch {
+        // 静默：事件驱动的重读失败不打断当前界面，下一次事件或手动「核对」再来。
+      }
+    },
+    [client],
+  );
+
+  useBusinessEvents(() => {
+    const id = runIdRef.current.trim();
+    if (id === "") return;
+    const dialogOpen =
+      editOpenRef.current ||
+      (typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')));
+    if (dialogOpen) {
+      setRevisionBanner(true);
+      return;
+    }
+    setRevisionBanner(false);
+    void silentRunRefresh(id);
+  }, ["run.", "assignment."]);
+
   return (
     <div className="assignment" aria-label={`分工 ${assignmentId}`}>
+      {revisionBanner && (
+        <div className="revision-banner" role="status">
+          <span>服务端状态已更新 ·</span>
+          <button
+            type="button"
+            className="button button--sm"
+            onClick={() => {
+              setRevisionBanner(false);
+              const id = runIdRef.current.trim();
+              if (id !== "") void silentRunRefresh(id);
+              void refreshAssignment();
+            }}
+          >
+            刷新最新状态
+          </button>
+        </div>
+      )}
       <div className="row__headline">
         <span className="row__title">分工</span>
         <span className="label mono">{assignmentId}</span>
@@ -595,31 +756,22 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               type="button"
               className="button button--primary"
               disabled={preflightAction.busy || revision === undefined}
-              onClick={() => {
-                if (revision === undefined) return;
-                void preflightAction.run(async () => {
-                  const created = await client.createPreflight(assignmentId, {}, revision);
-                  setPreflight(created);
-                  setConfirmed(false);
-                  // 预检就绪：直接推进到派发确认，免得人再找下一步。
-                  setStep(2);
-                  await refreshAssignment();
-                  await onChanged();
-                });
-              }}
+              onClick={() => void generatePreflight()}
             >
               生成预检
             </button>
           </div>
           <Alert message={readinessAction.error} />
           <Alert message={preflightAction.error} />
+          <Alert message={probeAction.error} />
+          <Alert message={botEnableAction.error} />
           {readiness && (
             <div className="result" aria-label="就绪预演结果">
               <p className="result__headline">
                 结论 {readiness.verdict} · {readiness.ready ? "就绪" : "有阻塞"}
               </p>
               <p className="label">{readiness.note}</p>
-              <BlockerList blockers={readiness.blockers} />
+              <BlockerList blockers={readiness.blockers} actions={blockerActions} />
             </div>
           )}
           {preflight && (
@@ -629,6 +781,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               projectId={assignment?.project_id}
               onRefresh={setPreflight}
               onPeek={onPeek}
+              actions={blockerActions}
             />
           )}
         </section>
@@ -652,6 +805,19 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                 待确认计划 · 预检 {preflight.verdict} ·{" "}
                 {preflight.stale ? "已过期（现场已变化）" : preflight.expired ? "已失效" : "与确认时一致"}
               </p>
+              {(preflight.stale || preflight.expired) && (
+                <div className="form-row" style={{ alignItems: "center" }}>
+                  <span className="label">现场已变化或预检失效：重新生成一份预检后才能按最新计划派发。</span>
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    disabled={preflightAction.busy || revision === undefined}
+                    onClick={() => void generatePreflight()}
+                  >
+                    重新生成预检
+                  </button>
+                </div>
+              )}
               <Facts
                 rows={[
                   ["预检 ID", <IdWithCopy id={preflight.preflight_id} label="复制预检 ID" />],
@@ -665,7 +831,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                   ["基线", preflight.plan.baseline ? `${preflight.plan.baseline.algorithm} ${preflight.plan.baseline.oid}` : "—"],
                 ]}
               />
-              <BlockerList blockers={preflight.plan.blockers} />
+              <BlockerList blockers={preflight.plan.blockers} actions={blockerActions} />
               {preflight.changes.length > 0 && (
                 <ul className="blockers" aria-label="预检变化">
                   {preflight.changes.map((change, index) => (
@@ -1476,8 +1642,9 @@ function PreflightSummary(props: {
   projectId?: string;
   onRefresh: (next: PreflightView) => void;
   onPeek?: (target: PeekTarget) => void;
+  actions?: (blocker: BlockerView) => BlockerAction[];
 }): JSX.Element {
-  const { client, preflight, projectId, onRefresh, onPeek } = props;
+  const { client, preflight, projectId, onRefresh, onPeek, actions } = props;
   const action = useAction();
   const plan = preflight.plan;
   return (
@@ -1499,7 +1666,7 @@ function PreflightSummary(props: {
           ["基线", plan.baseline ? `${plan.baseline.algorithm} ${plan.baseline.oid}` : "—"],
         ]}
       />
-      <BlockerList blockers={plan.blockers} />
+      <BlockerList blockers={plan.blockers} actions={actions} />
       {plan.warnings.length > 0 && (
         <ul className="blockers">
           {plan.warnings.map((warning, index) => (
@@ -1584,15 +1751,37 @@ function RunFacts(props: { run: RunView }): JSX.Element {
   );
 }
 
-export function BlockerList(props: { blockers: { code: string; message: string }[] }): JSX.Element | null {
+/** BlockerAction 是阻塞码对应的一键修复入口；未知码不给动作。 */
+export type BlockerAction = { label: string; onClick: () => void; hint?: string };
+
+export function BlockerList(props: {
+  blockers: BlockerView[];
+  /** 可选：按阻塞码给出就地修复动作（默认无动作，既有调用点零变化）。 */
+  actions?: (blocker: BlockerView) => BlockerAction[];
+}): JSX.Element | null {
   if (props.blockers.length === 0) return null;
   return (
     <ul className="blockers" aria-label="阻塞项">
-      {props.blockers.map((blocker, index) => (
-        <li key={`${blocker.code}-${index}`}>
-          <span className="label mono">{blocker.code}</span> {blocker.message}
-        </li>
-      ))}
+      {props.blockers.map((blocker, index) => {
+        const actions = props.actions ? props.actions(blocker) : [];
+        return (
+          <li key={`${blocker.code}-${index}`}>
+            <span className="label mono">{blocker.code}</span> {blocker.message}
+            {actions.length > 0 && (
+              <span className="blockers__actions">
+                {actions.map((action) => (
+                  <span className="blockers__action" key={action.label}>
+                    <button type="button" className="button button--sm" onClick={action.onClick}>
+                      {action.label}
+                    </button>
+                    {action.hint && <InfoTip label={action.label} info={action.hint} />}
+                  </span>
+                ))}
+              </span>
+            )}
+          </li>
+        );
+      })}
     </ul>
   );
 }
