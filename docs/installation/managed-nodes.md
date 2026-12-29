@@ -76,7 +76,30 @@ sha256sum "$pkg/luwu-node" | cut -d ' ' -f 1 > "$pkg/luwu-node.sha256"
 
 ## 2. 显式开启
 
-在原有 `serve` 启动参数后增加 `--managed-nodes-dir /srv/luwu-managed`。第一次启用需要重启服务，之后新增托管连接无需改静态配置。请保持原来的数据目录和回环监听设置。容器中使用容器内路径，单独挂载托管目录，保证 UID 10001 可写信任记录，可将软件包和密钥子目录只读挂载。不要把整个个人 SSH 目录交给容器。
+在原有 `serve` 启动参数后增加 `--managed-nodes-dir /srv/luwu-managed`。第一次启用需要重启服务，之后新增托管连接无需改静态配置。请保持原来的数据目录和回环监听设置。
+
+### Docker 部署（compose）
+
+容器根文件系统只读，重建容器也会丢掉容器层，所以托管目录放在宿主机上再挂进容器。容器以固定的 `10001:10001` 运行，宿主上的目录与私钥要先归它所有、权限收紧：
+
+```sh
+sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages
+sudo install -m 0600 -o 10001 -g 10001 ./id_ed25519_node1 ./managed/keys/deploy_key
+```
+
+`compose.yaml` 里挂上托管目录，并让 `command` 带上 `--managed-nodes-dir`（`deploy/docker/compose.yaml` 里有同样的注释示例）：
+
+```yaml
+volumes:
+  - ./managed:/srv/luwu-managed
+  # 托管目录本身要可写（服务在这里写 known_hosts）；密钥与软件包只读即可。
+  - ./managed/keys:/srv/luwu-managed/keys:ro
+  - ./managed/packages:/srv/luwu-managed/packages:ro
+...
+command: ["serve", "--managed-nodes-dir", "/srv/luwu-managed"]
+```
+
+界面「凭据引用」只填文件名（如 `deploy_key`），不写 `keys/` 前缀或路径；私有 HTTPS 仓库的令牌文件放 `./managed/tokens/<name>`（`0600`、属主 `10001:10001`），凭据引用同样只填文件名。不要把整个个人 SSH 目录（如 `~/.ssh`）交给容器；容器里默认也没有转发宿主机的 `SSH_AUTH_SOCK`，`agent` 在容器部署里通常用不了，推荐密钥文件方式。完整步骤见 [Docker 部署](docker.md)。
 
 ## 3. 从节点登记到派发
 

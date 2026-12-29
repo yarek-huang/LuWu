@@ -89,6 +89,43 @@ docker compose logs --tail 20 luwu
 
 日志走标准错误，里面只有服务日志。**一次性引导凭据不会出现在 `docker logs` 里**——入口脚本把带凭据的标准输出直接写进了 tmpfs 上的文件，`serve` 与 `restore` 两条路径都是如此。
 
+### 可选：启用托管接入节点（托管目录与 SSH 凭据引用）
+
+默认启动只跑控制服务本身，不启用[托管接入节点](managed-nodes.md)。要在容器里用托管节点、SSH 凭据引用（以及私有 Git 仓库的令牌凭据），托管目录必须放在宿主机上再挂进容器——容器根文件系统只读，重建容器也会把容器层里的东西丢掉，不能指望容器自己保存。
+
+1. 在宿主机（放 `compose.yaml` 的目录）准备托管目录与密钥目录，属主设为容器运行用户 `10001:10001`、权限 `0700`：
+
+   ```sh
+   sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages
+   ```
+
+2. 把宿主机上预先准备好的**无口令** SSH 私钥放进 `./managed/keys/<name>`，权限 `0600`、属主 `10001:10001`：
+
+   ```sh
+   sudo install -m 0600 -o 10001 -g 10001 ./id_ed25519_node1 ./managed/keys/deploy_key
+   ```
+
+   私有 HTTPS 仓库的令牌文件同样放在托管目录里：`./managed/tokens/<name>`，`0600`、属主 `10001:10001`，第 1 行用户名、第 2 行令牌，格式见[托管节点](managed-nodes.md)第 1 节。
+
+3. 在 `compose.yaml` 里挂载托管目录，并在 `command` 里传 `--managed-nodes-dir`（`compose.yaml` 的 `volumes` 与 `command` 旁边就有同样的注释示例）：
+
+   ```yaml
+   volumes:
+     - ./managed:/srv/luwu-managed
+     # 托管目录本身要可写：服务在这里写 known_hosts。密钥与软件包只读即可：
+     - ./managed/keys:/srv/luwu-managed/keys:ro
+     - ./managed/packages:/srv/luwu-managed/packages:ro
+   ...
+   command: ["serve", "--managed-nodes-dir", "/srv/luwu-managed"]
+   ```
+
+4. `docker compose up -d` 让新的 `command` 与挂载生效，然后在 Web UI 的「凭据引用」里只填**文件名**，例如 `deploy_key`：不写 `keys/` 前缀，也不写任何路径。不用密钥文件时才填 `agent`。
+
+- 凭据引用是「引用」不是「值」：带路径、绝对路径或 `..` 的名字会被直接拒绝；私钥文件权限比 `0600` 宽（组或其他用户可读）也会被拒绝。
+- **不要**为了省事把宿主机个人的 `~/.ssh` 整个目录挂进容器：那等于把操作员的全部私钥交给服务。只放这台节点要用的那一把。
+- `agent` 在容器部署里通常用不了：`compose.yaml` 没有把宿主机的 `SSH_AUTH_SOCK` 传进容器，容器里默认那个 `SSH_AUTH_SOCK` 是空的。容器部署请用上面的密钥文件方式。
+- 第一次启用需要重启服务（上面的 `up -d` 就是一次重启），之后新增托管连接不用再改配置。更多前置目录（`packages/`、`tokens/`、`git_ca_bundle.pem`）见[托管节点](managed-nodes.md)。
+
 ## 5. 取一次性引导凭据
 
 **首选免重启实时签发**：
@@ -240,6 +277,7 @@ docker compose down             # 删除容器（不删 ./data 与 ./backups）
 | `luwu bootstrap` 说控制服务未在运行 | 容器没在跑（`docker compose ps`），或 `LUWU_DATA_DIR` 指到了别的目录：管理文件 `.luwu.admin` 只在服务运行期间存在于数据目录里。 |
 | `docker compose exec` 说容器没在运行 | 服务已退出或被停掉；先 `docker compose ps`，再看 `docker compose logs luwu`。 |
 | 备份或恢复报权限错误 | `./backups` 也必须是 0700、属主 10001；恢复的目标目录必须是新目录。 |
+| 托管节点连不上，日志说「凭据 `keys/<名字>` 权限 … 过宽，应为 0600」或「托管凭据目录 … 不可用」 | 托管目录没挂进容器、属主不对，或私钥权限比 0600 宽。宿主上执行 `sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages` 与 `sudo install -m 0600 -o 10001 -g 10001 <私钥> ./managed/keys/<名字>`，确认 `compose.yaml` 挂了 `./managed:/srv/luwu-managed` 且 `command` 带 `--managed-nodes-dir /srv/luwu-managed`；凭据引用只填文件名（如 `deploy_key`），见第 4 节「可选：启用托管接入节点」。 |
 
 ## 12. GHCR 镜像：人工发布后推送（v0.2.1 已发布）
 

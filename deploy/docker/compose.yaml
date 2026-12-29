@@ -49,6 +49,15 @@ services:
       - ./data:/var/lib/luwu
       # 备份与恢复演练的输出目录，同样由宿主预创建（0700、属主 10001）。
       - ./backups:/var/backups/luwu
+      # 可选：托管接入节点（默认关闭，见 docs/installation/managed-nodes.md）。
+      # 启用时取消下面三行的注释，并把文件末尾的 command 换成带 --managed-nodes-dir 的那条。
+      # 宿主上的托管目录与私钥要先归容器用户 10001:10001 所有（目录 0700、私钥 0600）：
+      #   sudo install -d -m 0700 -o 10001 -g 10001 ./managed ./managed/keys ./managed/packages
+      #   sudo install -m 0600 -o 10001 -g 10001 ./id_ed25519_node1 ./managed/keys/deploy_key
+      # 托管目录本身要可写（服务在这里写 known_hosts），密钥与软件包只读即可，可再叠 :ro：
+      # - ./managed:/srv/luwu-managed
+      # - ./managed/keys:/srv/luwu-managed/keys:ro
+      # - ./managed/packages:/srv/luwu-managed/packages:ro
     tmpfs:
       # 私密运行时目录：一次性引导凭据只落在这里的 bootstrap 文件。
       # 选项原样传给内核的 tmpfs：uid/gid 让目录属于容器用户，0700 让别的进程进不来。
@@ -73,4 +82,7 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    # 默认只启动控制服务，不启用托管接入节点。启用时换成（同时解开上面 volumes 里
+    # 托管目录那三行注释）：托管目录在容器里就是 /srv/luwu-managed。
+    #   command: ["serve", "--managed-nodes-dir", "/srv/luwu-managed"]
     command: ["serve"]
