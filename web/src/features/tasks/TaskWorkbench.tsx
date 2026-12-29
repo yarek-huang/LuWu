@@ -26,13 +26,21 @@ import {
   Field,
   SegmentedTabs,
   Select,
+  TextArea,
   TextInput,
   describeError,
   useAction,
 } from "../ui/controls";
 import { IconPlus } from "../ui/icons";
 import { AcceptancePanel, taskStateLabel } from "./AcceptancePanel";
-import { AssignmentPanel, reviewStateLabel } from "./AssignmentPanel";
+import {
+  AssignmentPanel,
+  PrerequisiteEditor,
+  prerequisiteDraftComplete,
+  prerequisiteInputOf,
+  reviewStateLabel,
+  type PrerequisiteDraft,
+} from "./AssignmentPanel";
 import { BindingQuickCreateDialog, BotQuickCreateDialog } from "./QuickCreateDrawers";
 import { TerminalDock } from "./TerminalDock";
 
@@ -49,6 +57,18 @@ export type TaskWorkbenchProps = {
 
 type WorkbenchTab = "assignments" | "acceptance" | "cancel";
 
+/** 任务编辑抽屉里的单条验收项草稿：保留既有输入范围，不因改名而丢失。 */
+type TaskEditItem = {
+  stable_key: string;
+  text: string;
+  required: boolean;
+  verification_method: string;
+  input_kind: string;
+  required_repos: string[];
+  required_materials: string[];
+  isNew: boolean;
+};
+
 export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const { client, taskId } = props;
   const [task, setTask] = useState<TaskView | null>(null);
@@ -60,6 +80,16 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [tab, setTab] = useState<WorkbenchTab>("assignments");
   const [createOpen, setCreateOpen] = useState(false);
   const [form, setForm] = useState({ botId: "", bindingId: "", goal: "", expectedDelivery: "", required: true });
+  const [createPrereqs, setCreatePrereqs] = useState<PrerequisiteDraft[]>([]);
+  const [createPrereqError, setCreatePrereqError] = useState<string | null>(null);
+  const [editTaskOpen, setEditTaskOpen] = useState(false);
+  const [editTaskError, setEditTaskError] = useState<string | null>(null);
+  const [editTaskForm, setEditTaskForm] = useState<{
+    title: string;
+    goal: string;
+    reason: string;
+    items: TaskEditItem[];
+  }>({ title: "", goal: "", reason: "", items: [] });
   const [botQuickOpen, setBotQuickOpen] = useState(false);
   const [bindingQuickOpen, setBindingQuickOpen] = useState(false);
   const [peekTarget, setPeekTarget] = useState<PeekTarget | null>(null);
@@ -69,6 +99,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const loadRef = useRef(0);
   const createAssignment = useAction();
   const cancelAction = useAction();
+  const editTaskAction = useAction();
 
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
@@ -108,6 +139,9 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     setPeekTarget(null);
     setBotQuickOpen(false);
     setBindingQuickOpen(false);
+    setEditTaskOpen(false);
+    setCreatePrereqs([]);
+    setCreatePrereqError(null);
     void refresh();
     return () => {
       loadRef.current += 1;
@@ -116,8 +150,31 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
 
   const openCreate = useCallback(() => {
     createAssignment.clear();
+    setCreatePrereqError(null);
     setCreateOpen(true);
   }, [createAssignment]);
+
+  const openEditTask = useCallback(() => {
+    if (!task) return;
+    editTaskAction.clear();
+    setEditTaskError(null);
+    setEditTaskForm({
+      title: task.title,
+      goal: task.goal,
+      reason: "",
+      items: task.acceptance_items.map((item) => ({
+        stable_key: item.stable_key,
+        text: item.text,
+        required: item.required,
+        verification_method: item.verification_method || "automated_test",
+        input_kind: item.input_kind || "code",
+        required_repos: item.required_repos ?? [],
+        required_materials: item.required_materials ?? [],
+        isNew: false,
+      })),
+    });
+    setEditTaskOpen(true);
+  }, [task, editTaskAction]);
 
   if (loadError) {
     return (
@@ -130,6 +187,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
 
   const canCreateBot = typeof client.createBot === "function";
   const canCreateBinding = typeof client.createBinding === "function";
+  const canEditTask =
+    typeof client.updateTask === "function" && task.state !== "accepted" && task.state !== "archived";
 
   const panel = (
     <div className="panel" aria-label={`任务 ${task.title}`}>
@@ -139,6 +198,11 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             <h3 className="panel__title">{task.title}</h3>
             <span className="badge">{taskStateLabel(task.state)}</span>
             <span className="label mono">修订 {task.revision}</span>
+            {canEditTask && (
+              <button type="button" className="button button--sm button--quiet" onClick={openEditTask}>
+                编辑任务
+              </button>
+            )}
           </div>
           <p className="task__goal">{task.goal}</p>
         </div>
@@ -204,6 +268,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                       bots={bots}
                       repositories={repositories}
                       bindings={bindings}
+                      siblingAssignments={task.assignments}
                       onChanged={refresh}
                       onPeek={setPeekTarget}
                     />
@@ -228,6 +293,11 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
               onSubmit={(ev) => {
                 ev.preventDefault();
                 if (!form.botId || !form.goal.trim()) return;
+                if (createPrereqs.some((p) => !prerequisiteDraftComplete(p))) {
+                  setCreatePrereqError("有前置条件还没填完整：上游分工、交付 ID、目标节点与 40/64 位提交 OID 都需要填写。");
+                  return;
+                }
+                setCreatePrereqError(null);
                 void createAssignment.run(async () => {
                   await client.createAssignment(task.id, {
                     bot_id: form.botId,
@@ -235,8 +305,10 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                     goal: form.goal.trim(),
                     ...(form.bindingId ? { binding_id: form.bindingId } : {}),
                     ...(form.expectedDelivery.trim() ? { expected_delivery: form.expectedDelivery.trim() } : {}),
+                    ...(createPrereqs.length > 0 ? { prerequisites: prerequisiteInputOf(createPrereqs) } : {}),
                   });
                   setForm({ botId: form.botId, bindingId: form.bindingId, goal: "", expectedDelivery: "", required: true });
+                  setCreatePrereqs([]);
                   setCreateOpen(false);
                   await refresh();
                 });
@@ -352,6 +424,13 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 }}
                 onChange={(checked) => setForm({ ...form, required: checked })}
               />
+              <PrerequisiteEditor
+                value={createPrereqs}
+                onChange={setCreatePrereqs}
+                siblings={task.assignments}
+                disabled={createAssignment.busy}
+              />
+              <Alert message={createPrereqError} />
               <Alert message={createAssignment.error} />
               <div className="form-row">
                 <button type="submit" className="button button--primary" disabled={createAssignment.busy}>
@@ -368,6 +447,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
               </div>
             </form>
           </Drawer>
+
         </section>
       )}
 
@@ -470,6 +550,257 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           )}
         </section>
       )}
+
+          {/* 编辑任务与验收项：已验收 / 已归档的任务不提供入口，调整范围须先显式重开。 */}
+          <Drawer
+            open={editTaskOpen}
+            width="lg"
+            title="编辑任务"
+            subtitle={task.title}
+            onClose={() => {
+              if (!editTaskAction.busy) setEditTaskOpen(false);
+            }}
+          >
+            <form
+              aria-label="编辑任务表单"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                if (typeof client.updateTask !== "function") return;
+                const title = editTaskForm.title.trim();
+                if (!title) {
+                  setEditTaskError("任务标题不能为空。");
+                  return;
+                }
+                for (const item of editTaskForm.items) {
+                  if (!item.text.trim()) {
+                    setEditTaskError("每条验收项都需要填写描述。");
+                    return;
+                  }
+                  if (item.isNew && !item.stable_key.trim()) {
+                    setEditTaskError("新增的验收项需要填写标识（stable_key）。");
+                    return;
+                  }
+                }
+                const keys = editTaskForm.items.map((item) => item.stable_key.trim());
+                if (new Set(keys).size !== keys.length) {
+                  setEditTaskError("验收项标识（stable_key）不能重复。");
+                  return;
+                }
+                setEditTaskError(null);
+                const input = {
+                  title,
+                  goal: editTaskForm.goal.trim(),
+                  acceptance_items: editTaskForm.items.map((item) => ({
+                    stable_key: item.stable_key.trim(),
+                    text: item.text.trim(),
+                    required: item.required,
+                    verification_method: item.verification_method,
+                    ...(item.input_kind ? { input_kind: item.input_kind } : {}),
+                    ...(item.required_repos.length > 0 ? { required_repos: item.required_repos } : {}),
+                    ...(item.required_materials.length > 0 ? { required_materials: item.required_materials } : {}),
+                  })),
+                  reason: editTaskForm.reason.trim() || "工作台修订任务",
+                };
+                void editTaskAction.run(async () => {
+                  await client.updateTask(task.id, input, task.revision);
+                  setEditTaskOpen(false);
+                  await refresh();
+                });
+              }}
+            >
+              <Field
+                label="任务标题"
+                info={{
+                  summary: "任务的简短标题，用来在任务列表里辨认。",
+                  examples: [{ label: "标题", value: "把派发做成人工确认" }],
+                }}
+              >
+                <TextInput
+                  aria-label="任务标题"
+                  value={editTaskForm.title}
+                  onChange={(ev) => setEditTaskForm({ ...editTaskForm, title: ev.target.value })}
+                />
+              </Field>
+              <Field
+                label="任务目标"
+                info={{
+                  summary: "这个任务要整体达到什么目标。",
+                }}
+              >
+                <TextInput
+                  aria-label="任务目标"
+                  value={editTaskForm.goal}
+                  onChange={(ev) => setEditTaskForm({ ...editTaskForm, goal: ev.target.value })}
+                />
+              </Field>
+              <div>
+                <div className="field__head">
+                  <span className="field__label">验收项</span>
+                </div>
+                {editTaskForm.items.map((item, index) => (
+                  <div key={`${item.stable_key}-${index}`} className="form-row" style={{ alignItems: "flex-end" }}>
+                    {item.isNew ? (
+                      <Field
+                        label={`验收项 ${index + 1} 标识`}
+                        info={{
+                          summary: "验收项的稳定 key：同一标识的改动会生成新的修订。",
+                          examples: [{ label: "标识", value: "item-1" }],
+                        }}
+                      >
+                        <TextInput
+                          aria-label={`验收项 ${index + 1} 标识`}
+                          mono
+                          value={item.stable_key}
+                          placeholder="例如：item-1"
+                          onChange={(ev) =>
+                            setEditTaskForm({
+                              ...editTaskForm,
+                              items: editTaskForm.items.map((row, at) =>
+                                at === index ? { ...row, stable_key: ev.target.value } : row,
+                              ),
+                            })
+                          }
+                        />
+                      </Field>
+                    ) : (
+                      <span className="label mono">{item.stable_key}</span>
+                    )}
+                    <Field
+                      label={`验收项 ${index + 1} 描述`}
+                      info={{
+                        summary: "一条可判断是否满足的验收要求。",
+                      }}
+                    >
+                      <TextInput
+                        aria-label={`验收项 ${index + 1} 描述`}
+                        value={item.text}
+                        onChange={(ev) =>
+                          setEditTaskForm({
+                            ...editTaskForm,
+                            items: editTaskForm.items.map((row, at) =>
+                              at === index ? { ...row, text: ev.target.value } : row,
+                            ),
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field
+                      label={`验收项 ${index + 1} 验证方式`}
+                      info={{
+                        summary: "如何验证这条验收项：自动化测试、人工测试、人工评审或混合。",
+                      }}
+                    >
+                      <Select
+                        aria-label={`验收项 ${index + 1} 验证方式`}
+                        value={item.verification_method}
+                        onChange={(ev) =>
+                          setEditTaskForm({
+                            ...editTaskForm,
+                            items: editTaskForm.items.map((row, at) =>
+                              at === index ? { ...row, verification_method: ev.target.value } : row,
+                            ),
+                          })
+                        }
+                      >
+                        <option value="automated_test">automated_test</option>
+                        <option value="manual_test">manual_test</option>
+                        <option value="manual_review">manual_review</option>
+                        <option value="mixed">mixed</option>
+                      </Select>
+                    </Field>
+                    <CheckField
+                      label={`验收项 ${index + 1} 必需`}
+                      ariaLabel={`验收项 ${index + 1} 必需`}
+                      checked={item.required}
+                      info={{
+                        summary: "必需验收项不满足时，任务不能通过验收。",
+                      }}
+                      onChange={(checked) =>
+                        setEditTaskForm({
+                          ...editTaskForm,
+                          items: editTaskForm.items.map((row, at) =>
+                            at === index ? { ...row, required: checked } : row,
+                          ),
+                        })
+                      }
+                    />
+                    {item.isNew && (
+                      <button
+                        type="button"
+                        className="button button--sm button--quiet"
+                        aria-label={`删除验收项 ${index + 1}`}
+                        onClick={() =>
+                          setEditTaskForm({
+                            ...editTaskForm,
+                            items: editTaskForm.items.filter((_, at) => at !== index),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    )}
+                  </div>
+                ))}
+                <div className="form-row">
+                  <button
+                    type="button"
+                    className="button button--sm button--quiet"
+                    onClick={() =>
+                      setEditTaskForm({
+                        ...editTaskForm,
+                        items: [
+                          ...editTaskForm.items,
+                          {
+                            stable_key: "",
+                            text: "",
+                            required: true,
+                            verification_method: "automated_test",
+                            input_kind: "code",
+                            required_repos: [],
+                            required_materials: [],
+                            isNew: true,
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    添加验收项
+                  </button>
+                </div>
+              </div>
+              <Field
+                label="修订说明"
+                info={{
+                  summary: "说明这次修订的原因，会随任务修订记录保留。",
+                  examples: [{ label: "修订说明", value: "补充一条验收项" }],
+                }}
+              >
+                <TextArea
+                  aria-label="修订说明"
+                  rows={2}
+                  value={editTaskForm.reason}
+                  placeholder="例如：补充一条验收项"
+                  onChange={(ev) => setEditTaskForm({ ...editTaskForm, reason: ev.target.value })}
+                />
+              </Field>
+              <Alert message={editTaskError} />
+              <Alert message={editTaskAction.error} />
+              <div className="form-row">
+                <button type="submit" className="button button--primary" disabled={editTaskAction.busy}>
+                  保存任务
+                </button>
+                <button
+                  type="button"
+                  className="button button--quiet"
+                  disabled={editTaskAction.busy}
+                  onClick={() => setEditTaskOpen(false)}
+                >
+                  先不改
+                </button>
+              </div>
+            </form>
+          </Drawer>
 
       {/* 缺前置资源就地补齐：建好的 Bot / 绑定自动回填进分工表单。 */}
       <BotQuickCreateDialog

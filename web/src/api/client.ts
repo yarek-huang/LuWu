@@ -43,6 +43,26 @@ export type SessionMethods = {
   read_only: boolean;
 };
 
+/** 实例健康报告（GET /api/v1/health）：不需要会话，也从不含凭据或业务数据。 */
+export type HealthView = {
+  status: string;
+  mode: string;
+  read_only: boolean;
+  installation_id: string;
+  schema_version: number;
+  version: string;
+  store_busy?: boolean;
+  storage_fault?: boolean;
+};
+
+/** 退出恢复只读模式的结果（POST /api/v1/control/activation）。 */
+export type InstallationActivationView = {
+  installation_id: string;
+  mode: string;
+  read_only: boolean;
+  activated_at: number;
+};
+
 export type FactView = {
   status: string;
   reason?: string;
@@ -180,7 +200,11 @@ export type TaskView = {
     binding_id?: string | null;
     expected_delivery?: string;
     revision?: number;
+    /** 当前复核绑定的交付 ID；老服务端不返回时省略。 */
+    current_delivery_id?: string | null;
   }[];
+  /** 尚未确认结束的执行数（只读计数）；老服务端不返回时省略。 */
+  active_run_count?: number;
   created_at?: number;
   updated_at?: number;
 };
@@ -468,9 +492,65 @@ export type AssignmentView = {
   expected_delivery: string;
   revision: number;
   review_state: string;
+  current_delivery_id?: string | null;
   prerequisites: PrerequisiteView[];
+  /** 历史尝试摘要（含已结束的尝试）；老服务端不返回时省略。 */
+  runs?: AssignmentRunSummaryView[];
+  /** 已登记的交付摘要；老服务端不返回时省略。 */
+  deliveries?: DeliveryView[];
   created_at: number;
   updated_at: number;
+};
+
+/** 分工的一条历史运行摘要（GET /assignments/{id} 的 runs 项）。 */
+export type AssignmentRunSummaryView = {
+  run_id: string;
+  attempt_no: number;
+  active: boolean;
+  phase: string;
+  isolated: boolean;
+  bot_slot_released: boolean;
+  created_at: number;
+  updated_at: number;
+};
+
+/** 创建或修改分工的请求体；未提供的字段服务端保持原值。 */
+export type AssignmentInput = {
+  bot_id?: string;
+  binding_id?: string;
+  required?: boolean;
+  goal?: string;
+  expected_delivery?: string;
+  prerequisites?: PrerequisiteInput[];
+  reason?: string;
+};
+
+export type PrerequisiteInput = {
+  kind: string;
+  upstream_assignment_id?: string;
+  delivery_id?: string;
+  required_oid?: string;
+  target_node_id?: string;
+  note?: string;
+};
+
+/** 修改任务的请求体；未提供的字段服务端保持原值。 */
+export type TaskUpdateInput = {
+  title?: string;
+  goal?: string;
+  acceptance_items?: TaskAcceptanceItemInput[];
+  reason?: string;
+};
+
+export type TaskAcceptanceItemInput = {
+  stable_key: string;
+  text: string;
+  required?: boolean;
+  verification_method: string;
+  input_kind?: string;
+  required_repos?: string[];
+  required_materials?: string[];
+  change_reason?: string;
 };
 
 // ---------------------------------------------------------- 预检与派发
@@ -692,6 +772,8 @@ export type DeliveryView = {
   commit_algorithm: string;
   commit_oid: string;
   summary: string;
+  /** 交付位置引用（分支、PR 或目录），可选。 */
+  location_ref?: string;
   state: string;
   created_at: number;
 };
@@ -748,6 +830,268 @@ export type AcceptanceReviewView = {
   task_state: string;
   snapshots: { count: number; ids: string[] };
   decisions: TaskDecisionView[];
+  /** 当前候选版本清单读模型；老服务端不返回时省略。 */
+  candidates?: CandidateView[];
+  /** 验收证据摘要读模型；老服务端不返回时省略。 */
+  evidence?: EvidenceSummaryView[];
+  /** 尚未解决的证据冲突；老服务端不返回时省略。 */
+  open_conflicts?: EvidenceConflictView[];
+};
+
+/** 候选版本的一个来源交付。 */
+export type CandidateSourceView = {
+  delivery_id: string;
+  adoption: string;
+  reason?: string;
+  review_ref?: string;
+};
+
+/** 任务最终候选版本清单里一个逻辑仓库的候选（GET acceptance-review 的 candidates 项）。 */
+export type CandidateView = {
+  repo_id: string;
+  candidate_id: string;
+  revision: number;
+  commit_algorithm: string;
+  commit_oid: string;
+  origin: string;
+  review_due: boolean;
+  review_note?: string;
+  sources: CandidateSourceView[];
+};
+
+export type EvidenceItemRefView = { item_id: string; item_revision: number };
+
+export type EvidenceRepoRefView = {
+  repo_id: string;
+  commit_algorithm: string;
+  commit_oid: string;
+  pinned: boolean;
+  proof_ok: boolean;
+  note?: string;
+};
+
+export type EvidenceMaterialRefView = {
+  material_id: string;
+  material_revision: number;
+  content_digest: string;
+};
+
+/** 验收证据摘要（GET acceptance-review 的 evidence 项）。 */
+export type EvidenceSummaryView = {
+  id: string;
+  result: string;
+  verification_method: string;
+  source_kind: string;
+  validity: string;
+  confirmed_by: string;
+  confirmed_at: number;
+  supersedes_id?: string;
+  items: EvidenceItemRefView[];
+  repos: EvidenceRepoRefView[];
+  materials: EvidenceMaterialRefView[];
+};
+
+/** 证据冲突读模型：未解决冲突与复核结果共用同一形状。 */
+export type EvidenceConflictView = {
+  id: string;
+  item_id: string;
+  item_revision: number;
+  scope_ref: string;
+  state: string;
+  members: string[];
+  resolved_at?: number;
+  review?: {
+    id: string;
+    decision: string;
+    reason: string;
+    reviewer_id: string;
+    reviewed_at: number;
+    replacement_evidence_id?: string | null;
+  };
+};
+
+/** 验收输入建议（GET /tasks/{id}/acceptance-input-suggestions）。 */
+export type AcceptanceInputSuggestionView = {
+  item_id: string;
+  stable_key: string;
+  revision: number;
+  verification_method: string;
+  input_kind: string;
+  required_repos: string[];
+  required_materials: string[];
+  recommended_repos: string[];
+  basis: string;
+};
+
+export type CandidateEntryInput = {
+  repo_id: string;
+  commit_algorithm: string;
+  commit_oid: string;
+  origin: string;
+  location_ref?: string;
+  integration_delivery_id?: string;
+  sources?: { delivery_id: string; adoption: string; reason?: string; review_ref?: string }[];
+};
+
+export type CandidateSetInput = {
+  reason?: string;
+  entries: CandidateEntryInput[];
+};
+
+export type CandidateEntryView = {
+  repo_id: string;
+  candidate_id: string;
+  revision: number;
+  commit_algorithm: string;
+  commit_oid: string;
+  origin: string;
+  location_ref?: string;
+  reused?: boolean;
+  sources: CandidateSourceView[];
+};
+
+export type CandidateSetView = {
+  id: string;
+  task_id: string;
+  revision: number;
+  task_revision: number;
+  reason: string;
+  created_at: number;
+  entries: CandidateEntryView[];
+  invalidated_evidence_ids?: string[];
+};
+
+export type AvailabilityCheckInput = {
+  target_node_id: string;
+  commit_algorithm: string;
+  commit_oid: string;
+  location_revision?: string;
+  method: string;
+  result: string;
+  proof_ref?: string;
+  source?: string;
+};
+
+export type AvailabilityCheckView = {
+  id: string;
+  delivery_id?: string;
+  candidate_id?: string;
+  target_node_id: string;
+  commit_algorithm: string;
+  commit_oid: string;
+  method: string;
+  result: string;
+  source: string;
+  checked_at: number;
+  proves_availability: boolean;
+};
+
+export type EvidenceInput = {
+  source_kind: string;
+  verification_method: string;
+  result: string;
+  checked_object_ref?: string;
+  items: { item_id: string; item_revision?: number }[];
+  repos?: {
+    repo_id: string;
+    candidate_id?: string;
+    delivery_id?: string;
+    commit_algorithm: string;
+    commit_oid: string;
+    target_node_id?: string;
+    availability_check_id?: string;
+    pinned?: boolean;
+    note?: string;
+  }[];
+  materials?: { material_id: string; material_revision: number }[];
+  commands?: string[];
+  environment?: Record<string, unknown>;
+  report?: string;
+  notes?: string;
+  supersedes_id?: string;
+};
+
+/** 证据记录（POST /tasks/{id}/evidence 的 evidence 字段）。 */
+export type EvidenceView = {
+  id: string;
+  task_id: string;
+  source_run_id?: string | null;
+  source_kind: string;
+  verification_method: string;
+  checked_object_ref: string;
+  result: string;
+  validity: string;
+  confirmed_by: string;
+  confirmed_at: number;
+  report_blob_ref?: string;
+  commands?: string[];
+  environment?: Record<string, unknown>;
+  notes?: string;
+  supersedes_id?: string | null;
+  items: EvidenceItemRefView[];
+  repo_inputs?: Record<string, unknown>[];
+  materials: EvidenceMaterialRefView[];
+  validity_changes?: Record<string, unknown>[];
+  created_at?: number;
+};
+
+export type ConflictReviewInput = {
+  decision: string;
+  reason: string;
+  replacement_evidence_id?: string;
+};
+
+/** 材料（GET /projects/{id}/materials）：内容本身不经接口回传。 */
+export type MaterialVersionView = {
+  revision: number;
+  content_digest: string;
+  byte_size: number;
+  blob_ref: string;
+  note?: string;
+  confirmed_by: string;
+  created_at: number;
+  authorized: boolean;
+};
+
+export type MaterialView = {
+  id: string;
+  project_id: string;
+  scope: string;
+  name: string;
+  source_ref?: string;
+  sensitivity: string;
+  current_revision: number;
+  version?: MaterialVersionView | null;
+  created_at: number;
+  updated_at: number;
+};
+
+export type MaterialInput = {
+  name: string;
+  scope?: string;
+  sensitivity?: string;
+  source_ref?: string;
+  content: string;
+  note?: string;
+};
+
+export type MaterialAuthorizationView = {
+  material_id: string;
+  revision: number;
+  authorized: boolean;
+  content_digest?: string;
+  authorized_by?: string;
+};
+
+/** 隔离后独立确认释放 Bot 本地调度名额的结果。 */
+export type BotSlotReleaseView = {
+  release_id: string;
+  run_id: string;
+  isolation_id: string;
+  reason: string;
+  released_at: number;
+  assignment_still_occupied?: boolean;
+  old_process_risk?: boolean;
 };
 
 export type AcceptanceDecisionView = {
@@ -833,6 +1177,22 @@ export class LuWuClient {
   /** sessionMethods 读取登录方式摘要（未登录可调，不带 CSRF、不带幂等键）。 */
   async sessionMethods(): Promise<SessionMethods> {
     return this.request<SessionMethods>("GET", "/api/v1/session/methods", undefined, { csrf: false });
+  }
+
+  /** health 读取实例健康报告：不需要会话，不带 CSRF 与幂等键。 */
+  async health(): Promise<HealthView> {
+    return this.request<HealthView>("GET", "/api/v1/health", undefined, { csrf: false });
+  }
+
+  /**
+   * activateInstallation 退出恢复只读模式：必须显式确认并写明依据，
+   * 服务端把这次确认记进审计，且只有处于恢复模式时才接受。
+   */
+  async activateInstallation(reason: string): Promise<InstallationActivationView> {
+    return this.request<InstallationActivationView>("POST", "/api/v1/control/activation", {
+      confirm: true,
+      reason,
+    });
   }
 
   /**
@@ -970,6 +1330,17 @@ export class LuWuClient {
     return data.ticket;
   }
 
+  /** eventsTicket 为业务事件流取一张一次性票据；signal 用于取消等待。 */
+  async eventsTicket(signal?: AbortSignal): Promise<StreamTicket> {
+    const data = await this.request<{ ticket: StreamTicket }>(
+      "POST",
+      "/api/v1/streams/tickets",
+      { kind: "events" },
+      { signal },
+    );
+    return data.ticket;
+  }
+
   async getTask(taskId: string): Promise<TaskView> {
     const data = await this.request<{ task: TaskView }>("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}`);
     return data.task;
@@ -1080,6 +1451,21 @@ export class LuWuClient {
       `/api/v1/nodes/${encodeURIComponent(nodeId)}/capabilities`,
     );
     return data.capabilities ?? [];
+  }
+
+  /** updateNode 修改节点显示名或允许根目录；必须带页面读到的修订。 */
+  async updateNode(
+    nodeId: string,
+    input: { display_name: string; allowed_root: string },
+    revision: number,
+  ): Promise<NodeView> {
+    const data = await this.request<{ node: NodeView }>(
+      "PATCH",
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}`,
+      input,
+      { ifMatch: revision },
+    );
+    return data.node;
   }
 
   // --------------------------------------------------------- 托管接入与分发
@@ -1237,6 +1623,80 @@ export class LuWuClient {
     return { version: data.version, currentVersionId: data.current_version ?? null };
   }
 
+  /** updateBot 切换 Bot 启用状态或调整并发名额上限：只影响未来派发，必须带修订。 */
+  async updateBot(
+    botId: string,
+    input: { enabled?: boolean; max_concurrency?: number },
+    revision: number,
+  ): Promise<BotView> {
+    const body: Record<string, unknown> = {};
+    if (input.enabled !== undefined) body["enabled"] = input.enabled;
+    if (input.max_concurrency !== undefined) body["max_concurrency"] = input.max_concurrency;
+    const data = await this.request<{ bot: BotView }>(
+      "PATCH",
+      `/api/v1/bots/${encodeURIComponent(botId)}`,
+      body,
+      { ifMatch: revision },
+    );
+    return data.bot;
+  }
+
+  // ---------------------------------------------------------------- 项目材料
+
+  async listMaterials(projectId: string): Promise<MaterialView[]> {
+    const data = await this.request<{ materials: MaterialView[] }>(
+      "GET",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/materials`,
+    );
+    return data.materials ?? [];
+  }
+
+  async createMaterial(projectId: string, input: MaterialInput): Promise<MaterialView> {
+    const data = await this.request<{ material: MaterialView }>(
+      "POST",
+      `/api/v1/projects/${encodeURIComponent(projectId)}/materials`,
+      input,
+    );
+    return data.material;
+  }
+
+  /** createMaterialVersion 追加一个新版本：必须带页面读到的材料修订。 */
+  async createMaterialVersion(
+    materialId: string,
+    input: { content: string; note?: string },
+    revision: number,
+  ): Promise<{ materialId: string; currentRevision: number; version: MaterialVersionView }> {
+    const data = await this.request<{
+      material?: { id?: string; current_revision?: number };
+      version: MaterialVersionView;
+    }>(
+      "POST",
+      `/api/v1/materials/${encodeURIComponent(materialId)}/versions`,
+      input,
+      { ifMatch: revision },
+    );
+    return {
+      materialId: data.material?.id ?? materialId,
+      currentRevision: data.material?.current_revision ?? data.version.revision,
+      version: data.version,
+    };
+  }
+
+  /** authorizeMaterialVersion 授权或撤回某一个敏感材料版本的读取授权。 */
+  async authorizeMaterialVersion(
+    materialId: string,
+    revision: number,
+    input: { granted: boolean; reason?: string },
+  ): Promise<MaterialAuthorizationView> {
+    const body: Record<string, unknown> = { granted: input.granted };
+    if (input.reason !== undefined) body["reason"] = input.reason;
+    return this.request<MaterialAuthorizationView>(
+      "POST",
+      `/api/v1/materials/${encodeURIComponent(materialId)}/versions/${encodeURIComponent(String(revision))}/authorization`,
+      body,
+    );
+  }
+
   // ------------------------------------------------------------------ 任务
 
   async listTasks(projectId: string): Promise<TaskView[]> {
@@ -1269,6 +1729,17 @@ export class LuWuClient {
     return data.task;
   }
 
+  /** updateTask 修订任务标题、目标或验收项：必须带页面读到的任务修订。 */
+  async updateTask(taskId: string, input: TaskUpdateInput, revision: number): Promise<TaskView> {
+    const data = await this.request<{ task: TaskView }>(
+      "PATCH",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+      input,
+      { ifMatch: revision },
+    );
+    return data.task;
+  }
+
   async createAssignment(
     taskId: string,
     input: {
@@ -1291,6 +1762,21 @@ export class LuWuClient {
       "POST",
       `/api/v1/tasks/${encodeURIComponent(taskId)}/assignments`,
       input,
+    );
+    return data.assignment;
+  }
+
+  /** updateAssignment 修订分工（含补绑仓库与替换前置条件）：必须带页面读到的修订。 */
+  async updateAssignment(
+    assignmentId: string,
+    input: AssignmentInput,
+    revision: number,
+  ): Promise<AssignmentView> {
+    const data = await this.request<{ assignment: AssignmentView }>(
+      "PATCH",
+      `/api/v1/assignments/${encodeURIComponent(assignmentId)}`,
+      input,
+      { ifMatch: revision },
     );
     return data.assignment;
   }
@@ -1396,6 +1882,22 @@ export class LuWuClient {
     return data.isolation;
   }
 
+  /**
+   * releaseBotSlot 在隔离后单独确认释放该执行的 Bot 本地调度名额：
+   * 它不释放原分工占用，也不释放执行本身，原进程仍可能在远端运行并计费。
+   */
+  async releaseBotSlot(
+    runId: string,
+    input: { reason: string; billing_risk_acknowledged: boolean },
+  ): Promise<BotSlotReleaseView> {
+    const data = await this.request<{ bot_slot_release: BotSlotReleaseView }>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/bot-slot-releases`,
+      input,
+    );
+    return data.bot_slot_release;
+  }
+
   /** cancelTask 记下取消决定与停止意图；它不会自己停掉远端进程。 */
   async cancelTask(taskId: string, reason: string, revision: number): Promise<TaskCancelView> {
     const data = await this.request<{ task_cancel: TaskCancelView }>(
@@ -1479,6 +1981,92 @@ export class LuWuClient {
       { ifMatch: revision },
     );
     return { task: data.task, preservedSnapshotIds: data.preserved_snapshot_ids ?? [] };
+  }
+
+  /** acceptanceInputSuggestions 读取每条验收项的推荐输入与依据；不改动已保存的范围。 */
+  async acceptanceInputSuggestions(
+    taskId: string,
+  ): Promise<{ suggestions: AcceptanceInputSuggestionView[]; taskRevision: number | null; basis: string }> {
+    const data = await this.request<{
+      suggestions?: AcceptanceInputSuggestionView[];
+      task_revision?: number;
+      basis?: string;
+    }>("GET", `/api/v1/tasks/${encodeURIComponent(taskId)}/acceptance-input-suggestions`);
+    return {
+      suggestions: data.suggestions ?? [],
+      taskRevision: data.task_revision ?? null,
+      basis: data.basis ?? "",
+    };
+  }
+
+  /** createCandidateSet 记录一版任务最终候选版本清单：必须带页面读到的任务修订。 */
+  async createCandidateSet(taskId: string, input: CandidateSetInput, taskRevision: number): Promise<CandidateSetView> {
+    const data = await this.request<{ candidate_set: CandidateSetView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/candidate-sets`,
+      input,
+      { ifMatch: taskRevision },
+    );
+    return data.candidate_set;
+  }
+
+  /** checkCandidateAvailability 记录某个候选版本在目标节点上是否可取得。 */
+  async checkCandidateAvailability(
+    candidateId: string,
+    input: AvailabilityCheckInput,
+  ): Promise<AvailabilityCheckView> {
+    const data = await this.request<{ availability_check: AvailabilityCheckView }>(
+      "POST",
+      `/api/v1/candidates/${encodeURIComponent(candidateId)}/availability-checks`,
+      input,
+    );
+    return data.availability_check;
+  }
+
+  /** checkDeliveryAvailability 记录某个交付版本在目标节点上是否可取得。 */
+  async checkDeliveryAvailability(
+    deliveryId: string,
+    input: AvailabilityCheckInput,
+  ): Promise<AvailabilityCheckView> {
+    const data = await this.request<{ availability_check: AvailabilityCheckView }>(
+      "POST",
+      `/api/v1/deliveries/${encodeURIComponent(deliveryId)}/availability-checks`,
+      input,
+    );
+    return data.availability_check;
+  }
+
+  /** createEvidence 登记一条验收证据，返回证据记录、新开的冲突 ID 与任务修订。 */
+  async createEvidence(
+    taskId: string,
+    input: EvidenceInput,
+  ): Promise<{ evidence: EvidenceView; conflictIds: string[]; taskRevision: number | null }> {
+    const data = await this.request<{
+      evidence: EvidenceView;
+      conflict_ids?: string[];
+      task_revision?: number;
+    }>("POST", `/api/v1/tasks/${encodeURIComponent(taskId)}/evidence`, input);
+    return {
+      evidence: data.evidence,
+      conflictIds: data.conflict_ids ?? [],
+      taskRevision: data.task_revision ?? null,
+    };
+  }
+
+  /** reviewEvidenceConflict 人工复核一条证据冲突：必须带页面读到的任务修订。 */
+  async reviewEvidenceConflict(
+    taskId: string,
+    conflictId: string,
+    input: ConflictReviewInput,
+    taskRevision: number,
+  ): Promise<EvidenceConflictView> {
+    const data = await this.request<{ conflict: EvidenceConflictView }>(
+      "POST",
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/evidence-conflicts/${encodeURIComponent(conflictId)}/reviews`,
+      input,
+      { ifMatch: taskRevision },
+    );
+    return data.conflict;
   }
 
   private async request<T>(

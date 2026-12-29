@@ -30,8 +30,12 @@ type taskView struct {
 	ScopeRevision   int64                   `json:"scope_revision"`
 	AcceptanceItems []acceptanceItemView    `json:"acceptance_items"`
 	Assignments     []assignmentSummaryView `json:"assignments"`
-	CreatedAt       int64                   `json:"created_at"`
-	UpdatedAt       int64                   `json:"updated_at"`
+	// ActiveRunCount is the number of runs of this task that have not been
+	// proven ended (ListActiveRunsByTask). It is a read model only: nothing is
+	// derived from it and it never releases a slot or an assignment.
+	ActiveRunCount int   `json:"active_run_count"`
+	CreatedAt      int64 `json:"created_at"`
+	UpdatedAt      int64 `json:"updated_at"`
 }
 
 type acceptanceItemView struct {
@@ -47,30 +51,64 @@ type acceptanceItemView struct {
 }
 
 type assignmentSummaryView struct {
-	ID               string  `json:"id"`
-	BotID            string  `json:"bot_id"`
-	BindingID        *string `json:"binding_id"`
-	Required         bool    `json:"required"`
-	Goal             string  `json:"goal"`
-	ExpectedDelivery string  `json:"expected_delivery"`
-	Revision         int64   `json:"revision"`
-	ReviewState      string  `json:"review_state"`
+	ID                string  `json:"id"`
+	BotID             string  `json:"bot_id"`
+	BindingID         *string `json:"binding_id"`
+	Required          bool    `json:"required"`
+	Goal              string  `json:"goal"`
+	ExpectedDelivery  string  `json:"expected_delivery"`
+	Revision          int64   `json:"revision"`
+	ReviewState       string  `json:"review_state"`
+	CurrentDeliveryID *string `json:"current_delivery_id,omitempty"`
 }
 
 type assignmentView struct {
-	ID               string             `json:"id"`
-	TaskID           string             `json:"task_id"`
-	ProjectID        string             `json:"project_id"`
-	BotID            string             `json:"bot_id"`
-	BindingID        *string            `json:"binding_id"`
-	Required         bool               `json:"required"`
-	Goal             string             `json:"goal"`
-	ExpectedDelivery string             `json:"expected_delivery"`
-	Revision         int64              `json:"revision"`
-	ReviewState      string             `json:"review_state"`
-	Prerequisites    []prerequisiteView `json:"prerequisites"`
-	CreatedAt        int64              `json:"created_at"`
-	UpdatedAt        int64              `json:"updated_at"`
+	ID                string                     `json:"id"`
+	TaskID            string                     `json:"task_id"`
+	ProjectID         string                     `json:"project_id"`
+	BotID             string                     `json:"bot_id"`
+	BindingID         *string                    `json:"binding_id"`
+	Required          bool                       `json:"required"`
+	Goal              string                     `json:"goal"`
+	ExpectedDelivery  string                     `json:"expected_delivery"`
+	Revision          int64                      `json:"revision"`
+	ReviewState       string                     `json:"review_state"`
+	CurrentDeliveryID *string                    `json:"current_delivery_id,omitempty"`
+	Prerequisites     []prerequisiteView         `json:"prerequisites"`
+	Runs              []assignmentRunSummaryView `json:"runs"`
+	Deliveries        []deliverySummaryView      `json:"deliveries"`
+	CreatedAt         int64                      `json:"created_at"`
+	UpdatedAt         int64                      `json:"updated_at"`
+}
+
+// assignmentRunSummaryView is the read-only summary of one attempt of an
+// assignment. It is assembled from the existing runs and bot_slot_releases
+// rows: an attempt stays listed after its run is no longer active, so a refresh
+// never loses the history.
+type assignmentRunSummaryView struct {
+	RunID           string `json:"run_id"`
+	AttemptNo       int64  `json:"attempt_no"`
+	Active          bool   `json:"active"`
+	Phase           string `json:"phase"`
+	Isolated        bool   `json:"isolated"`
+	BotSlotReleased bool   `json:"bot_slot_released"`
+	CreatedAt       int64  `json:"created_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+// deliverySummaryView is the read-only summary of one delivery registered for
+// an assignment.
+type deliverySummaryView struct {
+	ID              string `json:"id"`
+	AssignmentID    string `json:"assignment_id"`
+	TaskID          string `json:"task_id"`
+	RepoID          string `json:"repo_id"`
+	CommitAlgorithm string `json:"commit_algorithm"`
+	CommitOID       string `json:"commit_oid"`
+	Summary         string `json:"summary"`
+	LocationRef     string `json:"location_ref"`
+	State           string `json:"state"`
+	CreatedAt       int64  `json:"created_at"`
 }
 
 type prerequisiteView struct {
@@ -187,7 +225,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 				ID: task.ID, ProjectID: projectID, Title: task.Title, Goal: task.Goal,
 				State: task.State, Revision: task.Revision, ScopeRevision: task.ScopeRevision,
 				AcceptanceItems: views, Assignments: []assignmentSummaryView{},
-				CreatedAt: now, UpdatedAt: now,
+				ActiveRunCount: 0,
+				CreatedAt:      now, UpdatedAt: now,
 			}},
 			revision: &revision,
 			location: "/api/v1/tasks/" + task.ID,
@@ -571,9 +610,14 @@ func (s *Server) taskViewOf(ctx context.Context, q sqlite.Querier, task sqlite.T
 		view.Assignments = append(view.Assignments, assignmentSummaryView{
 			ID: a.ID, BotID: a.BotID, BindingID: a.BindingID, Required: a.Required,
 			Goal: a.Goal, ExpectedDelivery: a.ExpectedDelivery, Revision: a.Revision,
-			ReviewState: a.ReviewState,
+			ReviewState: a.ReviewState, CurrentDeliveryID: a.CurrentDeliveryID,
 		})
 	}
+	activeRuns, err := s.deps.Store.ListActiveRunsByTask(ctx, q, task.ID)
+	if err != nil {
+		return taskView{}, storeError(err)
+	}
+	view.ActiveRunCount = len(activeRuns)
 	return view, nil
 }
 
@@ -724,6 +768,7 @@ func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) 
 				BindingID: bindingID, Required: assignment.Required, Goal: assignment.Goal,
 				ExpectedDelivery: assignment.ExpectedDelivery, Revision: assignment.Revision,
 				ReviewState: assignment.ReviewState, Prerequisites: stored,
+				Runs: []assignmentRunSummaryView{}, Deliveries: []deliverySummaryView{},
 				CreatedAt: now, UpdatedAt: now,
 			}},
 			revision: &revision,
@@ -900,8 +945,11 @@ func (s *Server) assignmentViewOf(ctx context.Context, q sqlite.Querier, a sqlit
 		ID: a.ID, TaskID: a.TaskID, ProjectID: a.ProjectID, BotID: a.BotID,
 		BindingID: a.BindingID, Required: a.Required, Goal: a.Goal,
 		ExpectedDelivery: a.ExpectedDelivery, Revision: a.Revision,
-		ReviewState: a.ReviewState, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
+		ReviewState: a.ReviewState, CurrentDeliveryID: a.CurrentDeliveryID,
+		CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		Prerequisites: make([]prerequisiteView, 0, len(prereqs)),
+		Runs:          []assignmentRunSummaryView{},
+		Deliveries:    []deliverySummaryView{},
 	}
 	for _, p := range prereqs {
 		view.Prerequisites = append(view.Prerequisites, prerequisiteView{
@@ -909,7 +957,46 @@ func (s *Server) assignmentViewOf(ctx context.Context, q sqlite.Querier, a sqlit
 			RequiredOID: p.RequiredOID, TargetNodeID: p.TargetNodeID, Note: p.Note,
 		})
 	}
+	runs, err := s.deps.Store.ListRunsByAssignment(ctx, q, a.ID)
+	if err != nil {
+		return assignmentView{}, storeError(err)
+	}
+	for _, run := range runs {
+		released, apiErr := s.botSlotReleasedForRun(ctx, q, run.ID)
+		if apiErr != nil {
+			return assignmentView{}, apiErr
+		}
+		view.Runs = append(view.Runs, assignmentRunSummaryView{
+			RunID: run.ID, AttemptNo: run.AttemptNo, Active: run.Active, Phase: run.Phase,
+			Isolated: run.Isolated, BotSlotReleased: released,
+			CreatedAt: run.CreatedAt, UpdatedAt: run.UpdatedAt,
+		})
+	}
+	deliveries, err := s.deps.Store.ListDeliveriesByAssignment(ctx, q, a.ID)
+	if err != nil {
+		return assignmentView{}, storeError(err)
+	}
+	for _, d := range deliveries {
+		view.Deliveries = append(view.Deliveries, deliverySummaryView{
+			ID: d.ID, AssignmentID: d.AssignmentID, TaskID: d.TaskID, RepoID: d.RepoID,
+			CommitAlgorithm: d.CommitAlgorithm, CommitOID: d.CommitOID, Summary: d.Summary,
+			LocationRef: d.LocationRef, State: d.State, CreatedAt: d.CreatedAt,
+		})
+	}
 	return view, nil
+}
+
+// botSlotReleasedForRun reports whether the separately confirmed bot slot
+// release of one run exists. A missing row simply means "not released": the
+// run still holds its slot, and isolation never releases it on its own.
+func (s *Server) botSlotReleasedForRun(ctx context.Context, q sqlite.Querier, runID string) (bool, *apiError) {
+	if _, err := s.deps.Store.BotSlotReleaseForRun(ctx, q, runID); err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return false, nil
+		}
+		return false, storeError(err)
+	}
+	return true, nil
 }
 
 func (s *Server) storePrerequisites(ctx context.Context, tx *sql.Tx, assignment sqlite.Assignment, prereqs []prerequisiteRequest, now int64) ([]prerequisiteView, *apiError) {

@@ -1665,3 +1665,252 @@ describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", (
     expect(within(acceptance).getByLabelText("重开原因").tagName).toBe("INPUT");
   });
 });
+
+// --------------------------------------------------------------------------- #65
+
+describe("分工运行与交付持久读模型、编辑与名额释放（#65）", () => {
+  it("刷新后自动还原历史运行：落第 3 步、带出活跃 run_id 并列出历史尝试", async () => {
+    const client = makeClient({
+      getAssignment: vi.fn(async () =>
+        assignment({
+          runs: [
+            {
+              run_id: "run-1",
+              attempt_no: 1,
+              active: true,
+              phase: "running",
+              isolated: false,
+              bot_slot_released: false,
+              created_at: 1,
+              updated_at: 2,
+            },
+          ],
+        }),
+      ),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    await waitFor(() =>
+      expect(within(assignmentPanel).getByRole("button", { name: "运行与核对" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
+    );
+    expect((within(assignmentPanel).getByLabelText("运行 ID") as HTMLInputElement).value).toBe("run-1");
+    const history = within(assignmentPanel).getByRole("group", { name: "历史尝试" });
+    expect(within(history).getByRole("button", { name: /第 1 次尝试 · running/ })).toBeTruthy();
+  });
+
+  it("刷新后落第 4 步并列出服务端返回的交付，当前复核交付显示复核结论", async () => {
+    const client = makeClient({
+      getAssignment: vi.fn(async () =>
+        assignment({
+          review_state: "passed",
+          current_delivery_id: "del-9",
+          deliveries: [
+            {
+              id: "del-9",
+              assignment_id: "asg-1",
+              task_id: "task-1",
+              repo_id: "repo-1",
+              commit_algorithm: "sha1",
+              commit_oid: "c".repeat(40),
+              summary: "刷新后的交付摘要",
+              location_ref: "refs/heads/feat",
+              state: "confirmed",
+              created_at: 5,
+            },
+          ],
+        }),
+      ),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    await waitFor(() =>
+      expect(within(assignmentPanel).getByRole("button", { name: "交付与复核" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
+    );
+    expect(within(assignmentPanel).getByText("del-9")).toBeTruthy();
+    expect(within(assignmentPanel).getByText("刷新后的交付摘要")).toBeTruthy();
+    expect(within(assignmentPanel).getByText("refs/heads/feat")).toBeTruthy();
+    expect(within(assignmentPanel).getAllByText("已通过").length).toBeGreaterThan(0);
+  });
+
+  it("按交付 ID 复核兜底入口：不需要服务端返回交付列表也能发起复核", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "交付与复核" }));
+    fireEvent.click(within(assignmentPanel).getByText("按交付 ID 复核（兜底入口）"));
+    fireEvent.change(within(assignmentPanel).getByLabelText("交付 ID"), { target: { value: "del-9" } });
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "按这个交付 ID 复核" }));
+
+    const manualForm = await within(assignmentPanel).findByLabelText("按交付 ID 复核表单");
+    fireEvent.change(within(manualForm).getByLabelText("复核理由"), { target: { value: "核对过" } });
+    fireEvent.click(within(manualForm).getByRole("button", { name: "保存复核" }));
+
+    await waitFor(() => expect(client.reviewDelivery).toHaveBeenCalledWith("del-9", "pass", "核对过"));
+  });
+
+  it("编辑分工可补绑仓库并配置前置条件，带 If-Match 修订提交", async () => {
+    const updateAssignment = vi.fn(async () => assignment({ revision: 3, binding_id: "bind-1" }));
+    const client = makeClient({
+      updateAssignment,
+      getAssignment: vi.fn(async () => assignment({ binding_id: null })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+    await waitFor(() => expect(within(assignmentPanel).getByText("未绑定")).toBeTruthy());
+
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "编辑分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "编辑分工" });
+
+    fireEvent.change(within(drawer).getByLabelText("编辑分工的绑定"), { target: { value: "bind-1" } });
+    fireEvent.change(within(drawer).getByLabelText("编辑分工目标"), { target: { value: "补绑后继续" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加前置条件" }));
+    fireEvent.change(within(drawer).getByLabelText("前置条件 1 类型"), { target: { value: "delivery_confirmed" } });
+    fireEvent.change(within(drawer).getByLabelText("前置条件 1 交付 ID"), { target: { value: "del-1" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "保存分工" }));
+
+    await waitFor(() =>
+      expect(updateAssignment).toHaveBeenCalledWith(
+        "asg-1",
+        {
+          bot_id: "bot-1",
+          binding_id: "bind-1",
+          required: true,
+          goal: "补绑后继续",
+          expected_delivery: "工作台提交",
+          prerequisites: [{ kind: "delivery_confirmed", delivery_id: "del-1" }],
+          reason: "工作台修订分工",
+        },
+        2,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑分工" })).toBeNull());
+  });
+
+  it("创建分工可配置上游分工前置条件，未配置时不额外发送字段", async () => {
+    const client = makeClient();
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    fireEvent.change(within(drawer).getByLabelText("分工的 Bot"), { target: { value: "bot-1" } });
+    fireEvent.change(within(drawer).getByLabelText("分工目标"), { target: { value: "补上验收面板" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加前置条件" }));
+    fireEvent.change(within(drawer).getByLabelText("前置条件 1 上游分工"), { target: { value: "asg-1" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建分工" }));
+
+    await waitFor(() =>
+      expect(client.createAssignment).toHaveBeenCalledWith("task-1", {
+        bot_id: "bot-1",
+        required: true,
+        goal: "补上验收面板",
+        prerequisites: [{ kind: "upstream_delivered", upstream_assignment_id: "asg-1" }],
+      }),
+    );
+  });
+
+  it("编辑任务可修订标题、目标与验收项，带 If-Match 提交；已验收任务不给入口", async () => {
+    const updateTask = vi.fn(async () => task({ revision: 4, title: "改过的标题" }));
+    const client = makeClient({ updateTask });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "编辑任务" }));
+    const drawer = await screen.findByRole("dialog", { name: "编辑任务" });
+    fireEvent.change(within(drawer).getByLabelText("任务标题"), { target: { value: "改过的标题" } });
+    fireEvent.change(within(drawer).getByLabelText("任务目标"), { target: { value: "新目标" } });
+    fireEvent.change(within(drawer).getByLabelText("验收项 1 描述"), { target: { value: "改过的验收项" } });
+    fireEvent.change(within(drawer).getByLabelText("修订说明"), { target: { value: "补充验收项" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "保存任务" }));
+
+    await waitFor(() =>
+      expect(updateTask).toHaveBeenCalledWith(
+        "task-1",
+        {
+          title: "改过的标题",
+          goal: "新目标",
+          acceptance_items: [
+            {
+              stable_key: "k1",
+              text: "改过的验收项",
+              required: true,
+              verification_method: "automated_test",
+              input_kind: "code",
+            },
+          ],
+          reason: "补充验收项",
+        },
+        3,
+      ),
+    );
+  });
+
+  it("已验收任务不提供编辑任务入口", async () => {
+    const client = makeClient({
+      getTask: vi.fn(async () => task({ state: "accepted", revision: 7 })),
+      updateTask: vi.fn(async () => task()),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+    expect(within(panel).queryByRole("button", { name: "编辑任务" })).toBeNull();
+  });
+
+  it("隔离后独立释放 Bot 本地调度名额：必须写原因并勾选计费风险确认", async () => {
+    const releaseBotSlot = vi.fn(async () => ({
+      release_id: "rel-1",
+      run_id: "run-1",
+      isolation_id: "iso-1",
+      reason: "已确认释放",
+      released_at: 3,
+      assignment_still_occupied: true,
+      old_process_risk: true,
+    }));
+    const getRun = vi.fn(async () => ({ ...run, isolated: true }));
+    const client = makeClient({ releaseBotSlot, getRun });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await openWorkbench();
+    const assignmentPanel = await screen.findByLabelText("分工 asg-1");
+
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
+    fireEvent.change(within(assignmentPanel).getByLabelText("运行 ID"), { target: { value: "run-1" } });
+    fireEvent.click(within(assignmentPanel).getByRole("button", { name: "读取运行" }));
+    await within(assignmentPanel).findByLabelText("运行状态");
+
+    const slotBlock = await within(assignmentPanel).findByLabelText("释放 Bot 本地调度名额");
+    const releaseButton = within(slotBlock).getByRole("button", { name: "释放 Bot 名额" }) as HTMLButtonElement;
+    fireEvent.change(within(slotBlock).getByLabelText("名额释放原因"), { target: { value: "已确认释放" } });
+    expect(releaseButton.disabled).toBe(true);
+    fireEvent.click(within(slotBlock).getByLabelText("我已知晓原进程仍可能在远端运行并继续产生费用"));
+    await waitFor(() => expect(releaseButton.disabled).toBe(false));
+    fireEvent.click(releaseButton);
+
+    await waitFor(() =>
+      expect(releaseBotSlot).toHaveBeenCalledWith("run-1", {
+        reason: "已确认释放",
+        billing_risk_acknowledged: true,
+      }),
+    );
+    // 释放后刷新运行与分工：占用的 getRun 次数从 1 变 2。
+    await waitFor(() => expect(getRun).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(assignmentPanel).queryByRole("button", { name: "释放 Bot 名额" })).toBeNull());
+  });
+});
