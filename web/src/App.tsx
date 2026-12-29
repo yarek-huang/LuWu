@@ -14,7 +14,7 @@
 // 客户端或断线时无缝降级为 5 秒增量轮询），无论人在哪个页面，侧栏角标都保持
 // 实时准确；`?` 打开全局快捷键速查。
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import { LuWuClient, type ProjectView, type SessionInfo } from "./api/client";
 import {
@@ -619,6 +619,8 @@ export function App(props: {
       }
       // Ctrl+K 在输入控件里是 shell 删行 / 编辑器删行：不拦；⌘K 仍可打开面板。
       if (editable && !event.metaKey) return;
+      // 已有任何模态层（抽屉 / 弹窗 / 命令面板本身）开着时不再叠开命令面板（#71 / P1-01）。
+      if (anyModalOpen()) return;
       event.preventDefault();
       setPaletteOpen(true);
     };
@@ -919,6 +921,7 @@ export function App(props: {
       onBatch={handleBusinessEvents}
     >
       <div className={`app-shell${collapsed ? " app-shell--collapsed" : ""}`}>
+      <SkipLink />
       <aside className="sidebar">
         <div className="sidebar__brand">
           <span className="brand-mark" aria-hidden="true">
@@ -1222,7 +1225,7 @@ export function App(props: {
           </div>
         </header>
 
-        <main className="workspace-content">
+        <main id="workspace-content" tabIndex={-1} className="workspace-content">
           {pendingCount > 0 && (
             <span className="sr-only" role="status" aria-atomic="true">
               待处理阻塞 {pendingCount} 条
@@ -1433,6 +1436,62 @@ export function App(props: {
   );
 }
 
+// ------------------------------------------------- 跳到主内容（skip link，#71 / P2-10）
+
+// styles.css 不在本单的文件边界内：平时视觉隐藏、键盘聚焦时浮到左上角的样式用内联
+// style 按 focus 状态切换。href 指向 <main id="workspace-content" tabIndex={-1}>。
+const SKIP_LINK_HIDDEN_STYLE: CSSProperties = {
+  position: "absolute",
+  left: "-9999px",
+  top: "auto",
+  width: "1px",
+  height: "1px",
+  overflow: "hidden",
+  whiteSpace: "nowrap",
+};
+
+const SKIP_LINK_FOCUSED_STYLE: CSSProperties = {
+  position: "fixed",
+  left: "12px",
+  top: "12px",
+  zIndex: 200,
+  width: "auto",
+  height: "auto",
+  padding: "8px 12px",
+  borderRadius: "4px",
+  border: "1px solid var(--fact-action)",
+  background: "var(--surface-card)",
+  color: "var(--text-primary)",
+  fontSize: "13px",
+  fontWeight: 600,
+  textDecoration: "none",
+  whiteSpace: "nowrap",
+};
+
+/**
+ * SkipLink 是外壳最前的「跳到主内容」链接：只有键盘聚焦（或点中）时才可见。
+ * 点击 / 回车不写 hash（外壳路由挂在查询参数上），直接把焦点交给 main。
+ */
+function SkipLink(): JSX.Element {
+  const [focused, setFocused] = useState(false);
+  return (
+    <a
+      className="skip-link"
+      href="#workspace-content"
+      style={focused ? SKIP_LINK_FOCUSED_STYLE : SKIP_LINK_HIDDEN_STYLE}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+      onClick={(event) => {
+        event.preventDefault();
+        const target = typeof document !== "undefined" ? document.getElementById("workspace-content") : null;
+        if (target && typeof target.focus === "function") target.focus();
+      }}
+    >
+      跳到主内容
+    </a>
+  );
+}
+
 // ------------------------------------------------- 顶栏同步刻度（事件流连接状态）
 
 const SYNC_MODE_VIEW: Record<EventStreamMode, { tick: string; label: string; title: string }> = {
@@ -1441,12 +1500,15 @@ const SYNC_MODE_VIEW: Record<EventStreamMode, { tick: string; label: string; tit
   polling: { tick: "tick--readonly", label: "轮询", title: "增量轮询同步中" },
 };
 
-/** SyncModeBadge 是顶栏的只读同步刻度：live 实时 / polling 轮询 / reconnecting 重连中。 */
+/**
+ * SyncModeBadge 是顶栏的只读同步刻度：live 实时 / polling 轮询 / reconnecting 重连中。
+ * role="status"（隐含 aria-live="polite"）：实时 → 重连中 / 轮询 的变化会被读屏播报（#71 / P2-09）。
+ */
 function SyncModeBadge(): JSX.Element {
   const mode = useEventStreamMode();
   const view = SYNC_MODE_VIEW[mode];
   return (
-    <span className="badge" data-sync-mode={mode} title={view.title}>
+    <span className="badge" role="status" data-sync-mode={mode} title={view.title}>
       <span className={`tick ${view.tick}`} aria-hidden="true" style={{ marginRight: 0, transform: "none" }} />
       {view.label}
     </span>

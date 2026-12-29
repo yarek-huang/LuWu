@@ -9,6 +9,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BotView, LuWuClient, ProjectView, TaskView } from "../../api/client";
+import { ModalDialog } from "../ui/controls";
 import { CommandPalette, type CommandPaletteProps } from "./CommandPalette";
 
 afterEach(() => {
@@ -338,5 +339,81 @@ describe("⌘K 命令面板跨项目检索与最近访问（#66）", () => {
     fireEvent.change(searchInput(), { target: { value: "无归属字段" } });
     fireEvent.keyDown(searchInput(), { key: "Enter" });
     expect(onNavigate).toHaveBeenCalledWith({ name: "task", taskId: "task-x" }, "p2");
+  });
+});
+
+describe("命令面板接入模态栈（#71 / P1-01）", () => {
+  it("打开后焦点在搜索框；Tab / Shift+Tab 在面板内首尾循环不逃逸；关闭后焦点回到打开前的元素", async () => {
+    const { client } = makeClient();
+    const onClose = vi.fn();
+    const outside = document.createElement("button");
+    outside.textContent = "页面外层按钮";
+    document.body.appendChild(outside);
+    outside.focus();
+
+    const view = render(<CommandPalette {...baseProps({ client, onClose })} />);
+    const dialog = paletteDialog();
+    const input = searchInput();
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /去收件箱/ })).toBeTruthy());
+
+    // 初始焦点在搜索框（容器内首个表单控件）。
+    expect(document.activeElement).toBe(input);
+    // 保留既有结构契约：cmdk-backdrop / cmdk / cmdk__* 类名与 dialog / listbox / option 角色。
+    expect(dialog.className).toBe("cmdk");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(dialog.closest(".cmdk-backdrop")).toBeTruthy();
+    expect(within(dialog).getByRole("listbox", { name: "命令结果" })).toBeTruthy();
+
+    const options = within(dialog).getAllByRole("option");
+    const last = options[options.length - 1] as HTMLElement;
+
+    // 最后一项按 Tab：环绕回搜索框，不逃逸到遮罩背后的页面。
+    last.focus();
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "Tab" });
+    expect(document.activeElement).toBe(input);
+
+    // 搜索框按 Shift+Tab：环绕到最后一项。
+    input.focus();
+    fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    // 焦点在面板内的选项上按 Escape：由模态栈请求关闭。
+    fireEvent.keyDown(last, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 真正关闭（open → false）后，焦点自动回到打开面板前的那个元素。
+    view.rerender(<CommandPalette {...baseProps({ client, onClose, open: false })} />);
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    expect(document.activeElement).toBe(outside);
+
+    view.unmount();
+    outside.remove();
+  });
+
+  it("与 ModalDialog 共用 LIFO 模态栈：命令面板在栈顶时 Escape 只关它，底层弹窗原样保留", async () => {
+    const { client } = makeClient();
+    const onPaletteClose = vi.fn();
+    const onModalClose = vi.fn();
+    render(
+      <div>
+        <ModalDialog open title="底层弹窗" onClose={onModalClose}>
+          <button type="button">底层按钮</button>
+        </ModalDialog>
+        <CommandPalette {...baseProps({ client, onClose: onPaletteClose })} />
+      </div>,
+    );
+    const palette = paletteDialog();
+    await waitFor(() => expect(within(palette).getByRole("option", { name: /去收件箱/ })).toBeTruthy());
+
+    // 焦点在面板内的选项上（不走输入框自己的 Escape 分支），交给模态栈判定栈顶。
+    const option = within(palette).getAllByRole("option")[0] as HTMLElement;
+    option.focus();
+    expect(document.activeElement).toBe(option);
+    fireEvent.keyDown(option, { key: "Escape" });
+
+    expect(onPaletteClose).toHaveBeenCalledTimes(1);
+    expect(onModalClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "底层弹窗" })).toBeTruthy();
   });
 });

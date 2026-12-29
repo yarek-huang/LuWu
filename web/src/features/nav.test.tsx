@@ -30,6 +30,11 @@ vi.mock("@xterm/addon-fit", () => ({
 }));
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
+/** statusTexts 列出外壳里所有 role="status" 节点的文本（#71 起同步刻度也是 status）。 */
+function statusTexts(): string[] {
+  return screen.getAllByRole("status").map((node) => node.textContent ?? "");
+}
+
 function shellClient(overrides: Partial<Record<string, unknown>> = {}) {
   const client = {
     setCSRF: vi.fn(),
@@ -203,7 +208,9 @@ describe("值班台工作台外壳", () => {
     const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
     const inboxButton = within(nav).getByRole("button", { name: "收件箱" });
     await waitFor(() => expect(within(inboxButton).getByText("2")).toBeTruthy());
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("待处理阻塞 2 条"));
+    await waitFor(() =>
+      expect(statusTexts().some((text) => text.includes("待处理阻塞 2 条"))).toBe(true),
+    );
   });
 
   it("只读恢复模式在顶栏显示醒目徽标，并隐藏口令管理入口", async () => {
@@ -221,8 +228,11 @@ describe("值班台工作台外壳", () => {
     render(<App client={client} autoRestore />);
     await waitFor(() => expect(screen.getByText("只读恢复模式")).toBeTruthy());
     expect(screen.queryByRole("button", { name: /口令/ })).toBeNull();
-    // 只读徽标不是 role=status，不排在「已登录口令」等状态播报里。
-    expect(screen.queryByRole("status")).toBeNull();
+    // 只读徽标本身不是 role=status，不排在「已登录口令」等状态播报里
+    // （#71 起顶栏的 role="status" 只有同步刻度这一枚）。
+    const readOnlyBadge = screen.getByText("只读恢复模式");
+    expect(readOnlyBadge.closest('[role="status"]')).toBeNull();
+    expect(screen.getByRole("status").getAttribute("data-sync-mode")).toBe("polling");
   });
 
   it("终端页列出席位：可只读查看终端，也可跳到绑定任务", async () => {
@@ -433,7 +443,7 @@ describe("两段式项目空间侧栏（#52）", () => {
       });
       await waitFor(() => expect(client.eventsAfter).toHaveBeenCalled());
       await waitFor(() => expect(within(inboxButton).getByText("2")).toBeTruthy());
-      expect(screen.getByRole("status").textContent).toContain("待处理阻塞 2 条");
+      expect(statusTexts().some((text) => text.includes("待处理阻塞 2 条"))).toBe(true);
     } finally {
       spy.mockRestore();
     }
@@ -729,6 +739,36 @@ describe("⌘K 命令面板（#52）", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(screen.getByRole("heading", { name: "节点" })).toBeTruthy());
     expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+  });
+
+  it("已有模态层打开时 ⌘K / Ctrl+K 不再叠开命令面板；Escape 只关栈顶那一层（#71 / P1-01）", async () => {
+    const client = paletteClient();
+    render(<App client={client} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "打开命令面板" })).toBeTruthy());
+
+    // 打开「新建项目」模态框（先把焦点放到触发按钮上，好验证关闭后的焦点归还）。
+    const quickCreateTrigger = screen.getByRole("button", { name: "快速新建项目" });
+    quickCreateTrigger.focus();
+    fireEvent.click(quickCreateTrigger);
+    const modal = screen.getByRole("dialog", { name: "新建项目" });
+    const nameInput = within(modal).getByLabelText("项目名") as HTMLInputElement;
+    expect(document.activeElement).toBe(nameInput);
+
+    // 模态框开着时 ⌘K（焦点在 body）与 Ctrl+K（焦点在输入框）都不叠开命令面板。
+    fireEvent.keyDown(document.body, { key: "k", metaKey: true });
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    fireEvent.keyDown(nameInput, { key: "k", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+    expect(document.activeElement).toBe(nameInput);
+
+    // Escape 只关栈顶的「新建项目」，不连带别的层。
+    fireEvent.keyDown(nameInput, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).toBeNull();
+
+    // 模态框关掉后 ⌘K 恢复可用：能正常打开命令面板。
+    fireEvent.keyDown(document.body, { key: "k", metaKey: true });
+    expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
   });
 });
 
@@ -1140,5 +1180,67 @@ describe("? 快捷键速查弹窗（#69）", () => {
     fireEvent.keyDown(document.body, { key: "?" });
     expect(screen.queryByRole("dialog", { name: "键盘快捷键速查" })).toBeNull();
     expect(screen.getByRole("dialog", { name: "命令面板" })).toBeTruthy();
+  });
+});
+
+// ------------------------------------------------------------------ #71 外壳可达性收尾
+
+describe("外壳无障碍：skip link 与同步刻度播报（#71）", () => {
+  it("外壳最前是「跳到主内容」skip link：平时视觉隐藏、键盘聚焦时可见，激活后焦点交给 main", async () => {
+    const client = shellClient();
+    render(<App client={client} />);
+
+    const main = await waitFor(() => screen.getByRole("main"));
+    expect(main.id).toBe("workspace-content");
+    expect(main.getAttribute("tabindex")).toBe("-1");
+
+    const link = screen.getByRole("link", { name: "跳到主内容" });
+    expect(link.getAttribute("href")).toBe("#workspace-content");
+    // 外壳（.app-shell）的第一个元素就是它：登录后按 Tab 的第一站就是跳过导航。
+    expect(link.className).toBe("skip-link");
+    expect(link.parentElement?.className).toContain("app-shell");
+    expect(link.parentElement?.firstElementChild).toBe(link);
+
+    // 未聚焦时移出视口（视觉隐藏，读屏与键盘仍可达）。
+    expect(link.style.position).toBe("absolute");
+    expect(link.style.left).toBe("-9999px");
+
+    // 键盘聚焦时浮到左上角可见。
+    act(() => link.focus());
+    expect(document.activeElement).toBe(link);
+    expect(link.style.position).toBe("fixed");
+    expect(link.style.left).toBe("12px");
+
+    // 激活（点击 / 回车）不改地址栏 hash，直接把焦点交给主内容。
+    const urlBefore = window.location.href;
+    fireEvent.click(link);
+    expect(document.activeElement).toBe(main);
+    expect(window.location.href).toBe(urlBefore);
+    // 失焦后重新视觉隐藏。
+    expect(link.style.left).toBe("-9999px");
+  });
+
+  it("顶栏同步刻度带 role=status：从实时掉到重连中时，状态节点文本跟着变", async () => {
+    const harness = eventSocketHarness();
+    const eventsTicket = vi.fn(async () => ({
+      ticket_id: "tk-1",
+      ticket: "tk-1",
+      kind: "events",
+      expires_at: 1,
+      path: "/api/v1/events/ws",
+    }));
+    const client = shellClient({ eventsTicket });
+    render(<App client={client} eventSocketFactory={harness.factory as never} />);
+
+    await waitFor(() => expect(harness.sockets).toHaveLength(1));
+    const reconnecting = await waitFor(() => screen.getByTitle("实时流重连中，已自动降级增量轮询"));
+    expect(reconnecting.getAttribute("role")).toBe("status");
+    expect(statusTexts().some((text) => text.includes("重连中"))).toBe(true);
+
+    pushFrame(harness.sockets[0]!, { type: "ready", cursor: 0 });
+    const live = await waitFor(() => screen.getByTitle("业务事件流实时连接中"));
+    expect(live.getAttribute("role")).toBe("status");
+    expect(statusTexts().some((text) => text.includes("实时"))).toBe(true);
+    expect(statusTexts().some((text) => text.includes("重连中"))).toBe(false);
   });
 });

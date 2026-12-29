@@ -451,7 +451,7 @@ function inWritableTerminal(node: Element | null | undefined): boolean {
   return Boolean(node.closest(".terminal--writable"));
 }
 
-type DialogFocus = {
+export type DialogFocus = {
   ref: React.RefObject<HTMLDivElement>;
   /** 脏表单放弃确认条是否展开。 */
   guarded: boolean;
@@ -471,9 +471,12 @@ type DialogFocus = {
  *   * dirty 为 true 时，Escape / 点遮罩 / 点关闭按钮都不直接关闭，而是展开内联放弃确认条；
  *   * 关闭或卸载时出栈，并把焦点安全还给打开前的那个元素（仍在文档里时）。
  *
+ * 导出给不走 ModalDialog / Drawer 外壳的模态层复用（如 ⌘K 命令面板，见 #71）：
+ * 只要把返回的 ref 挂到 role="dialog" aria-modal="true" 的容器上，即接入同一套 LIFO 栈与焦点环。
+ *
  * jsdom 对 <dialog>.showModal 支持不完整，所以模态层是普通的条件渲染 + role="dialog"。
  */
-function useDialogFocus(open: boolean, onClose: () => void, dirty = false): DialogFocus {
+export function useDialogFocus(open: boolean, onClose: () => void, dirty = false): DialogFocus {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -926,19 +929,31 @@ function ToastRailItem(props: { toast: Toast }): JSX.Element {
   );
 }
 
+/** toastOrdinal 取回执的自增序号（id 形如 `toast-7`）：只用来让播报区每次都有 DOM 变化。 */
+function toastOrdinal(id: string): string {
+  return id.startsWith("toast-") ? id.slice("toast-".length) : id;
+}
+
 /**
  * ToastHost 挂在已登录工作台外壳末尾：
  *   * 常驻一个 .sr-only 的 aria-live="polite" 播报区，读屏能听到最新一条回执；
+ *   * 播报文本后附一段不可见序号「（通知 N）」：连续两条相同文案（如两次「已复制」）
+ *     对应的节点文本仍会变化，读屏才能重播第二次（#71 / P2-01）；
  *   * 有活跃回执时渲染 .toast-rail（role="region" aria-label="操作通知"）；
  *   * 不抢焦点、不写本地存储。
  */
 export function ToastHost(): JSX.Element {
   const toasts = useSyncExternalStore(subscribeToasts, getToastSnapshot, getToastSnapshot);
-  const announcement = toasts[toasts.length - 1]?.text ?? "";
+  const latest = toasts[toasts.length - 1];
   return (
     <>
       <div className="sr-only" aria-live="polite" aria-atomic="true">
-        {announcement}
+        {latest && (
+          <>
+            {latest.text}
+            <span className="sr-only">（通知 {toastOrdinal(latest.id)}）</span>
+          </>
+        )}
       </div>
       {toasts.length > 0 && (
         <div className="toast-rail" role="region" aria-label="操作通知">
@@ -1280,7 +1295,7 @@ export function BlockResolveDialog(props: {
             })}
           </div>
           <Field
-            label="解除原因"
+            label="解除阻塞原因"
             info={{
               summary:
                 "说明人工完成了什么处置使该终端不再等待；解除后移出待处理，后续若再次阻塞会记为新一次发生。",
