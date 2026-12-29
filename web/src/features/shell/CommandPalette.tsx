@@ -7,6 +7,11 @@
 // 打开前的元素。执行过的对象跳转项记入 localStorage 的最近访问（MRU），搜索词
 // 为空时在列表最上方优先展示「最近访问」分组。调色板不监听终端里的按键：
 // 可写终端的输入永远归终端程序。
+//
+// #71 / P1-01：面板虽然是自绘的 .cmdk 结构（保留 cmdk-backdrop / cmdk / cmdk__* 类名），
+// 但焦点与键盘完全走 controls.tsx 的 useDialogFocus：和 ModalDialog / Drawer 进同一个
+// LIFO 模态栈——Tab / Shift+Tab 在面板内首尾循环、Escape 只关栈顶（可写终端里仍放行）、
+// 关闭后焦点自动还给打开前的触发按钮。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -20,7 +25,7 @@ import type {
   TerminalSessionView,
 } from "../../api/client";
 import type { Route } from "../../App";
-import { shortEntityId, type ThemeMode } from "../ui/controls";
+import { shortEntityId, useDialogFocus, type ThemeMode } from "../ui/controls";
 
 export type CommandPaletteProps = {
   client: LuWuClient;
@@ -145,6 +150,11 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
   const propsRef = useRef(props);
   propsRef.current = props;
 
+  // #71 / P1-01：与 ModalDialog / Drawer 共用同一套模态栈（controls.tsx 的 useDialogFocus）。
+  // 打开即入栈：Tab / Shift+Tab 在面板内首尾循环；Escape 只由栈顶处理（模态栈 LIFO、可写终端避让一致）；
+  // 初始焦点落到容器内首个表单控件（.cmdk__input）；关闭 / 卸载时把焦点还给打开前的元素。
+  const focus = useDialogFocus(open, props.onClose);
+
   // 打开时清空关键词、回到第一项，并读取最近访问记忆（只读，不写存储）；
   // 关闭时作废在途读取。
   useEffect(() => {
@@ -155,18 +165,6 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
     setQuery("");
     setActiveIndex(0);
     setRecentIds(readRecentIds());
-    const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
-    const node = inputRef.current;
-    if (node && typeof node.focus === "function") node.focus();
-    return () => {
-      if (previous && previous.isConnected !== false && typeof previous.focus === "function") {
-        try {
-          previous.focus();
-        } catch {
-          // 原来的焦点元素已经不在了也不影响面板关闭。
-        }
-      }
-    };
   }, [open]);
 
   // 打开时并行读取活跃对象（替身客户端缺方法或报错都降级为空）。
@@ -238,20 +236,6 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
       setLoading(false);
     })();
   }, [open, client, activeProjectId, projects]);
-
-  // Escape 关闭：可写终端里的 Escape 归终端程序，绝不在这里拦截。
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      const target = event.target as HTMLElement | null;
-      if (target && typeof target.closest === "function" && target.closest(".terminal--writable")) return;
-      event.stopPropagation();
-      propsRef.current.onClose();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
@@ -527,22 +511,16 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
       className="cmdk-backdrop"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) props.onClose();
+        if (event.target === event.currentTarget) focus.requestClose();
       }}
     >
       <div
+        ref={focus.ref}
         className="cmdk"
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"
-        onKeyDown={(event) => {
-          // 焦点在对话框内其他元素时也保证 Escape 能关闭（可写终端除外）。
-          if (event.key !== "Escape") return;
-          const target = event.target as HTMLElement | null;
-          if (target && typeof target.closest === "function" && target.closest(".terminal--writable")) return;
-          event.stopPropagation();
-          props.onClose();
-        }}
+        tabIndex={-1}
       >
         <input
           ref={inputRef}

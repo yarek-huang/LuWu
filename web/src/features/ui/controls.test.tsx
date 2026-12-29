@@ -922,14 +922,19 @@ describe("IconInfo（#56）", () => {
   });
 });
 
-describe("BlockResolveDialog 的解除原因说明（#56）", () => {
-  it("解除原因挂了 InfoTip，原有 aria-label 仍精确命中输入框", () => {
+describe("BlockResolveDialog 的解除阻塞原因说明（#56 / #71）", () => {
+  it("可见标题、输入框可访问名称与 InfoTip 同为「解除阻塞原因」（Label in Name 一致）", () => {
     render(<BlockResolveDialog open onClose={() => undefined} onConfirm={() => undefined} />);
     const reason = screen.getByLabelText("解除阻塞原因") as HTMLInputElement;
     expect(reason.tagName).toBe("INPUT");
+    // 可见文字与 aria-label 完全一致：语音控制按可见文字说「解除阻塞原因」能命中。
+    const visibleLabel = screen.getByText("解除阻塞原因");
+    expect(visibleLabel.className).toContain("field__label");
+    expect(reason.getAttribute("aria-label")).toBe("解除阻塞原因");
+    expect(visibleLabel.textContent).toBe(reason.getAttribute("aria-label"));
 
-    fireEvent.click(screen.getByRole("button", { name: "解除原因填写说明" }));
-    const popover = screen.getByRole("region", { name: "解除原因填写说明" });
+    fireEvent.click(screen.getByRole("button", { name: "解除阻塞原因填写说明" }));
+    const popover = screen.getByRole("region", { name: "解除阻塞原因填写说明" });
     expect(within(popover).getByText("说明人工完成了什么处置使该终端不再等待；解除后移出待处理，后续若再次阻塞会记为新一次发生。")).toBeTruthy();
     expect(within(popover).getByText("已在终端里确认")).toBeTruthy();
     expect(within(popover).getByText("已补充权限并继续运行")).toBeTruthy();
@@ -1098,7 +1103,9 @@ describe("操作回执轨 ToastHost（#64）", () => {
       id = pushToast({ kind: "ok", text: "已退出恢复只读模式" });
     });
     expect(id).toMatch(/^toast-/);
-    expect(live.textContent).toBe("已退出恢复只读模式");
+    // 播报区文本 = 回执文案 + 不可见序号「（通知 N）」（#71 / P2-01）。
+    expect(live.textContent).toContain("已退出恢复只读模式");
+    expect(live.textContent).toMatch(/（通知 \d+）/);
 
     const rail = screen.getByRole("region", { name: "操作通知" });
     expect(within(rail).getByText("已退出恢复只读模式")).toBeTruthy();
@@ -1175,6 +1182,41 @@ describe("操作回执轨 ToastHost（#64）", () => {
       vi.advanceTimersByTime(1200);
     });
     expect(screen.queryByRole("region", { name: "操作通知" })).toBeNull();
+  });
+});
+
+describe("ToastHost 同文案重播（#71 / P2-01）", () => {
+  it("连续两条相同文案时 aria-live 节点文本仍发生变化，每条通知都带不可见序号", () => {
+    const { container } = render(<ToastHost />);
+    const live = container.querySelector('[aria-live="polite"]') as HTMLElement;
+    expect(live.textContent).toBe("");
+
+    act(() => {
+      pushToast({ kind: "ok", text: "已复制到剪贴板" });
+    });
+    const first = live.textContent ?? "";
+    expect(first).toContain("已复制到剪贴板");
+    expect(first).toMatch(/（通知 \d+）/);
+    const firstSeq = first.match(/（通知 (\d+)）/)?.[1];
+
+    // 第二条文案完全相同：序号递增，节点文本仍不同 → 读屏会再播报一次。
+    act(() => {
+      pushToast({ kind: "ok", text: "已复制到剪贴板" });
+    });
+    const second = live.textContent ?? "";
+    expect(second).toContain("已复制到剪贴板");
+    expect(second).not.toBe(first);
+    expect(second.match(/（通知 (\d+)）/)?.[1]).not.toBe(firstSeq);
+
+    // 中间条也不会被跳过：第三条换成别的文案，播报区立刻反映它。
+    act(() => {
+      pushToast({ kind: "info", text: "正在保存" });
+    });
+    expect(live.textContent).toContain("正在保存");
+    expect(live.textContent).not.toContain("已复制到剪贴板");
+
+    // 序号节点就在 aria-live 节点内部（DOM 变化发生在 live region 内才会触发播报）。
+    expect(live.querySelectorAll("span").length).toBeGreaterThan(0);
   });
 });
 
