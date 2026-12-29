@@ -65,7 +65,20 @@ export type AcceptancePanelProps = {
 
 // ------------------------------------------------------------------ 枚举口径
 
-const VERIFICATION_METHOD_LABELS: Record<string, string> = {
+/**
+ * useDirtySnapshot 记录组件挂载时的表单快照：当前快照与它不一致即 dirty（#72 P1-04）。
+ * 候选清单 / 可用性 / 证据登记 / 冲突裁决四个抽屉与弹窗按需挂载（open 才渲染），
+ * 卸载即复位，所以这里的「初始快照」就是每次打开时的初始值。
+ */
+function useDirtySnapshot(snapshot: unknown): boolean {
+  const initial = useRef<string | null>(null);
+  const serialized = JSON.stringify(snapshot);
+  if (initial.current === null) initial.current = serialized;
+  return serialized !== initial.current;
+}
+
+/** 验证方式的中文文案：新建任务、编辑任务与验收面板共用同一套词表（#72 / P2-05）。 */
+export const VERIFICATION_METHOD_LABELS: Record<string, string> = {
   automated_test: "自动化测试",
   manual_test: "人工测试",
   manual_review: "人工评审",
@@ -374,7 +387,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
       {view === null && <p className="label loading-line">正在读取验收视图……</p>}
 
       {view && review && (
-        <div className="result" aria-label="验收视图">
+        <div className="result" role="region" aria-label="验收视图">
           <p
             className="result__headline"
             style={{
@@ -968,6 +981,7 @@ function CandidateSetDrawer(props: {
   });
   const [formError, setFormError] = useState<string | null>(null);
   const action = useAction();
+  const dirty = useDirtySnapshot({ reason, entries });
 
   const repoLabel = (repoId: string) => repositories.find((repo) => repo.id === repoId)?.logical_key ?? repoId;
 
@@ -1050,6 +1064,7 @@ function CandidateSetDrawer(props: {
       onClose={() => {
         if (!action.busy) onClose();
       }}
+      dirty={dirty}
     >
       <form
         aria-label="候选版本清单表单"
@@ -1187,7 +1202,7 @@ function CandidateSetDrawer(props: {
                       ? deliveries.filter((delivery) => delivery.repo_id === entry.repo_id)
                       : deliveries;
                     return (
-                      <div className="itemset" key={sourceIndex} aria-label={`候选 ${n} 来源交付 ${sn}`}>
+                      <div className="itemset" key={sourceIndex} role="group" aria-label={`候选 ${n} 来源交付 ${sn}`}>
                         <Field label={`交付 ID（候选 ${n} 来源 ${sn}）`}>
                           {repoDeliveries.length > 0 ? (
                             <Select
@@ -1344,6 +1359,7 @@ function AvailabilityDialog(props: {
   const action = useAction();
   const source = availabilitySourceOf(method);
   const proofCapable = source === "node_observed";
+  const dirty = useDirtySnapshot({ nodeId, method, result });
 
   const submit = (ev: FormEvent) => {
     ev.preventDefault();
@@ -1374,6 +1390,7 @@ function AvailabilityDialog(props: {
       onClose={() => {
         if (!action.busy) onClose();
       }}
+      dirty={dirty}
     >
       <form
         aria-label="节点可用性检查表单"
@@ -1698,6 +1715,38 @@ function EvidenceDrawer(props: {
     });
   }, [recommendedRepo, candidates, deliveries, availabilityChecks]);
 
+  // 脏态（#72 P1-04）：任一输入偏离初始值。推荐仓库由验收输入建议自动带入，属于初始值而不是用户改动。
+  const initialRepoRows = useMemo<EvidenceRepoRow[]>(() => {
+    if (!recommendedRepo) return [emptyEvidenceRepoRow()];
+    const candidate = candidates.find((item) => item.repo_id === recommendedRepo);
+    if (candidate) return [applyCandidateToRepoRow(emptyEvidenceRepoRow(), candidate)];
+    const delivery = deliveries.find((item) => item.repo_id === recommendedRepo);
+    if (delivery) {
+      return [
+        {
+          ...emptyEvidenceRepoRow(),
+          repo_id: recommendedRepo,
+          delivery_id: delivery.id,
+          commit_algorithm: delivery.commit_algorithm,
+          commit_oid: delivery.commit_oid,
+        },
+      ];
+    }
+    return [{ ...emptyEvidenceRepoRow(), repo_id: recommendedRepo }];
+  }, [recommendedRepo, candidates, deliveries, availabilityChecks]);
+
+  const dirty =
+    method !== "automated_test" ||
+    sourceKind !== "automation_run" ||
+    result !== "pass" ||
+    selectedItemIds.length > 0 ||
+    JSON.stringify(repoRows) !== JSON.stringify(initialRepoRows) ||
+    JSON.stringify(materialRows) !== JSON.stringify([{ material_id: "", material_revision: "" }]) ||
+    commandsText !== "" ||
+    report !== "" ||
+    notes !== "" ||
+    supersedesId !== "";
+
   const submit = (ev: FormEvent) => {
     ev.preventDefault();
     const selected = itemOptions.filter((option) => selectedItemIds.includes(option.item_id));
@@ -1816,6 +1865,7 @@ function EvidenceDrawer(props: {
       onClose={() => {
         if (!action.busy) onClose();
       }}
+      dirty={dirty}
     >
       <form
         aria-label="验收证据登记表单"
@@ -1879,7 +1929,7 @@ function EvidenceDrawer(props: {
                 ? `delivery:${row.delivery_id}`
                 : "";
             return (
-              <div className="itemset" key={index} aria-label={`证据仓库输入 ${n}`}>
+              <div className="itemset" key={index} role="group" aria-label={`证据仓库输入 ${n}`}>
                 <Field label={`逻辑仓库（证据仓库 ${n}）`}>
                   {repositories.length > 0 ? (
                     <Select
@@ -2003,7 +2053,7 @@ function EvidenceDrawer(props: {
           {materialRows.map((row, index) => {
             const n = index + 1;
             return (
-              <div className="itemset" key={index} aria-label={`证据材料输入 ${n}`}>
+              <div className="itemset" key={index} role="group" aria-label={`证据材料输入 ${n}`}>
                 <Field label={`材料（证据材料 ${n}）`}>
                   {materials.length > 0 ? (
                     <Select
@@ -2128,6 +2178,7 @@ function ConflictReviewDialog(props: {
   const [reason, setReason] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const action = useAction();
+  const dirty = useDirtySnapshot({ decision, replacementId, reason });
 
   const eligibleReplacements = evidence.filter(
     (item) =>
@@ -2174,6 +2225,7 @@ function ConflictReviewDialog(props: {
       onClose={() => {
         if (!action.busy) onClose();
       }}
+      dirty={dirty}
     >
       <form
         aria-label="证据冲突裁决表单"

@@ -212,7 +212,7 @@ describe("项目页", () => {
     expect(within(row).getByRole("button", { name: "查看项目" }).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("新建项目弹窗可用 ESC 关闭且不发请求，重开不残留草稿", async () => {
+  it("新建项目弹窗可用 ESC 关闭且不发请求，重开不残留草稿（有输入时先弹脏表单确认条）", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
@@ -221,6 +221,11 @@ describe("项目页", () => {
     const dialog = screen.getByRole("dialog", { name: "新建项目" });
     fireEvent.change(within(dialog).getByLabelText("项目名"), { target: { value: "写了一半" } });
     fireEvent.keyDown(document, { key: "Escape" });
+
+    // 已输入未提交：Escape 先展开「表单有未保存的改动」确认条（#72 P1-04）。
+    expect(screen.getByRole("dialog", { name: "新建项目" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
 
     expect(screen.queryByRole("dialog", { name: "新建项目" })).toBeNull();
     expect(client.createProject).not.toHaveBeenCalled();
@@ -351,7 +356,7 @@ describe("项目页", () => {
     await waitFor(() => expect(client.createRepository).toHaveBeenCalledWith("proj-1", "luwu-cli", ""));
   });
 
-  it("登记仓库绑定走抽屉：ESC 可关闭且不发请求，提交后收起并刷新", async () => {
+  it("登记仓库绑定走抽屉：ESC 可关闭且不发请求（有输入时先确认放弃），提交后收起并刷新", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
@@ -363,6 +368,10 @@ describe("项目页", () => {
     let drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
     fireEvent.change(within(drawer).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
     fireEvent.keyDown(document, { key: "Escape" });
+    // 已输入未提交：先展开脏表单确认条，确认放弃才关闭（#72 P1-04）。
+    expect(screen.getByRole("dialog", { name: "登记仓库绑定" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
     expect(screen.queryByRole("dialog", { name: "登记仓库绑定" })).toBeNull();
     expect(client.createBinding).not.toHaveBeenCalled();
 
@@ -1585,5 +1594,85 @@ describe("就地登记绑定两步连贯确认（#68）", () => {
     expect(
       screen.queryByRole("dialog", { name: /第 2 步/ }),
     ).toBeNull();
+  });
+});
+
+describe("盲审修复（二）#72：项目材料表单的脏守卫", () => {
+  it("登记材料 / 追加新版本 / 授权弹窗：键入后 Escape 先弹确认条，放弃后复位", async () => {
+    const sensitive = material({
+      id: "mat-2",
+      name: "密钥清单",
+      scope: "bot",
+      sensitivity: "sensitive",
+      current_revision: 2,
+      version: {
+        revision: 2,
+        content_digest: "b".repeat(64),
+        byte_size: 256,
+        blob_ref: "blob-2",
+        note: "第二次修订",
+        confirmed_by: "act-1",
+        created_at: 2,
+        authorized: false,
+      },
+    });
+    const listMaterials = vi.fn(async () => [material(), sensitive]);
+    const createMaterial = vi.fn();
+    const createMaterialVersion = vi.fn();
+    const authorizeMaterialVersion = vi.fn();
+    const client = makeClient({
+      listMaterials,
+      createMaterial,
+      createMaterialVersion,
+      authorizeMaterialVersion,
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const tabButton = await screen.findByRole("button", { name: /项目材料/ });
+    fireEvent.click(tabButton);
+    const section = await screen.findByLabelText("项目材料");
+
+    // 1) 登记材料抽屉：填了名称后 Escape 先弹确认条，放弃后关闭且草稿复位。
+    fireEvent.click(within(section).getByRole("button", { name: "登记材料" }));
+    let drawer = screen.getByRole("dialog", { name: "登记材料" });
+    fireEvent.change(within(drawer).getByLabelText("材料名称"), { target: { value: "写了一半" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "登记材料" })).toBeTruthy();
+    expect(within(drawer).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(drawer).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "登记材料" })).toBeNull();
+    expect(createMaterial).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "登记材料" }));
+    drawer = screen.getByRole("dialog", { name: "登记材料" });
+    expect((within(drawer).getByLabelText("材料名称") as HTMLInputElement).value).toBe("");
+    // 没改动就 Esc 直接关，不误弹确认条。
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "登记材料" })).toBeNull();
+
+    // 2) 追加新版本弹窗。
+    const sensitiveRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("密钥清单"))!;
+    fireEvent.click(within(sensitiveRow).getByRole("button", { name: "追加新版本" }));
+    const versionDialog = screen.getByRole("dialog", { name: "追加新版本：密钥清单" });
+    fireEvent.change(within(versionDialog).getByLabelText("新版本正文"), { target: { value: "新版本正文" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(versionDialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(versionDialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "追加新版本：密钥清单" })).toBeNull();
+    expect(createMaterialVersion).not.toHaveBeenCalled();
+
+    // 3) 授予读取授权弹窗。
+    fireEvent.click(within(sensitiveRow).getByRole("button", { name: "授予读取授权" }));
+    const grantDialog = screen.getByRole("dialog", { name: "授予读取授权：密钥清单" });
+    fireEvent.change(within(grantDialog).getByLabelText("授权依据"), { target: { value: "已核对脱敏范围" } });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(grantDialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(grantDialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "授予读取授权：密钥清单" })).toBeNull();
+    expect(authorizeMaterialVersion).not.toHaveBeenCalled();
   });
 });

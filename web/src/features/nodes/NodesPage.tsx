@@ -235,6 +235,17 @@ function emptyNodeForm(os = "linux"): NodeForm {
   return { displayName: "", allowedRoot: "", os, connectionRef: "" };
 }
 
+/**
+ * useDirtySnapshot 记录组件挂载时的表单快照：当前快照与它不一致即 dirty（#72 P1-04）。
+ * 托管接入抽屉按需挂载（open 才渲染），卸载即复位，初始快照就是打开时的初始值。
+ */
+function useDirtySnapshot(snapshot: unknown): boolean {
+  const initial = useRef<string | null>(null);
+  const serialized = JSON.stringify(snapshot);
+  if (initial.current === null) initial.current = serialized;
+  return serialized !== initial.current;
+}
+
 export function NodesPage(props: NodesPageProps): JSX.Element {
   const { client } = props;
   const [nodes, setNodes] = useState<NodeView[] | null>(null);
@@ -243,6 +254,8 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   const [filter, setFilter] = useState("");
   const [registering, setRegistering] = useState(false);
   const [form, setForm] = useState<NodeForm>(() => emptyNodeForm());
+  // 登记节点抽屉打开时的初始快照：dirty = 任一字段偏离它（#72 P1-04）。
+  const [registerBaseline, setRegisterBaseline] = useState<NodeForm>(() => emptyNodeForm());
   const create = useAction();
   // 托管接入是显式启用的第二路径：读不到状态、服务端没启用，就整块不出现，
   // 手工登记的旧流程一行都不变。
@@ -329,14 +342,18 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
 
   const openRegister = () => {
     create.clear();
-    setForm((cur) => emptyNodeForm(cur.os));
+    const next = emptyNodeForm(form.os);
+    setForm(next);
+    setRegisterBaseline(next);
     setRegistering(true);
   };
   const closeRegister = () => {
     if (create.busy) return;
+    setForm(registerBaseline);
     setRegistering(false);
     create.clear();
   };
+  const registerDirty = JSON.stringify(form) !== JSON.stringify(registerBaseline);
   const submitRegister = async () => {
     if (!form.displayName.trim() || !form.allowedRoot.trim() || !form.connectionRef.trim()) return;
     const ok = await create.run(async () => {
@@ -493,6 +510,7 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
         title="登记节点"
         subtitle="节点按人工登记：服务不会扫描、探测或安装任何东西。"
         onClose={closeRegister}
+        dirty={registerDirty}
         footer={
           <>
             <button
@@ -618,9 +636,13 @@ function NodeDetail(props: {
   };
   const closeEdit = () => {
     if (edit.busy) return;
+    setEditName(node.display_name);
+    setEditRoot(node.allowed_root);
     setEditing(false);
     edit.clear();
   };
+  // 编辑节点弹窗的脏态：显示名或允许根目录偏离节点当前值（#72 P1-04）。
+  const editDirty = editName !== node.display_name || editRoot !== node.allowed_root;
   const submitEdit = async () => {
     const displayName = editName.trim();
     const allowedRoot = editRoot.trim();
@@ -734,6 +756,7 @@ function NodeDetail(props: {
           title="编辑节点"
           subtitle="修改显示名与允许的根目录；保存带上页面读到的修订（If-Match），别人先改了会收到修订冲突。"
           onClose={closeEdit}
+          dirty={editDirty}
           footer={
             <>
               <button
@@ -812,6 +835,7 @@ function EndpointSection(props: {
   const closeDialog = () => {
     if (addEndpoint.busy) return;
     setOpen(false);
+    setEndpointRef("");
     addEndpoint.clear();
   };
   const submit = async () => {
@@ -884,6 +908,7 @@ function EndpointSection(props: {
         title="追加连接端点"
         subtitle="连接地址不含空白或控制字符；同一地址不能共享给两个节点。"
         onClose={closeDialog}
+        dirty={endpointRef !== ""}
         footer={
           <>
             <button
@@ -1063,7 +1088,7 @@ function CheckSection(props: {
         <Alert message={runCheck.error} />
 
         {check && (
-          <div className="result" aria-label="检查结果">
+          <div className="result" role="region" aria-label="检查结果">
             <div className="row__headline">
               {check.trusted ? (
                 <span className="badge badge--ok">
@@ -1341,7 +1366,7 @@ function ManagedAccessSection(props: {
       )}
 
       {jobs.length > 0 && (
-        <div className="section" aria-label="托管任务">
+        <div className="section" role="region" aria-label="托管任务">
           <h4 className="section__title">任务记录</h4>
           {jobs.map((job) => (
             <ProvisionJobPanel
@@ -1413,6 +1438,8 @@ function ManagedNodeDrawer(props: {
   const scanAction = useAction();
   const provisionAction = useAction();
   const jobAction = useAction();
+  // 托管接入抽屉的脏态（#72 P1-04）：任一输入或扫描结论偏离初始值。抽屉按需挂载，卸载即复位。
+  const dirty = useDirtySnapshot({ form, scan, verified, mode, existingNodeId, nodeForm, picked });
 
   const portNumber = Number(form.port);
   const portValid = Number.isInteger(portNumber) && portNumber > 0 && portNumber <= 65535;
@@ -1536,6 +1563,7 @@ function ManagedNodeDrawer(props: {
       title="托管接入节点"
       subtitle="先用 SSH 连接信息扫描主机公钥，带外核对指纹后再装配受管软件；界面不读取任何私钥内容。"
       onClose={busy ? () => undefined : onClose}
+      dirty={dirty}
       footer={
         <button type="button" className="button button--quiet" onClick={onClose} disabled={busy}>
           关闭

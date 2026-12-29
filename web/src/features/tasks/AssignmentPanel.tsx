@@ -375,6 +375,8 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
     required: boolean;
     prerequisites: PrerequisiteDraft[];
   }>({ botId: "", bindingId: "", goal: "", expectedDelivery: "", required: true, prerequisites: [] });
+  // 编辑分工抽屉打开时的表单快照：dirty = 任一输入偏离它（#72 P1-04）。
+  const [editBaseline, setEditBaseline] = useState<typeof editForm | null>(null);
   // 当前展开的阶段；派发与预检成功后会推进到下一阶段。
   const [step, setStep] = useState<Step>(1);
   const [expanded, setExpanded] = useState(false);
@@ -451,16 +453,29 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
     if (!assignment) return;
     editAction.clear();
     setEditError(null);
-    setEditForm({
+    const draft = {
       botId: assignment.bot_id,
       bindingId: assignment.binding_id ?? "",
       goal: assignment.goal,
       expectedDelivery: assignment.expected_delivery,
       required: assignment.required,
       prerequisites: prerequisiteDraftsOf(assignment),
-    });
+    };
+    setEditForm(draft);
+    setEditBaseline(draft);
     setEditOpen(true);
   }, [assignment, editAction]);
+
+  const closeEditAssignment = useCallback(() => {
+    if (editAction.busy) return;
+    // 显式放弃（或确认放弃更改）后复位到打开时的快照。
+    if (editBaseline) setEditForm(editBaseline);
+    setEditError(null);
+    setEditOpen(false);
+  }, [editAction.busy, editBaseline]);
+
+  const editDirty =
+    editBaseline !== null && JSON.stringify(editForm) !== JSON.stringify(editBaseline);
 
   /** 生成 / 重新生成预检：顶部按钮、过期提示与可行动阻塞共用同一段逻辑。 */
   const generatePreflight = useCallback(async () => {
@@ -600,7 +615,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   }, ["run.", "assignment."]);
 
   return (
-    <div className="assignment" aria-label={`分工 ${assignmentId}`}>
+    <div className="assignment" role="region" aria-label={`分工 ${assignmentId}`}>
       {revisionBanner && (
         <div className="revision-banner" role="status">
           <span>服务端状态已更新 ·</span>
@@ -708,7 +723,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
       {/* 派发结果（202）跨阶段可见：派发后自动进入「运行与核对」，这份凭据不消失。 */}
       {dispatchResult && (
-        <div className="result" aria-label="派发结果">
+        <div className="result" role="region" aria-label="派发结果">
           <p className="result__headline">已登记派发意图（202）· 远端尚未被证明</p>
           <Facts
             rows={[
@@ -766,7 +781,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <Alert message={probeAction.error} />
           <Alert message={botEnableAction.error} />
           {readiness && (
-            <div className="result" aria-label="就绪预演结果">
+            <div className="result" role="region" aria-label="就绪预演结果">
               <p className="result__headline">
                 结论 {readiness.verdict} · {readiness.ready ? "就绪" : "有阻塞"}
               </p>
@@ -800,7 +815,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               回到「就绪与预检」生成预检；预检把这次装配固定下来，派发只能引用它。
             </div>
           ) : (
-            <div className="result" aria-label="派发计划摘要">
+            <div className="result" role="region" aria-label="派发计划摘要">
               <p className="result__headline">
                 待确认计划 · 预检 {preflight.verdict} ·{" "}
                 {preflight.stale ? "已过期（现场已变化）" : preflight.expired ? "已失效" : "与确认时一致"}
@@ -958,7 +973,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
           {run && <RunFacts run={run} />}
           {reconciliation && (
-            <div className="result" aria-label="核对结论">
+            <div className="result" role="region" aria-label="核对结论">
               <p className="result__headline">
                 核对结论 {reconciliation.action} · {reconciliation.conclusion}
               </p>
@@ -976,7 +991,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           )}
 
           {/* 高危操作独立收进底部危险区：隔离与带预检重试都会影响计费/现场。 */}
-          <div className="danger-zone" style={{ marginTop: 14 }} aria-label="异常与风险处置">
+          <div className="danger-zone" role="region" style={{ marginTop: 14 }} aria-label="异常与风险处置">
             <h5 className="danger-zone__title">异常与风险处置（高危）</h5>
             <p className="label section__note">
               隔离只是收回输入权并记录处置结论：它不释放名额，也不清理现场。旧进程可能仍在远端运行并继续计费，
@@ -1030,7 +1045,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </form>
             <Alert message={isolateAction.error} />
             {isolation && (
-              <div className="result" aria-label="隔离结果">
+              <div className="result" role="region" aria-label="隔离结果">
                 <p className="result__headline">已记录隔离 {isolation.isolation_id}</p>
                 <Facts
                   rows={[
@@ -1046,7 +1061,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
             {/* 隔离后独立释放 Bot 本地调度名额：与隔离本身分开确认，不释放原分工占用。 */}
             {showSlotRelease && (
-              <div aria-label="释放 Bot 本地调度名额" style={{ marginTop: 12 }}>
+              <div role="region" aria-label="释放 Bot 本地调度名额" style={{ marginTop: 12 }}>
                 <p className="label section__note">
                   隔离不会释放 Bot 本地调度名额。这里可以单独确认释放该名额：原分工仍然被占用，原进程也可能仍在远端运行并继续计费。
                 </p>
@@ -1377,7 +1392,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
           {/* 不在列表里的交付（例如老服务端未返回 deliveries）：按交付 ID 直接复核。 */}
           {reviewForm && !reviewDeliveryListed && (
-            <div className="result" aria-label="按交付 ID 复核表单">
+            <div className="result" role="region" aria-label="按交付 ID 复核表单">
               <p className="result__headline">
                 复核交付 <span className="mono">{reviewForm.deliveryId}</span>
               </p>
@@ -1499,9 +1514,8 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
         width="lg"
         title="编辑分工"
         subtitle={assignment ? `${assignment.id} · 修订 ${assignment.revision}` : undefined}
-        onClose={() => {
-          if (!editAction.busy) setEditOpen(false);
-        }}
+        onClose={closeEditAssignment}
+        dirty={editDirty}
       >
         <form
           aria-label="编辑分工表单"
@@ -1625,7 +1639,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               type="button"
               className="button button--quiet"
               disabled={editAction.busy}
-              onClick={() => setEditOpen(false)}
+              onClick={closeEditAssignment}
             >
               先不改
             </button>
@@ -1648,7 +1662,7 @@ function PreflightSummary(props: {
   const action = useAction();
   const plan = preflight.plan;
   return (
-    <div className="result" aria-label="预检结果">
+    <div className="result" role="region" aria-label="预检结果">
       <p className="result__headline">
         预检 {preflight.verdict} · {preflight.stale ? "已过期（现场已变化）" : preflight.expired ? "已失效" : "与确认时一致"}
       </p>
@@ -1708,7 +1722,7 @@ function PreflightSummary(props: {
 function RunFacts(props: { run: RunView }): JSX.Element {
   const { run } = props;
   return (
-    <div className="result" aria-label="运行状态">
+    <div className="result" role="region" aria-label="运行状态">
       <p className="result__headline">
         第 {run.attempt_no} 次尝试 · 阶段 {run.phase} · {run.active ? "仍占用" : "已不再活跃"}
         {run.isolated ? " · 已隔离" : ""}

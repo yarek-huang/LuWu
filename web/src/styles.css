@@ -16,6 +16,8 @@
   --surface-elevated: #ffffff;
   --border-subtle: #dcdad2;
   --border-strong: #8a887f;
+  /* 控件边界（按钮 / 分段页签 / 主题开关）：亮色下对四层表面均 ≥ 3:1（WCAG 1.4.11） */
+  --border-control: #7c7a72;
   --text-primary: #14171a;
   --text-secondary: #484d4a;
   --text-muted: #5b615e;
@@ -75,6 +77,7 @@
   --surface-elevated: #27344d;
   --border-subtle: #2e3a52;
   --border-strong: #6f8098;
+  --border-control: #7c8da6;
   --text-primary: #f8fafc;
   --text-secondary: #cbd5e1;
   --text-muted: #94a3b8;
@@ -88,7 +91,7 @@
   --fact-pending: #fbbf24;
   --fact-pending-soft: #33280e;
   --fact-action: #3b82f6;
-  --fact-action-hover: #2563eb;
+  --fact-action-hover: #5596f8;
   --fact-action-soft: #16294a;
   --fact-action-ink: #081120;
   --focus-ring: #60a5fa;
@@ -118,6 +121,7 @@
     --surface-elevated: #27344d;
     --border-subtle: #2e3a52;
     --border-strong: #6f8098;
+    --border-control: #7c8da6;
     --text-primary: #f8fafc;
     --text-secondary: #cbd5e1;
     --text-muted: #94a3b8;
@@ -131,7 +135,7 @@
     --fact-pending: #fbbf24;
     --fact-pending-soft: #33280e;
     --fact-action: #3b82f6;
-    --fact-action-hover: #2563eb;
+    --fact-action-hover: #5596f8;
     --fact-action-soft: #16294a;
     --fact-action-ink: #081120;
     --focus-ring: #60a5fa;
@@ -174,6 +178,14 @@ body {
 html {
   scroll-padding-top: 84px;
   scroll-padding-bottom: 96px;
+}
+
+/* 顶栏是 flex-wrap 的粘性条：1220 以下会话按钮开始收成图标、1100 以下主题按钮收成图标，
+   但 861–1100 区间仍可能折成两行而高于 84px——提前把聚焦滚动余量提到 116px（#72 / WCAG 2.4.11）。 */
+@media (max-width: 1100px) {
+  html {
+    scroll-padding-top: 116px;
+  }
 }
 
 #root {
@@ -450,7 +462,8 @@ svg {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--border-subtle);
+  /* 控件边界用 --border-control（亮/暗对四层表面均 ≥ 3:1）；--border-subtle 只留给装饰分隔线。 */
+  border: 1px solid var(--border-control);
   border-radius: 4px;
   background: var(--surface-muted);
 }
@@ -476,9 +489,11 @@ svg {
 .theme-switch__button--active,
 .theme-switch__button[aria-pressed="true"] {
   background: var(--surface-elevated);
-  border-color: var(--border-subtle);
+  border-color: var(--border-control);
   color: var(--text-primary);
   font-weight: 600;
+  /* 选中态的非颜色线索：≥ 3:1 的下边线（底色差在暗色下只有 ~1.2:1）。 */
+  box-shadow: inset 0 -2px 0 var(--fact-action);
 }
 
 .theme-switch__label {
@@ -884,7 +899,8 @@ svg {
   flex-wrap: wrap;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--border-subtle);
+  /* 控件边界用 --border-control（亮/暗对四层表面均 ≥ 3:1）。 */
+  border: 1px solid var(--border-control);
   border-radius: 4px;
   background: var(--surface-muted);
 }
@@ -911,9 +927,11 @@ svg {
 .segmented-tabs__tab--active,
 .segmented-tabs__tab[aria-pressed="true"] {
   background: var(--surface-elevated);
-  border-color: var(--border-subtle);
+  border-color: var(--border-control);
   color: var(--text-primary);
   font-weight: 600;
+  /* 选中态的非颜色线索：≥ 3:1 的下边线（底色差在暗色下只有 ~1.2:1）。 */
+  box-shadow: inset 0 -2px 0 var(--fact-action);
 }
 
 .segmented-tabs__count {
@@ -1071,13 +1089,14 @@ svg {
 
 .button--quiet {
   background: transparent;
-  border-color: var(--border-subtle);
+  /* 控件边界 ≥ 3:1：只有 quiet 这一种按钮改用 --border-control；--border-subtle 只留给装饰分隔线。 */
+  border-color: var(--border-control);
   color: var(--text-secondary);
 }
 
 .button--quiet:hover:not([disabled]) {
   background: var(--surface-muted);
-  border-color: var(--border-strong);
+  border-color: var(--text-secondary);
   color: var(--text-primary);
 }
 
@@ -1267,7 +1286,8 @@ select.input {
 .info-tip__trigger:focus-visible,
 .info-tip__trigger--open,
 .info-tip__trigger[aria-expanded="true"] {
-  color: var(--fact-action);
+  /* 暗色 --fact-action 在柔底上的对比度不到 4.5:1（P2-13）：文字用法改走 --focus-ring。 */
+  color: var(--focus-ring);
   background: var(--fact-action-soft);
   border-color: var(--fact-action);
 }
@@ -1461,6 +1481,12 @@ select.input {
   color: var(--text-primary);
 }
 
+/* 未读不是只靠左侧色条与颜色差（P2-15）：会话名加粗，属于非颜色线索。 */
+.ledger__row--unread .ledger__session {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
 .ledger__row--read .ledger__kind {
   color: var(--text-secondary);
 }
@@ -1506,7 +1532,11 @@ select.input {
 
 .ledger__state--unread {
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 700;
+  /* 「未读」做成带边框的标签：形状本身就是非颜色线索，不只靠色差。 */
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  padding: 0 5px;
 }
 
 .ledger__state--read {

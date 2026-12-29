@@ -50,6 +50,7 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | `--surface-elevated` | `#FFFFFF` | `#27344D` |
 | `--border-subtle` | `#DCDAD2` | `#2E3A52` |
 | `--border-strong` | `#8A887F` | `#6F8098` |
+| `--border-control`（#72） | `#7C7A72` | `#7C8DA6` |
 | `--text-primary` | `#14171A` | `#F8FAFC` |
 | `--text-secondary` | `#484D4A` | `#CBD5E1` |
 | `--text-muted` | `#5B615E` | `#94A3B8` |
@@ -74,12 +75,26 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 | 未上报 / 过期 / 待核对 | `--fact-pending` | `#92400E` | `#FBBF24` |
 | 柔底 | `--fact-pending-soft` | `#F8EEDB` | `#33280E` |
 | 主动作 / 输入权 | `--fact-action` | `#1D4ED8` | `#3B82F6` |
-| 主动作 hover | `--fact-action-hover` | `#1E40AF` | `#2563EB` |
+| 主动作 hover | `--fact-action-hover` | `#1E40AF` | `#5596F8` |
 | 柔底 | `--fact-action-soft` | `#E2EAFB` | `#16294A` |
 | 主动作上的文字 | `--fact-action-ink` | `#FFFFFF` | `#081120` |
 | 危险按钮上的文字 | `--fact-blocked-ink` | `#FFFFFF` | `#1A0B0B` |
 | 危险按钮 hover | `--fact-blocked-hover` | `#991B1B` | `#EF4444` |
 | 焦点环 | `--focus-ring` | `#1D4ED8` | `#60A5FA` |
+
+> **`--fact-action` 作正文色的红线（#72 / P2-13）**：暗色 `--fact-action #3B82F6` 在 `--surface-card #1B2336`
+> 上只有 4.26:1、在 `--surface-muted #242E45` 上 3.68:1、在 `--fact-action-soft #16294A` 上 3.94:1，
+> **不得用作 13px 正文色**；只作大面积填充 / 图形 / ≥ 18px 加粗或图标色。正文与文字型控件状态一律改用
+> `--text-primary` / `--text-secondary`，或走 `--focus-ring`（亮 `#1D4ED8`、暗 `#60A5FA`，在柔底与卡片上均 ≥ 5.7:1）。
+>
+> **控件边界与选中态（#72 / P1-08 · P2-12）**：`.button--quiet`、`.theme-switch`、`.segmented-tabs` 的边界
+> 用 `--border-control`（亮 `#7C7A72` / 暗 `#7C8DA6`，对 `--surface-bg` / `--surface-card` / `--surface-muted` /
+> `--surface-elevated` 四层表面均 ≥ 3:1，实算见 `docs/acceptance/72.md`）；`--border-subtle` 只留给装饰性分隔线。
+> 选中态（`.theme-switch__button--active`、`.segmented-tabs__tab--active`）除加粗外再带一条 `inset 0 -2px 0
+> var(--fact-action)` 下边线（亮 6.70:1 / 暗 3.39:1 on `--surface-elevated`），不只靠底色差表达状态。
+>
+> **暗色主按钮 hover/active（#72 / P1-02）**：暗色 `--fact-action-ink #081120` 在 `--fact-action #3B82F6` 上 5.14:1；
+> hover/active 用 `--fact-action-hover #5596F8`（6.39:1），不再回落 `#2563EB`（3.66:1）。
 
 ### 3.4 向后兼容旧变量别名
 
@@ -110,9 +125,9 @@ Electron 的 `policy.js` 额外拦截一切外网请求。
 - 键盘焦点：全局 `:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }`；
   填充色按钮 `.button--primary` / `.button--danger` 叠加 `box-shadow: 0 0 0 2px var(--surface-bg)`，
   在 focus-ring 与填充色同色系时也有一圈页面底色把环和按钮隔开（#59）。
-- 聚焦滚动：`html { scroll-padding-top: 84px; scroll-padding-bottom: 96px; }`，`<= 860px` 顶栏换行时
-  `scroll-padding-top: 116px`——聚焦 / `scrollIntoView` 的元素不被粘性 `.topbar` 与底部粘性条遮住
-  （WCAG 2.2 · Focus Not Obscured）。
+- 聚焦滚动：`html { scroll-padding-top: 84px; scroll-padding-bottom: 96px; }`，`<= 1100px` 起顶栏（flex-wrap）
+  可能折行，`scroll-padding-top` 提前提到 `116px`（#72 / P2-14；`<= 860px` 沿用同一取值）——聚焦 / `scrollIntoView`
+  的元素不被粘性 `.topbar` 与底部粘性条遮住（WCAG 2.2 · Focus Not Obscured）。
 - 动效：`@media (prefers-reduced-motion: reduce)` 下禁用非必要过渡；`.loading-line::before` 停止旋转。
 - `.button:active:not(:disabled)` 只加内阴影（不改变宽高与边框厚度），`prefers-reduced-motion` 下无过渡。
 - 禁用态：`.button[disabled]` 透明度 `0.55`（原 `0.45`），保证禁用态文字仍可辨认。

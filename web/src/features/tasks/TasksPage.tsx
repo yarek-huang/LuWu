@@ -22,7 +22,7 @@ import {
   handleSelectableRowKeyDown,
   useAction,
 } from "../ui/controls";
-import { taskStateLabel } from "./AcceptancePanel";
+import { VERIFICATION_METHOD_LABELS, taskStateLabel } from "./AcceptancePanel";
 import { TaskWorkbench } from "./TaskWorkbench";
 
 export type TasksPageProps = {
@@ -223,12 +223,28 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
 
   const openCreate = useCallback(() => {
     create.clear();
+    resetCreateForm();
     setCreateOpen(true);
-  }, [create]);
+  }, [create, resetCreateForm]);
 
   const closeCreate = useCallback(() => {
-    if (!create.busy) setCreateOpen(false);
-  }, [create.busy]);
+    if (create.busy) return;
+    // 显式放弃（或确认放弃更改）后把草稿复位，下次打开是干净的表单。
+    resetCreateForm();
+    setCreateOpen(false);
+  }, [create.busy, resetCreateForm]);
+
+  // 新建任务抽屉的脏态：任一输入偏离初始值（标题 / 目标 / 任一验收项字段）。
+  const createDirty =
+    title !== EMPTY_FORM.title ||
+    goal !== EMPTY_FORM.goal ||
+    JSON.stringify(items) !== JSON.stringify(EMPTY_FORM.items);
+
+  const closeProjectCreate = useCallback(() => {
+    if (createProject.busy) return;
+    setNewProjectName("");
+    setProjectCreateOpen(false);
+  }, [createProject.busy]);
 
   /** pendingBlocksFor 只数绑定了该任务、且仍然待处理的阻塞。 */
   const pendingBlocksFor = (taskId: string): number =>
@@ -374,7 +390,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               )}
 
               {tasks !== null && tasks.length > 0 && visibleTasks.length === 0 && (
-                <p className="label">没有符合状态筛选的任务。</p>
+                <p className="label">没有符合当前筛选的任务。</p>
               )}
 
               {tasks !== null && tasks.length > 0 && visibleTasks.length > 0 && (
@@ -469,15 +485,14 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         open={projectCreateOpen}
         title="新建项目"
         subtitle="项目是任务、Bot 与绑定的归属；建好后自动切换为当前项目。"
-        onClose={() => {
-          if (!createProject.busy) setProjectCreateOpen(false);
-        }}
+        onClose={closeProjectCreate}
+        dirty={newProjectName !== ""}
         footer={
           <>
             <button
               type="button"
               className="button button--quiet"
-              onClick={() => setProjectCreateOpen(false)}
+              onClick={closeProjectCreate}
               disabled={createProject.busy}
             >
               取消
@@ -527,6 +542,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         title="新建任务"
         subtitle="先写标题与目标，再列出至少一个必需的验收项。"
         onClose={closeCreate}
+        dirty={createDirty}
       >
         <form
           aria-label="新建任务表单"
@@ -645,10 +661,11 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                       setItems(replace(items, index, { ...item, verificationMethod: ev.target.value }))
                     }
                   >
-                    <option value="automated_test">自动化测试</option>
-                    <option value="manual_test">人工测试</option>
-                    <option value="manual_review">人工评审</option>
-                    <option value="mixed">混合验证</option>
+                    {Object.entries(VERIFICATION_METHOD_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
                   </Select>
                 </Field>
                 <CheckField

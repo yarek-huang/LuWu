@@ -582,7 +582,7 @@ describe("会话模态框（#48）", () => {
     }
   });
 
-  it("口令表单在模态框里：Escape 关闭不提交，重新打开是空表单", () => {
+  it("口令表单在模态框里：有输入时 Escape 先确认放弃，关闭不提交，重新打开是空表单", () => {
     const setPassword = vi.fn();
     const client = shellClient({ setPassword });
     render(<SessionControls client={client} onLogout={vi.fn()} />);
@@ -593,6 +593,11 @@ describe("会话模态框（#48）", () => {
     expect(newField.type).toBe("password");
     fireEvent.change(newField, { target: { value: "long-enough-pass-1" } });
     fireEvent.keyDown(document, { key: "Escape" });
+
+    // 已输入未提交：先展开「表单有未保存的改动」确认条，确认放弃才关闭（#72 P1-04）。
+    expect(screen.getByRole("dialog", { name: "设置登录口令" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
 
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(setPassword).not.toHaveBeenCalled();
