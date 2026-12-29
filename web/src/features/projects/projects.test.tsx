@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -7,10 +8,13 @@ import type {
   BotView,
   CapabilityView,
   LuWuClient,
+  MaterialInput,
+  MaterialView,
   NodeView,
   ProjectView,
   RepositoryView,
 } from "../../api/client";
+import { BindingQuickCreateDialog, BotQuickCreateDialog } from "../tasks/QuickCreateDrawers";
 import { ProjectsPage } from "./ProjectsPage";
 
 /** callsOf 取一次替身调用的实参：类型上替身仍是 LuWuClient，实参要自己收窄。 */
@@ -879,5 +883,707 @@ describe("项目页", () => {
     const input = within(dialog).getByLabelText("新的项目名") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "控制面 v2" } });
     expect(input.value).toBe("控制面 v2");
+  });
+});
+
+const material = (over: Partial<MaterialView> = {}): MaterialView => ({
+  id: "mat-1",
+  project_id: "proj-1",
+  scope: "project",
+  name: "接口约定",
+  source_ref: "docs/contract.md",
+  sensitivity: "normal",
+  current_revision: 1,
+  version: {
+    revision: 1,
+    content_digest: "a".repeat(64),
+    byte_size: 120,
+    blob_ref: "blob-1",
+    note: "v1",
+    confirmed_by: "act-1",
+    created_at: 1,
+    authorized: true,
+  },
+  created_at: 1,
+  updated_at: 1,
+  ...over,
+});
+
+describe("项目就绪跑道（#68）", () => {
+  it("四步全缺时默认展开：给出计数摘要、刻度与就地动作按钮，可一键收起再展开", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [node]),
+      listRepositories: vi.fn(async () => [] as RepositoryView[]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+      listBots: vi.fn(async () => [] as BotView[]),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const section = await screen.findByLabelText("项目就绪进度");
+    await waitFor(() => expect(within(section).getByText("已完成 0/4 步")).toBeTruthy());
+    const steps = within(section).getByRole("list", { name: "就绪步骤" });
+    const items = within(steps).getAllByRole("listitem");
+    expect(items).toHaveLength(4);
+    expect(steps.querySelectorAll(".tick--pending")).toHaveLength(4);
+    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(0);
+
+    // 每一步都有计数摘要与可执行的就地动作 / 提示。
+    expect(within(steps).getByText("0/1 台节点身份已确认")).toBeTruthy();
+    expect(
+      within(steps).getByText("到「节点」页发起观测检查并确认身份后，再刷新这里。"),
+    ).toBeTruthy();
+    expect(within(steps).getByText("还没有登记逻辑仓库")).toBeTruthy();
+    expect(within(steps).getByText("还没有仓库绑定")).toBeTruthy();
+    expect(within(steps).getByText("还没有 Bot")).toBeTruthy();
+
+    // 一键就地动作：直接切到对应子页签。
+    fireEvent.click(within(steps).getByRole("button", { name: "去登记仓库" }));
+    expect(screen.getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(within(steps).getByRole("button", { name: "去确认绑定" }));
+    expect(screen.getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText("仓库绑定")).toBeTruthy();
+    fireEvent.click(within(steps).getByRole("button", { name: "去准备 Bot" }));
+    expect(screen.getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText("Bot 成员")).toBeTruthy();
+
+    // 收起引导：步骤清单消失，按钮变成「展开就绪引导」；再点恢复。
+    const collapse = within(section).getByRole("button", { name: "收起引导" });
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(collapse);
+    expect(within(section).queryByRole("list", { name: "就绪步骤" })).toBeNull();
+    const expand = within(section).getByRole("button", { name: "展开就绪引导" });
+    expect(expand.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(expand);
+    expect(within(section).getByRole("list", { name: "就绪步骤" })).toBeTruthy();
+  });
+
+  it("有节点但尚未观测确认时给出刷新动作，刷新会重新读取节点", async () => {
+    let identity: string = "unverified";
+    const listNodes = vi.fn(async () => [{ ...node, identity_state: identity }]);
+    const client = makeClient({ listNodes });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const section = await screen.findByLabelText("项目就绪进度");
+    const steps = await within(section).findByRole("list", { name: "就绪步骤" });
+    expect(within(steps).getByText("0/1 台节点身份已确认")).toBeTruthy();
+    expect(
+      within(steps).getByText("到「节点」页发起观测检查并确认身份后，再刷新这里。"),
+    ).toBeTruthy();
+
+    identity = "confirmed";
+    const before = listNodes.mock.calls.length;
+    fireEvent.click(within(steps).getByRole("button", { name: "刷新就绪状态" }));
+    await waitFor(() => expect(listNodes.mock.calls.length).toBeGreaterThan(before));
+    await waitFor(() => expect(within(section).getByText("1/1 台节点身份已确认")).toBeTruthy());
+  });
+
+  it("四步全齐时默认浓缩为一行带 .tick--ok 的摘要，可展开逐项查看", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [{ ...node, identity_state: "confirmed" }]),
+      listRepositories: vi.fn(async () => [repository()]),
+      listBindings: vi.fn(async () => [binding({ state: "confirmed" })]),
+      listBots: vi.fn(async () => [bot()]),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const section = await screen.findByLabelText("项目就绪进度");
+    await waitFor(() =>
+      expect(within(section).getByText(/四步就绪：可信节点、逻辑仓库、已确认绑定、可用 Bot 均已就绪/)).toBeTruthy(),
+    );
+    // 默认收起为一行摘要：带 .tick--ok，不展开步骤清单。
+    expect(section.querySelector(".tick--ok")).toBeTruthy();
+    expect(within(section).queryByRole("list", { name: "就绪步骤" })).toBeNull();
+    const expand = within(section).getByRole("button", { name: "展开就绪引导" });
+    expect(expand.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(expand);
+    const steps = within(section).getByRole("list", { name: "就绪步骤" });
+    expect(within(steps).getAllByRole("listitem")).toHaveLength(4);
+    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(4);
+    expect(within(steps).queryByRole("button", { name: "去登记仓库" })).toBeNull();
+    expect(within(steps).getByText("已确认 1/1 条绑定")).toBeTruthy();
+    expect(within(steps).getByText("可用 Bot 1/1 个")).toBeTruthy();
+  });
+
+  it("只有部分就绪时展示已完成计数与未完成步骤的刻度", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [{ ...node, identity_state: "confirmed" }]),
+      listRepositories: vi.fn(async () => [repository()]),
+      listBindings: vi.fn(async () => [binding({ state: "pending" })]),
+      listBots: vi.fn(async () => [bot()]),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const section = await screen.findByLabelText("项目就绪进度");
+    await waitFor(() => expect(within(section).getByText("已完成 3/4 步")).toBeTruthy());
+    const steps = within(section).getByRole("list", { name: "就绪步骤" });
+    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(3);
+    expect(steps.querySelectorAll(".tick--pending")).toHaveLength(1);
+    expect(within(steps).getByText("已确认 0/1 条绑定")).toBeTruthy();
+    expect(within(steps).getByRole("button", { name: "去确认绑定" })).toBeTruthy();
+  });
+});
+
+describe("项目材料页签（#68）", () => {
+  it("列出普通与敏感材料，支持登记、追加版本以及敏感材料授予 / 撤回读取授权", async () => {
+    const store: MaterialView[] = [
+      material(),
+      material({
+        id: "mat-2",
+        name: "密钥清单",
+        scope: "bot",
+        sensitivity: "sensitive",
+        current_revision: 2,
+        version: {
+          revision: 2,
+          content_digest: "b".repeat(64),
+          byte_size: 256,
+          blob_ref: "blob-2",
+          note: "第二次修订",
+          confirmed_by: "act-1",
+          created_at: 2,
+          authorized: false,
+        },
+      }),
+    ];
+    const clone = (m: MaterialView): MaterialView => ({
+      ...m,
+      version: m.version ? { ...m.version } : m.version,
+    });
+    const listMaterials = vi.fn(async () => store.map(clone));
+    const createMaterial = vi.fn(async (_projectId: string, input: MaterialInput) => {
+      const created = material({
+        id: "mat-3",
+        name: input.name,
+        scope: input.scope ?? "project",
+        sensitivity: input.sensitivity ?? "normal",
+        source_ref: input.source_ref ?? "",
+        current_revision: 1,
+        version: {
+          revision: 1,
+          content_digest: "c".repeat(64),
+          byte_size: input.content.length,
+          blob_ref: "blob-3",
+          note: input.note ?? "",
+          confirmed_by: "act-1",
+          created_at: 3,
+          authorized: input.sensitivity !== "sensitive",
+        },
+      });
+      store.push(created);
+      return clone(created);
+    });
+    const createMaterialVersion = vi.fn(
+      async (materialId: string, input: { content: string; note?: string }, revision: number) => {
+        const found = store.find((m) => m.id === materialId)!;
+        found.current_revision = revision + 1;
+        found.version = {
+          revision: revision + 1,
+          content_digest: "d".repeat(64),
+          byte_size: input.content.length,
+          blob_ref: "blob-4",
+          note: input.note ?? "",
+          confirmed_by: "act-1",
+          created_at: 4,
+          authorized: false,
+        };
+        return { materialId, currentRevision: revision + 1, version: found.version };
+      },
+    );
+    const authorizeMaterialVersion = vi.fn(
+      async (materialId: string, revision: number, input: { granted: boolean; reason?: string }) => {
+        const found = store.find((m) => m.id === materialId)!;
+        if (found.version) found.version.authorized = input.granted;
+        return { material_id: materialId, revision, authorized: input.granted };
+      },
+    );
+    const client = makeClient({
+      listMaterials,
+      createMaterial,
+      createMaterialVersion,
+      authorizeMaterialVersion,
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    // 第 4 个子页签带数量角标。
+    const tabButton = await screen.findByRole("button", { name: /项目材料/ });
+    await waitFor(() => expect(within(tabButton).getByText("2")).toBeTruthy());
+    fireEvent.click(tabButton);
+    const section = screen.getByLabelText("项目材料");
+
+    const rows = within(section).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    // 普通材料：作用域、敏感度徽标、版本、摘要与字节数，默认可用。
+    expect(within(rows[0]!).getByText("接口约定")).toBeTruthy();
+    expect(within(rows[0]!).getByText("普通")).toBeTruthy();
+    expect(within(rows[0]!).getByText("项目")).toBeTruthy();
+    expect(within(rows[0]!).getByText("第 1 版")).toBeTruthy();
+    expect(within(rows[0]!).getByText("a".repeat(64))).toBeTruthy();
+    expect(within(rows[0]!).getByText("120 字节")).toBeTruthy();
+    expect(within(rows[0]!).getByText("普通材料默认可用")).toBeTruthy();
+    expect(within(rows[0]!).queryByRole("button", { name: "授予读取授权" })).toBeNull();
+    expect(within(rows[0]!).queryByRole("button", { name: "撤回读取授权" })).toBeNull();
+    expect(within(rows[0]!).getByRole("button", { name: "追加新版本" })).toBeTruthy();
+
+    // 敏感材料：明确标出当前版本未授权，只给授予动作。
+    expect(within(rows[1]!).getByText("密钥清单")).toBeTruthy();
+    expect(within(rows[1]!).getByText("敏感")).toBeTruthy();
+    expect(within(rows[1]!).getByText("Bot")).toBeTruthy();
+    expect(within(rows[1]!).getByText("第 2 版")).toBeTruthy();
+    expect(within(rows[1]!).getByText("b".repeat(64))).toBeTruthy();
+    expect(within(rows[1]!).getByText("256 字节")).toBeTruthy();
+    expect(within(rows[1]!).getByText("未授权")).toBeTruthy();
+    expect(within(rows[1]!).getByRole("button", { name: "授予读取授权" })).toBeTruthy();
+    expect(within(rows[1]!).queryByRole("button", { name: "撤回读取授权" })).toBeNull();
+
+    // 登记材料：抽屉填六项（含正文 TextArea）→ createMaterial → 刷新列表。
+    fireEvent.click(within(section).getByRole("button", { name: "登记材料" }));
+    const drawer = screen.getByRole("dialog", { name: "登记材料" });
+    expect(drawer.querySelector("textarea")).toBeTruthy();
+    fireEvent.change(within(drawer).getByLabelText("材料名称"), { target: { value: "发布检查清单" } });
+    fireEvent.change(within(drawer).getByLabelText("作用域"), { target: { value: "task" } });
+    fireEvent.change(within(drawer).getByLabelText("敏感级别"), { target: { value: "sensitive" } });
+    fireEvent.change(within(drawer).getByLabelText("来源引用"), { target: { value: "docs/release.md" } });
+    fireEvent.change(within(drawer).getByLabelText("材料正文"), { target: { value: "先跑全仓测试" } });
+    fireEvent.change(within(drawer).getByLabelText("备注"), { target: { value: "v1 手写" } });
+    // 各字段带 ⓘ 说明。
+    expect(within(drawer).getByRole("button", { name: "材料名称填写说明" })).toBeTruthy();
+    expect(within(drawer).getByRole("button", { name: "敏感级别填写说明" })).toBeTruthy();
+    expect(within(drawer).getByRole("button", { name: "材料正文填写说明" })).toBeTruthy();
+    fireEvent.click(within(drawer).getByRole("button", { name: "登记材料" }));
+
+    await waitFor(() =>
+      expect(createMaterial).toHaveBeenCalledWith("proj-1", {
+        name: "发布检查清单",
+        scope: "task",
+        sensitivity: "sensitive",
+        source_ref: "docs/release.md",
+        content: "先跑全仓测试",
+        note: "v1 手写",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记材料" })).toBeNull());
+    await waitFor(() => expect(listMaterials).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(3));
+
+    // 追加新版本：说明旧授权不会自动延续，并带上页面读到的修订（If-Match）。
+    const sensitiveRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("密钥清单"))!;
+    fireEvent.click(within(sensitiveRow).getByRole("button", { name: "追加新版本" }));
+    const versionDialog = screen.getByRole("dialog", { name: "追加新版本：密钥清单" });
+    expect(within(versionDialog).getByText(/旧版本上的读取授权不会自动延续/)).toBeTruthy();
+    fireEvent.change(within(versionDialog).getByLabelText("新版本正文"), {
+      target: { value: "新密钥清单正文" },
+    });
+    fireEvent.change(within(versionDialog).getByLabelText("版本备注"), {
+      target: { value: "第 3 版补充" },
+    });
+    fireEvent.click(within(versionDialog).getByRole("button", { name: "保存新版本" }));
+
+    await waitFor(() =>
+      expect(createMaterialVersion).toHaveBeenCalledWith(
+        "mat-2",
+        { content: "新密钥清单正文", note: "第 3 版补充" },
+        2,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "追加新版本：密钥清单" })).toBeNull());
+    await waitFor(() => expect(listMaterials).toHaveBeenCalledTimes(3));
+
+    // 新版本默认未授权：授予读取授权，只对当前版本生效。
+    await waitFor(() => {
+      const row = within(section)
+        .getAllByRole("listitem")
+        .find((li) => within(li).queryByText("密钥清单"))!;
+      expect(within(row).getByText("第 3 版")).toBeTruthy();
+      expect(within(row).getByText("未授权")).toBeTruthy();
+    });
+    let currentRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("密钥清单"))!;
+    fireEvent.click(within(currentRow).getByRole("button", { name: "授予读取授权" }));
+    const grantDialog = screen.getByRole("dialog", { name: "授予读取授权：密钥清单" });
+    expect(within(grantDialog).getByText(/追加新版本后需要重新授权/)).toBeTruthy();
+    fireEvent.change(within(grantDialog).getByLabelText("授权依据"), {
+      target: { value: "已核对脱敏范围" },
+    });
+    fireEvent.click(within(grantDialog).getByRole("button", { name: "确认授予" }));
+    await waitFor(() =>
+      expect(authorizeMaterialVersion).toHaveBeenCalledWith("mat-2", 3, {
+        granted: true,
+        reason: "已核对脱敏范围",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "授予读取授权：密钥清单" })).toBeNull());
+    await waitFor(() => expect(listMaterials).toHaveBeenCalledTimes(4));
+
+    await waitFor(() => {
+      const row = within(section)
+        .getAllByRole("listitem")
+        .find((li) => within(li).queryByText("密钥清单"))!;
+      expect(within(row).getByText("已授权")).toBeTruthy();
+    });
+
+    // 撤回读取授权：同一版本可以撤回，撤回后回到未授权。
+    currentRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("密钥清单"))!;
+    fireEvent.click(within(currentRow).getByRole("button", { name: "撤回读取授权" }));
+    const revokeDialog = screen.getByRole("dialog", { name: "撤回读取授权：密钥清单" });
+    fireEvent.change(within(revokeDialog).getByLabelText("授权依据"), {
+      target: { value: "材料已作废" },
+    });
+    fireEvent.click(within(revokeDialog).getByRole("button", { name: "确认撤回" }));
+    await waitFor(() =>
+      expect(authorizeMaterialVersion).toHaveBeenCalledWith("mat-2", 3, {
+        granted: false,
+        reason: "材料已作废",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "撤回读取授权：密钥清单" })).toBeNull());
+    await waitFor(() => {
+      const row = within(section)
+        .getAllByRole("listitem")
+        .find((li) => within(li).queryByText("密钥清单"))!;
+      expect(within(row).getByText("未授权")).toBeTruthy();
+    });
+  });
+
+  it("老替身客户端没有 listMaterials 时页签照常可用并显示 0，不报错", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+
+    const tabButton = await screen.findByRole("button", { name: /项目材料/ });
+    expect(within(tabButton).getByText("0")).toBeTruthy();
+    fireEvent.click(tabButton);
+    const section = screen.getByLabelText("项目材料");
+    expect(within(section).getByText("这个项目还没有登记材料。")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("Bot 维护与渐进式表单（#68）", () => {
+  it("Bot 行支持停用 / 启用切换与调整并发名额上限，都带上页面读到的修订", async () => {
+    let store: BotView[] = [bot()];
+    const listBots = vi.fn(async () => store);
+    const updateBot = vi.fn(
+      async (botId: string, input: { enabled?: boolean; max_concurrency?: number }, revision: number) => {
+        const found = store.find((b) => b.id === botId)!;
+        const next = { ...found, ...input, revision: revision + 1 };
+        store = [next];
+        return next;
+      },
+    );
+    const client = makeClient({ listBots, updateBot });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    const section = await screen.findByLabelText("Bot 成员");
+    await waitFor(() => expect(within(section).getByText("已启用")).toBeTruthy());
+
+    fireEvent.click(within(section).getByRole("button", { name: "停用" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { enabled: false }, 5));
+    await waitFor(() => expect(within(section).getByText("已停用")).toBeTruthy());
+    expect(within(section).getByRole("button", { name: "启用" })).toBeTruthy();
+
+    fireEvent.click(within(section).getByRole("button", { name: "启用" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { enabled: true }, 6));
+    await waitFor(() => expect(within(section).getByText("已启用")).toBeTruthy());
+
+    // 调整并发：只影响未来派发，正整数校验，保存带页面读到的修订。
+    fireEvent.click(within(section).getByRole("button", { name: "调整并发" }));
+    const dialog = screen.getByRole("dialog", { name: "调整并发名额上限：实现 Bot" });
+    expect(within(dialog).getByText(/只影响之后的新派发；已经占用名额的执行会继续占用/)).toBeTruthy();
+    const input = within(dialog).getByLabelText("并发名额上限") as HTMLInputElement;
+    expect(input.value).toBe("1");
+    const save = within(dialog).getByRole("button", { name: "保存并发上限" }) as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "0" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "3" } });
+    expect(save.disabled).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { max_concurrency: 3 }, 7));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "调整并发名额上限：实现 Bot" })).toBeNull(),
+    );
+    await waitFor(() => {
+      const row = within(section).getAllByRole("listitem")[0]!;
+      expect(within(row).getByText("3")).toBeTruthy();
+    });
+  });
+
+  it("客户端没有 updateBot 时 Bot 行不出现停用 / 调整并发入口", async () => {
+    const client = makeClient();
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    const section = await screen.findByLabelText("Bot 成员");
+    await waitFor(() => expect(within(section).getByText("实现 Bot")).toBeTruthy());
+    expect(within(section).queryByRole("button", { name: "停用" })).toBeNull();
+    expect(within(section).queryByRole("button", { name: "启用" })).toBeNull();
+    expect(within(section).queryByRole("button", { name: "调整并发" })).toBeNull();
+    expect(within(section).getByRole("button", { name: "新增版本" })).toBeTruthy();
+  });
+
+  it("创建 Bot 抽屉：已探测的可用工具做成快捷芯片，高级项收进默认收起的 details 且控件仍可访问", async () => {
+    const probeCap: CapabilityView = {
+      ...capability,
+      id: "cap-snap",
+      tools: [
+        { name: "codex", version: "1.2", available: true },
+        { name: "goose", version: "0.5", available: true },
+        { name: "broken", version: "0.1", available: false },
+        { name: "claude", version: "1", available: true },
+      ],
+    };
+    const listNodeCapabilities = vi.fn(async () => [probeCap]);
+    const client = makeClient({
+      listNodes: vi.fn(async () => [{ ...node, trusted_capability_snapshot_id: "snap-1" }]),
+      listNodeCapabilities,
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    await waitFor(() => expect(listNodeCapabilities).toHaveBeenCalledWith("node-1"));
+    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
+    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+
+    // 首屏核心三项在 details 之外；高级项位于三个默认收起的 details 里，但依然可按标签访问。
+    const detailsList = Array.from(drawer.querySelectorAll("details"));
+    expect(detailsList).toHaveLength(3);
+    for (const details of detailsList) expect(details.open).toBe(false);
+    expect(within(drawer).getByLabelText("Bot 名字")).toBeTruthy();
+    expect(within(drawer).getByLabelText("角色")).toBeTruthy();
+    expect(within(drawer).getByLabelText("编程工具名")).toBeTruthy();
+    expect(within(drawer).getByLabelText("并发名额上限")).toBeTruthy();
+    expect(within(drawer).getByLabelText("允许的工具")).toBeTruthy();
+    expect(within(drawer).getByLabelText("输入上限（字节）")).toBeTruthy();
+
+    // 智能工具芯片：探到的可用工具（goose）与常见预设并列，不可用的 broken 不出现。
+    const chipGroup = await within(drawer).findByRole("group", { name: "候选编程工具" });
+    await waitFor(() => expect(within(chipGroup).getByRole("button", { name: "goose" })).toBeTruthy());
+    expect(within(chipGroup).getByRole("button", { name: "codex" })).toBeTruthy();
+    expect(within(chipGroup).getByRole("button", { name: "claude" })).toBeTruthy();
+    expect(within(chipGroup).getByRole("button", { name: "pi" })).toBeTruthy();
+    expect(within(chipGroup).queryByRole("button", { name: "broken" })).toBeNull();
+
+    // 点芯片即填入工具名，命中项 aria-pressed="true"。
+    fireEvent.click(within(chipGroup).getByRole("button", { name: "goose" }));
+    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose");
+    expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(chipGroup).getByRole("button", { name: "codex" }).getAttribute("aria-pressed")).toBe("false");
+
+    // 折叠面板可点开，里面的高级项仍能编辑。
+    const firstSummary = detailsList[0]!.querySelector("summary") as HTMLElement;
+    fireEvent.click(firstSummary);
+    expect(detailsList[0]!.open).toBe(true);
+
+    // 新建仍可正常提交（核心项 + 默认值）。
+    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "芯片 Bot" } });
+    fireEvent.change(within(drawer).getByLabelText("角色"), { target: { value: "实现工程师" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
+    await waitFor(() => expect(client.createBot).toHaveBeenCalled());
+    const [, input] = callsOf(client.createBot)[0] as [string, Record<string, unknown>];
+    expect((input.config as BotConfigView).tool).toEqual({ name: "goose", mode: "interactive-pty" });
+    expect((input.config as BotConfigView).allowed_tools).toEqual(["goose"]);
+  });
+
+  it("就地新建 Bot 弹窗：打开即读节点工具观测，芯片点选填入工具名，默认 codex 命中", async () => {
+    const listNodeCapabilities = vi.fn(async () => [
+      { ...capability, tools: [{ name: "goose", version: "0.5", available: true }] },
+    ]);
+    const listNodes = vi.fn(async () => [{ ...node, trusted_capability_snapshot_id: "snap-1" }]);
+    const client = { listNodes, listNodeCapabilities } as unknown as LuWuClient;
+    render(
+      <BotQuickCreateDialog
+        client={client}
+        projectId="proj-1"
+        open
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "就地新建 Bot" });
+    const chipGroup = await within(dialog).findByRole("group", { name: "候选编程工具" });
+    await waitFor(() => expect(within(chipGroup).getByRole("button", { name: "goose" })).toBeTruthy());
+    expect(listNodeCapabilities).toHaveBeenCalledWith("node-1");
+    expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("codex");
+    expect(within(chipGroup).getByRole("button", { name: "codex" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(within(chipGroup).getByRole("button", { name: "goose" }));
+    expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose");
+    expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+/** BindingHarness 让「已登记 / 已确认」的 onCreated 像真实外层一样关掉弹窗。 */
+function BindingHarness(props: {
+  client: LuWuClient;
+  onCreated: (binding: BindingView) => void;
+  onClose?: () => void;
+}): JSX.Element {
+  const [open, setOpen] = useState(true);
+  return (
+    <BindingQuickCreateDialog
+      client={props.client}
+      projectId="proj-1"
+      open={open}
+      repositories={[repository()]}
+      onClose={() => {
+        props.onClose?.();
+        setOpen(false);
+      }}
+      onCreated={(created) => {
+        props.onCreated(created);
+        setOpen(false);
+      }}
+    />
+  );
+}
+
+describe("就地登记绑定两步连贯确认（#68）", () => {
+  const pendingCreated = (over: Partial<BindingView> = {}): BindingView =>
+    binding({
+      id: "bind-new",
+      state: "pending",
+      observed_head: "d".repeat(40),
+      observed_dirty: true,
+      observed_at: 10,
+      revision: 3,
+      ...over,
+    });
+
+  it("登记成功后原地进入第 2 步：预填观测值，核对后确认并回填已确认绑定", async () => {
+    const created = pendingCreated();
+    const confirmed = binding({ ...created, state: "confirmed", revision: 4 });
+    const createBinding = vi.fn(async () => created);
+    const confirmBinding = vi.fn(async () => confirmed);
+    const listNodes = vi.fn(async () => [node]);
+    const client = { createBinding, confirmBinding, listNodes } as unknown as LuWuClient;
+    const onCreated = vi.fn();
+    render(<BindingHarness client={client} onCreated={onCreated} />);
+
+    const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
+    await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
+    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
+    fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
+      target: { value: "/srv/luwu/new" },
+    });
+    fireEvent.click(within(step1).getByRole("button", { name: "登记绑定" }));
+
+    await waitFor(() =>
+      expect(createBinding).toHaveBeenCalledWith("proj-1", {
+        repo_id: "repo-1",
+        node_id: "node-1",
+        path: "/srv/luwu/new",
+        confirmed: false,
+      }),
+    );
+    const step2 = await screen.findByRole("dialog", {
+      name: "就地登记绑定 · 第 2 步：人工核对并确认绑定（可选）",
+    });
+    await waitFor(() => expect(within(step2).getByText("bind-new")).toBeTruthy());
+    const headInput = within(step2).getByLabelText("确认的 HEAD") as HTMLInputElement;
+    expect(headInput.value).toBe("d".repeat(40));
+    expect((within(step2).getByLabelText("工作区有未提交改动") as HTMLInputElement).checked).toBe(true);
+
+    // 不是 40 / 64 位十六进制提交 ID 时主按钮不可点。
+    const confirmButton = within(step2).getByRole("button", {
+      name: "核对无误，确认绑定并回填",
+    }) as HTMLButtonElement;
+    fireEvent.change(headInput, { target: { value: "not-an-oid" } });
+    expect(confirmButton.disabled).toBe(true);
+    fireEvent.change(headInput, { target: { value: "e".repeat(40) } });
+    expect(confirmButton.disabled).toBe(false);
+    // 人工把未提交改动改回 false：以人工核对结果为准。
+    fireEvent.click(within(step2).getByLabelText("工作区有未提交改动"));
+    fireEvent.click(confirmButton);
+
+    await waitFor(() =>
+      expect(confirmBinding).toHaveBeenCalledWith("bind-new", "e".repeat(40), false, 3),
+    );
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(confirmed));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(createBinding).toHaveBeenCalledTimes(1);
+  });
+
+  it("第 2 步可暂不确认，直接把第 1 步的待确认绑定回填给分工", async () => {
+    const created = pendingCreated({ observed_head: null, observed_dirty: null });
+    const createBinding = vi.fn(async () => created);
+    const confirmBinding = vi.fn(async () => binding({ ...created, state: "confirmed" }));
+    const listNodes = vi.fn(async () => [node]);
+    const client = { createBinding, confirmBinding, listNodes } as unknown as LuWuClient;
+    const onCreated = vi.fn();
+    render(<BindingHarness client={client} onCreated={onCreated} />);
+
+    const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
+    await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
+    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
+    fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
+      target: { value: "/srv/luwu/new" },
+    });
+    fireEvent.click(within(step1).getByRole("button", { name: "登记绑定" }));
+
+    const step2 = await screen.findByRole("dialog", {
+      name: "就地登记绑定 · 第 2 步：人工核对并确认绑定（可选）",
+    });
+    // 没有观测值：预填为空，主按钮不可点，但可以跳过确认。
+    expect((within(step2).getByLabelText("确认的 HEAD") as HTMLInputElement).value).toBe("");
+    expect(
+      (within(step2).getByRole("button", { name: "核对无误，确认绑定并回填" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (within(step2).getByLabelText("工作区有未提交改动") as HTMLInputElement).checked,
+    ).toBe(false);
+
+    fireEvent.click(within(step2).getByRole("button", { name: "暂不确认，直接使用待确认绑定" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(confirmBinding).not.toHaveBeenCalled();
+  });
+
+  it("客户端没有 confirmBinding 时保持原行为：登记成功即回填并关闭，不出现第 2 步", async () => {
+    const created = pendingCreated();
+    const createBinding = vi.fn(async () => created);
+    const listNodes = vi.fn(async () => [node]);
+    const client = { createBinding, listNodes } as unknown as LuWuClient;
+    const onCreated = vi.fn();
+    render(<BindingHarness client={client} onCreated={onCreated} />);
+
+    const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
+    await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
+    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
+    fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
+      target: { value: "/srv/luwu/new" },
+    });
+    fireEvent.click(within(step1).getByRole("button", { name: "登记绑定" }));
+
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(created));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      screen.queryByRole("dialog", { name: /第 2 步/ }),
+    ).toBeNull();
   });
 });

@@ -7,17 +7,19 @@
 // 项目页追加版本。绑定登记为待确认（confirmed: false），确认动作仍在项目页完成；
 // 还没有逻辑仓库时可以先在弹窗里建一个逻辑仓库再绑定。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 
 import type { BindingView, BotView, LuWuClient, NodeView, RepositoryView } from "../../api/client";
 import {
   Alert,
+  CheckField,
   Field,
   ModalDialog,
   Select,
   TextInput,
   describeError,
   useAction,
+  type InfoContent,
 } from "../ui/controls";
 import { IconPlus } from "../ui/icons";
 
@@ -25,6 +27,51 @@ import { IconPlus } from "../ui/icons";
 
 const DEFAULT_TOOL_NAME = "codex";
 const DEFAULT_MAX_CONCURRENCY = "1";
+/** 常见编程工具预设：节点能力快照读不到时也能一键点选，不用手敲。 */
+const DEFAULT_TOOL_PRESETS = ["codex", "claude", "pi"];
+
+function mergeToolNames(detected: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of [...detected, ...DEFAULT_TOOL_PRESETS]) {
+    const name = raw.trim();
+    if (name !== "" && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+const TOOL_NAME_INFO: InfoContent = {
+  summary: "Bot 使用的编程工具名，需要是该节点已安装的工具。",
+  constraints: ["默认 codex。", "仅填写工具名，不写启动参数。"],
+  examples: [{ value: "codex" }, { value: "claude" }],
+};
+
+const CONFIRM_HEAD_INFO: InfoContent = {
+  summary: "人工核对得到的完整提交 ID，不是节点自报；确认后绑定进入已确认态。",
+  constraints: ["40 位或 64 位十六进制提交 ID"],
+  examples: [{ label: "40 位提交 ID", value: "0123456789abcdef0123456789abcdef01234567" }],
+};
+
+const CONFIRM_DIRTY_INFO: InfoContent = {
+  summary: "如实登记工作区是否有未提交改动，供预检与交付判断。",
+};
+
+const ADVANCED_DETAILS: CSSProperties = {
+  marginTop: 4,
+  padding: "8px 10px",
+  border: "1px dashed var(--border-subtle)",
+  borderRadius: 4,
+};
+const ADVANCED_SUMMARY: CSSProperties = {
+  cursor: "pointer",
+  fontSize: 12.5,
+  fontWeight: 600,
+  color: "var(--text-secondary)",
+};
+
+/** 40 位或 64 位十六进制提交 ID：对不上就不能点确认。 */
+function isFullOid(value: string): boolean {
+  return /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(value.trim());
+}
 
 // BotConfigView 除角色与工具名之外都是固定默认值：首个版本可跑就够，后续改动
 // 走追加版本。
@@ -59,6 +106,10 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
   const [role, setRole] = useState("");
   const [toolName, setToolName] = useState(DEFAULT_TOOL_NAME);
   const [concurrency, setConcurrency] = useState(DEFAULT_MAX_CONCURRENCY);
+  // 智能工具推荐：打开时读有可信快照节点的可用工具，读不到就退回常见预设。
+  const [toolSuggestions, setToolSuggestions] = useState<string[]>(() => mergeToolNames([]));
+  // 渐进式披露：并发名额上限收进默认收起的高级折叠区（默认值 1 仍随表单提交）。
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const action = useAction();
 
   const reset = useCallback(() => {
@@ -66,6 +117,8 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
     setRole("");
     setToolName(DEFAULT_TOOL_NAME);
     setConcurrency(DEFAULT_MAX_CONCURRENCY);
+    setToolSuggestions(mergeToolNames([]));
+    setAdvancedOpen(false);
     action.clear();
   }, [action]);
 
@@ -74,6 +127,41 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
     // 只在打开的那一帧清空表单；action 的回调是稳定的。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (typeof client.listNodes !== "function" || typeof client.listNodeCapabilities !== "function") {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const detected: string[] = [];
+      try {
+        const list = await client.listNodes();
+        for (const node of Array.isArray(list) ? list : []) {
+          if (!node.trusted_capability_snapshot_id) continue;
+          try {
+            const caps = await client.listNodeCapabilities(node.id);
+            for (const cap of caps ?? []) {
+              if (!cap.trusted) continue;
+              for (const tool of cap.tools ?? []) {
+                if (tool.available && tool.name) detected.push(tool.name);
+              }
+            }
+          } catch {
+            // 单个节点读不到不影响其它节点与预设。
+          }
+        }
+      } catch {
+        // 节点清单读不到就只用预设工具名。
+      }
+      if (cancelled) return;
+      setToolSuggestions(mergeToolNames(detected));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, client]);
 
   const close = useCallback(() => {
     if (action.busy) return;
@@ -159,24 +247,40 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
               onChange={(ev) => setRole(ev.target.value)}
             />
           </Field>
-          <div className="form-row">
-            <Field
-              label="编程工具名"
-              hint="默认 codex"
-              info={{
-                summary: "Bot 使用的编程工具名，需要是该节点已安装的工具。",
-                constraints: ["默认 codex。", "仅填写工具名，不写启动参数。"],
-                examples: [{ value: "codex" }, { value: "claude" }],
+          <Field label="编程工具名" hint="默认 codex" info={TOOL_NAME_INFO}>
+            <TextInput
+              aria-label="编程工具名"
+              mono
+              value={toolName}
+              placeholder="例如：codex"
+              onChange={(ev) => setToolName(ev.target.value)}
+            />
+          </Field>
+          {toolSuggestions.length > 0 && (
+            <div className="chip-row" role="group" aria-label="候选编程工具">
+              {toolSuggestions.map((tool) => (
+                <button
+                  key={tool}
+                  type="button"
+                  className="chip"
+                  aria-pressed={toolName.trim() === tool}
+                  onClick={() => setToolName(tool)}
+                >
+                  {tool}
+                </button>
+              ))}
+            </div>
+          )}
+          <details style={ADVANCED_DETAILS} open={advancedOpen}>
+            <summary
+              style={ADVANCED_SUMMARY}
+              onClick={(ev) => {
+                ev.preventDefault();
+                setAdvancedOpen((open) => !open);
               }}
             >
-              <TextInput
-                aria-label="编程工具名"
-                mono
-                value={toolName}
-                placeholder="例如：codex"
-                onChange={(ev) => setToolName(ev.target.value)}
-              />
-            </Field>
+              高级：并发名额上限（默认 1）
+            </summary>
             <Field
               label="并发名额上限"
               info={{
@@ -194,7 +298,7 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
                 onChange={(ev) => setConcurrency(ev.target.value)}
               />
             </Field>
-          </div>
+          </details>
           <Alert message={action.error} />
         </form>
       )}
@@ -225,8 +329,14 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
   const [path, setPath] = useState("");
   const [repoKey, setRepoKey] = useState("");
   const [nodesNote, setNodesNote] = useState<string | null>(null);
+  // 第 2 步：绑定登记成功后的「人工核对并确认」（可选）。null 表示还停在第 1 步。
+  const [pending, setPending] = useState<BindingView | null>(null);
+  const [headOid, setHeadOid] = useState("");
+  const [dirty, setDirty] = useState(false);
   const action = useAction();
   const repoAction = useAction();
+  const confirmAction = useAction();
+  const canConfirm = typeof client.confirmBinding === "function";
 
   // 打开的那一帧初始化：仓库清单只在打开时取 props 的快照，之后在弹窗里新建的
   // 仓库由 createRepository 自己并进 repoList，不再被 props 的变化重置表单。
@@ -239,8 +349,12 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
     setPath("");
     setRepoKey("");
     setNodesNote(null);
+    setPending(null);
+    setHeadOid("");
+    setDirty(false);
     action.clear();
     repoAction.clear();
+    confirmAction.clear();
     // 节点清单在打开时读一次：登记绑定要选一个节点。
     let cancelled = false;
     void (async () => {
@@ -266,9 +380,14 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
   }, [open]);
 
   const close = useCallback(() => {
-    if (action.busy || repoAction.busy) return;
+    if (action.busy || repoAction.busy || confirmAction.busy) return;
+    if (pending) {
+      // 第 1 步已经登记成功：关弹窗时按「暂不确认」把待确认绑定回填，避免把已登记的绑定丢掉。
+      void props.onCreated(pending);
+      return;
+    }
     onClose();
-  }, [action.busy, repoAction.busy, onClose]);
+  }, [action.busy, repoAction.busy, confirmAction.busy, pending, props, onClose]);
 
   const canSubmit = repoId !== "" && nodeId !== "" && path.trim() !== "";
 
@@ -293,38 +412,132 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
         path: path.trim(),
         confirmed: false,
       });
-      await props.onCreated(created);
+      // 向后兼容守卫：老替身客户端没有 confirmBinding 时保持原行为，登记成功即回填并关闭。
+      if (!canConfirm) {
+        await props.onCreated(created);
+        return;
+      }
+      // 真实客户端：进入第 2 步「人工核对并确认（可选）」，预填服务端观测值。
+      confirmAction.clear();
+      setPending(created);
+      setHeadOid(created.observed_head ?? "");
+      setDirty(created.observed_dirty ?? false);
+    });
+  };
+
+  const skipConfirm = () => {
+    if (!pending) {
+      onClose();
+      return;
+    }
+    void props.onCreated(pending);
+  };
+
+  const submitConfirm = () => {
+    if (!pending || !isFullOid(headOid)) return;
+    void confirmAction.run(async () => {
+      const confirmed = await client.confirmBinding(
+        pending.id,
+        headOid.trim(),
+        dirty,
+        pending.revision,
+      );
+      // 确认后的绑定回填给分工表单。
+      await props.onCreated(confirmed);
     });
   };
 
   return (
     <ModalDialog
       open={open}
-      title="就地登记绑定"
-      subtitle="登记后的绑定是待确认状态；登记好会自动回填进「创建分工」的绑定下拉框。"
+      title={
+        pending
+          ? "就地登记绑定 · 第 2 步：人工核对并确认绑定（可选）"
+          : "就地登记绑定"
+      }
+      subtitle={
+        pending
+          ? "绑定已登记为待确认。能核对节点上的实际 HEAD 就现在确认；也可以先跳过，稍后在项目页确认。"
+          : "登记后的绑定是待确认状态；登记好会自动回填进「创建分工」的绑定下拉框。"
+      }
       onClose={close}
       footer={
-        <>
-          <button
-            type="button"
-            className="button button--quiet"
-            onClick={close}
-            disabled={action.busy || repoAction.busy}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className="button button--primary"
-            onClick={submit}
-            disabled={action.busy || !canSubmit}
-          >
-            登记绑定
-          </button>
-        </>
+        pending ? (
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={skipConfirm}
+              disabled={confirmAction.busy}
+            >
+              暂不确认，直接使用待确认绑定
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={submitConfirm}
+              disabled={confirmAction.busy || !isFullOid(headOid)}
+            >
+              核对无误，确认绑定并回填
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={close}
+              disabled={action.busy || repoAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={submit}
+              disabled={action.busy || !canSubmit}
+            >
+              登记绑定
+            </button>
+          </>
+        )
       }
     >
-      {open && (
+      {open && pending && (
+        <form
+          aria-label="就地核对确认绑定表单"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            submitConfirm();
+          }}
+        >
+          <p className="label" style={{ margin: 0 }}>
+            第 1 步已登记的待确认绑定：<span className="mono">{pending.id}</span>
+          </p>
+          <p className="label" style={{ margin: 0 }}>
+            下面预填的是服务端观测到的 HEAD 与未提交改动；请人工核对节点上的实际提交后再确认，确认的 HEAD
+            以你核对的结果为准。
+          </p>
+          <Field label="人工确认的 HEAD" info={CONFIRM_HEAD_INFO}>
+            <TextInput
+              aria-label="确认的 HEAD"
+              mono
+              placeholder="例如：40 位或 64 位提交 ID"
+              value={headOid}
+              onChange={(ev) => setHeadOid(ev.target.value)}
+            />
+          </Field>
+          <CheckField
+            label="工作区有未提交改动"
+            checked={dirty}
+            onChange={setDirty}
+            info={CONFIRM_DIRTY_INFO}
+          />
+          <Alert message={confirmAction.error} />
+        </form>
+      )}
+      {open && !pending && (
         <form
           aria-label="就地登记绑定表单"
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
