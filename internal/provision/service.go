@@ -215,6 +215,33 @@ func (s *Service) CheckDistributionSource(remote, credentialRef string) (string,
 	return src.Value, nil
 }
 
+// ListRemoteRefs lists the branches and tags a trusted remote advertises,
+// through the same source validation and credential reference rule a
+// distribution uses. The returned source is the cleaned remote that was
+// validated. A *SourceValidationError is returned as is so the HTTP layer can
+// name the request field; nothing is dialled before it passes.
+func (s *Service) ListRemoteRefs(ctx context.Context, remote, credentialRef string) (string, []RemoteRef, error) {
+	if !s.Enabled() {
+		return "", nil, ErrUnavailable
+	}
+	cleaned, err := s.CheckDistributionSource(remote, credentialRef)
+	if err != nil {
+		return "", nil, err
+	}
+	lister, ok := s.git.(RefLister)
+	if !ok || lister == nil {
+		return "", nil, fmt.Errorf("%w: 当前的 Git 来源实现不支持列出远端引用", GitError)
+	}
+	refs, err := lister.ListRefs(ctx, FetchInput{Remote: cleaned, CredentialRef: strings.TrimSpace(credentialRef)})
+	if err != nil {
+		return "", nil, err
+	}
+	if refs == nil {
+		refs = []RemoteRef{}
+	}
+	return cleaned, refs, nil
+}
+
 // Packages lists the staged packages with cheap metadata checks only: a poll
 // from the browser must not hash hundreds of megabytes. The digest is verified
 // when a package is actually sent (VerifyPackage).
