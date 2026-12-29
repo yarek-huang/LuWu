@@ -301,6 +301,11 @@ export function EntityPeekDrawer(props: EntityPeekDrawerProps): JSX.Element | nu
   );
 }
 
+/** archiveRows 只在对象确实有归档时间时补一行归档状态；未归档不新增多余行（#84）。 */
+function archiveRows(archivedAt: number | null | undefined): [string, string][] {
+  return archivedAt ? [["归档状态", "已归档"]] : [];
+}
+
 function BotPeek(props: { bot: BotView | null }): JSX.Element {
   const { bot } = props;
   if (!bot) {
@@ -317,6 +322,7 @@ function BotPeek(props: { bot: BotView | null }): JSX.Element {
           ["启用状态", <span>{bot.enabled ? "已启用" : "已停用"}</span>],
           ["并发上限", <span className="mono">{bot.max_concurrency}</span>],
           ["修订", <span className="mono">{bot.revision}</span>],
+          ...archiveRows(bot.archived_at),
           ["当前版本", version ? <span className="mono">第 {version.number} 版</span> : "—"],
         ]}
       />
@@ -386,6 +392,7 @@ function NodePeek(props: {
           ["系统", node.os],
           ["允许根目录", <span className="mono">{node.allowed_root}</span>],
           ["修订", <span className="mono">{node.revision}</span>],
+          ...archiveRows(node.archived_at),
         ]}
       />
 
@@ -472,6 +479,7 @@ function BindingPeek(props: {
         ["未提交改动", dirtyText],
         ["观测时间", formatTime(binding.observed_at)],
         ["修订", <span className="mono">{binding.revision}</span>],
+        ...archiveRows(binding.archived_at),
       ]}
     />
   );
@@ -503,6 +511,7 @@ function RepoPeek(props: { repo: RepositoryView | null }): JSX.Element {
           ),
         ],
         ["修订", <span className="mono">{repo.revision}</span>],
+        ...archiveRows(repo.archived_at),
       ]}
     />
   );

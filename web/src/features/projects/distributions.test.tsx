@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -588,5 +588,73 @@ describe("项目页：分发到节点", () => {
       expect(within(drawer).getByRole("alert").textContent).toContain("SSH"),
     );
     expect(client.listDistributionRefs).not.toHaveBeenCalled();
+  });
+
+  it("分发抽屉可打开「管理钥匙与主机信任」：就地管理 SSH 钥匙与已信任 Git 主机（#84）", async () => {
+    let keys = [
+      {
+        name: "luwu-default",
+        public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIdefault",
+        fingerprint: "SHA256:defaultfingerprint",
+        authorized_keys_cmd: "echo 'ssh-ed25519 AAAA' >> ~/.ssh/authorized_keys",
+        managed: true,
+      },
+    ];
+    const getManagedCredentials = vi.fn(async () => ({
+      enabled: true,
+      keys,
+      tokens: [],
+    }));
+    const deleteManagedSSHKey = vi.fn(async (name: string) => {
+      keys = keys.filter((key) => key.name !== name);
+      return { deleted: true, name };
+    });
+    const listGitKnownHosts = vi.fn(async () => ({
+      enabled: true,
+      hosts: [
+        {
+          pattern: "github.com",
+          host: "github.com",
+          port: 22,
+          algorithm: "ssh-ed25519",
+          host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIgithub",
+          fingerprint: "SHA256:githubbuiltin",
+          builtin: true,
+        },
+      ],
+    }));
+    const client = makeClient({ getManagedCredentials, deleteManagedSSHKey, listGitKnownHosts });
+    await openRepos(client);
+    // 同步打开抽屉（不经异步中间步骤），让凭据选择器的首次读取落在同一个 act 里。
+    fireEvent.click(
+      within(screen.getByLabelText("逻辑仓库")).getByRole("button", { name: /分发到节点/ }),
+    );
+    const drawer = screen.getByRole("dialog", { name: "分发到节点：luwu-core" });
+    // 先让凭据选择器读完受管凭据（按钮名带引用名），再打开管理抽屉。
+    await act(async () => {});
+    await within(drawer).findByRole("button", { name: /luwu-default/ });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "管理钥匙与主机信任" }));
+    const manager = await screen.findByRole("dialog", { name: "SSH 钥匙与 Git 主机信任" });
+    expect(await within(manager).findByText("luwu-default（默认钥匙）")).toBeTruthy();
+    await waitFor(() => expect(listGitKnownHosts).toHaveBeenCalled());
+    const hostList = await within(manager).findByLabelText("已信任 Git 主机列表");
+    expect(within(hostList).getByText("github.com:22")).toBeTruthy();
+
+    // 在管理抽屉里删除钥匙后，分发抽屉的凭据选择器重新读取列表，已删的引用不再出现。
+    fireEvent.click(within(manager).getByRole("button", { name: "删除钥匙 luwu-default" }));
+    const deleteDialog = screen.getByRole("dialog", { name: "删除 SSH 钥匙" });
+    fireEvent.click(within(deleteDialog).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(deleteManagedSSHKey).toHaveBeenCalledWith("luwu-default"));
+    await waitFor(() =>
+      expect(within(drawer).queryByRole("button", { name: /luwu-default/ })).toBeNull(),
+    );
+  });
+
+  it("客户端既无主机信任也无撤销钥匙能力时，分发抽屉不出现管理入口", async () => {
+    const client = makeClient();
+    await openRepos(client);
+    const drawer = await openDistributionDrawer();
+    expect(within(drawer).queryByRole("button", { name: "管理钥匙与主机信任" })).toBeNull();
   });
 });

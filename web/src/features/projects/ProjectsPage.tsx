@@ -30,10 +30,12 @@ import type {
   RepositoryView,
 } from "../../api/client";
 import { CredentialPicker, type CredentialPickerMode } from "../credentials/CredentialPicker";
+import { CredentialsManagerDrawer } from "../credentials/CredentialsManagerDrawer";
 import { EntityPeekDrawer, type PeekTarget } from "../peek/EntityPeekDrawer";
 import {
   Alert,
   CheckField,
+  ConfirmDialog,
   CopyButton,
   Drawer,
   EntityChip,
@@ -51,7 +53,7 @@ import {
   useAction,
   type InfoContent,
 } from "../ui/controls";
-import { IconCheck, IconEye, IconFolder, IconPlus, IconServer } from "../ui/icons";
+import { IconCheck, IconEye, IconFolder, IconKey, IconPlus, IconServer } from "../ui/icons";
 import {
   ProvisionJobPanel,
   hasClientMethod,
@@ -396,24 +398,32 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  // 已归档项目默认收起（#84）：默认路径只调 listProjects() 不带参，与既有列表契约一致。
+  const [showArchived, setShowArchived] = useState(false);
+  const [removingProject, setRemovingProject] = useState<ProjectView | null>(null);
   const create = useAction();
   const rename = useAction();
+  const removeProject = useAction();
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<ProjectView[] | null> => {
     try {
-      const page = await client.listProjects();
+      const page = showArchived ? await client.listProjects(true) : await client.listProjects();
       setProjects(page.projects);
       setLoadError(null);
+      return page.projects;
     } catch (err) {
       setLoadError(describeError(err));
+      return null;
     }
-  }, [client]);
+  }, [client, showArchived]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   const selected = (projects ?? []).find((p) => p.id === selectedId) ?? null;
+  // 生命周期入口按客户端能力出现：旧替身客户端没有 removeProject 时保持原样（#84）。
+  const canArchiveProject = hasClientMethod(client, "removeProject");
 
   // 整行点击、行内「查看项目」与键盘切换都走这里：右侧详情跟随，同时通知外壳记住当前项目。
   const selectProject = (id: string) => {
@@ -487,6 +497,36 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
     }
   };
 
+  // 移除项目：无历史记录直接删除，有历史记录转为归档收起。
+  const openRemoveProject = (project: ProjectView) => {
+    removeProject.clear();
+    setRemovingProject(project);
+  };
+  const closeRemoveProject = () => {
+    if (removeProject.busy) return;
+    setRemovingProject(null);
+    removeProject.clear();
+  };
+  const submitRemoveProject = async () => {
+    const target = removingProject;
+    if (!target || removeProject.busy) return;
+    const ok = await removeProject.run(async () => {
+      const result = await client.removeProject(target.id, target.revision);
+      const remaining = await refresh();
+      // 直接删除后把选中挪到剩余首个项目（没有剩余就清空）；转为归档时选中交由列表决定。
+      if (result.mode === "deleted" && remaining !== null) {
+        const next = remaining[0] ?? null;
+        setSelectedId(next ? next.id : null);
+        if (next) props.onSelectProject?.(next.id);
+      }
+      props.onProjectsChanged?.();
+    });
+    if (ok) {
+      setRemovingProject(null);
+      removeProject.clear();
+    }
+  };
+
   return (
     <section aria-label="项目">
       <div className="page__head">
@@ -543,7 +583,29 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
 
       {visible.length > 0 && (
         <div className="master-detail">
-          <ul className="rows master-detail__list" aria-label="项目列表">
+          <div>
+            {canArchiveProject && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  marginBottom: 8,
+                }}
+              >
+                <button
+                  type="button"
+                  className={`button button--sm${showArchived ? " button--primary" : ""}`}
+                  aria-pressed={showArchived}
+                  onClick={() => setShowArchived((value) => !value)}
+                >
+                  显示已归档
+                </button>
+                {showArchived && <span className="label">已一并列出归档项目</span>}
+              </div>
+            )}
+            <ul className="rows master-detail__list" aria-label="项目列表">
             {visible.map((project) => {
               const active = project.id === selectedId;
               return (
@@ -587,7 +649,8 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
                 </li>
               );
             })}
-          </ul>
+            </ul>
+          </div>
 
           <div className="master-detail__detail">
             {selected ? (
@@ -597,6 +660,11 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
                 initialTab={props.initialTab}
                 onRename={openRename}
                 onOpenTasks={props.onOpenTasks}
+                onRemove={openRemoveProject}
+                onProjectChanged={async () => {
+                  await refresh();
+                  props.onProjectsChanged?.();
+                }}
               />
             ) : (
               <div className="empty">
@@ -704,6 +772,24 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
         </form>
         <Alert message={rename.error} />
       </ModalDialog>
+
+      <ConfirmDialog
+        open={removingProject !== null}
+        danger
+        title="移除项目"
+        description={
+          removingProject
+            ? `移除项目「${removingProject.name}」：无任务与历史记录的空项目将直接删除；已有任务、Bot 或材料的项目将转为归档收起，可随时恢复。`
+            : "无任务与历史记录的空项目将直接删除；已有任务、Bot 或材料的项目将转为归档收起，可随时恢复"
+        }
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={removeProject.busy}
+        onCancel={closeRemoveProject}
+        onConfirm={() => void submitRemoveProject()}
+      >
+        <Alert message={removeProject.error} />
+      </ConfirmDialog>
     </section>
   );
 }
@@ -714,8 +800,12 @@ function ProjectDetail(props: {
   initialTab?: string;
   onRename: (project: ProjectView) => void;
   onOpenTasks?: (projectId: string) => void;
+  /** 请求移除当前项目：确认弹窗由项目页统一持有（删除后详情会被卸载）。 */
+  onRemove: (project: ProjectView) => void;
+  /** 项目本身发生写操作（例如恢复归档）后刷新项目列表并通知外壳。 */
+  onProjectChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, project, initialTab, onRename, onOpenTasks } = props;
+  const { client, project, initialTab, onRename, onOpenTasks, onRemove, onProjectChanged } = props;
   const [tab, setTab] = useState<ProjectTab>(() => (isProjectTab(initialTab) ? initialTab : "repos"));
 
   useEffect(() => {
@@ -725,6 +815,11 @@ function ProjectDetail(props: {
   const [bindings, setBindings] = useState<BindingView[] | null>(null);
   const [bots, setBots] = useState<BotView[] | null>(null);
   const [materials, setMaterials] = useState<MaterialView[] | null>(null);
+  // 每个列表的「显示已归档」开关默认关闭：关闭时列表方法只传项目 id，契约与既有行为一致（#84）。
+  const [showArchivedRepos, setShowArchivedRepos] = useState(false);
+  const [showArchivedBindings, setShowArchivedBindings] = useState(false);
+  const [showArchivedBots, setShowArchivedBots] = useState(false);
+  const [showArchivedMaterials, setShowArchivedMaterials] = useState(false);
   const [nodes, setNodes] = useState<NodeView[]>([]);
   const [error, setError] = useState<string | null>(null);
   // 就绪跑道的收起 / 展开由用户决定；null 表示还没手动切过，按「未全齐就展开」走。
@@ -737,19 +832,25 @@ function ProjectDetail(props: {
   const [peek, setPeek] = useState<PeekTarget | null>(null);
   // 换了项目之后，晚到的旧响应不许再写回来。
   const loadRef = useRef(0);
+  const restoreProject = useAction();
+  const archivedProject = Boolean(project.archived_at);
+  const canRemoveProject = !archivedProject && hasClientMethod(client, "removeProject");
+  const canRestoreProject = archivedProject && hasClientMethod(client, "restoreProject");
 
   const refresh = useCallback(async () => {
     const ticket = ++loadRef.current;
     setError(null);
     // 能力守卫：老替身客户端没实现 listMaterials 时按空清单处理，页签照常可用。
     const materialList = hasClientMethod(client, "listMaterials")
-      ? client.listMaterials(project.id).catch(() => [] as MaterialView[])
+      ? (showArchivedMaterials ? client.listMaterials(project.id, true) : client.listMaterials(project.id)).catch(
+          () => [] as MaterialView[],
+        )
       : Promise.resolve([] as MaterialView[]);
     try {
       const [repos, binds, botList, nodeList, materialRows] = await Promise.all([
-        client.listRepositories(project.id),
-        client.listBindings(project.id),
-        client.listBots(project.id),
+        showArchivedRepos ? client.listRepositories(project.id, true) : client.listRepositories(project.id),
+        showArchivedBindings ? client.listBindings(project.id, true) : client.listBindings(project.id),
+        showArchivedBots ? client.listBots(project.id, true) : client.listBots(project.id),
         client.listNodes().catch(() => [] as NodeView[]),
         materialList,
       ]);
@@ -773,7 +874,14 @@ function ProjectDetail(props: {
       if (ticket !== loadRef.current) return;
       setManagedEnabled(false);
     }
-  }, [client, project.id]);
+  }, [
+    client,
+    project.id,
+    showArchivedRepos,
+    showArchivedBindings,
+    showArchivedBots,
+    showArchivedMaterials,
+  ]);
 
   useEffect(() => {
     void refresh();
@@ -781,6 +889,14 @@ function ProjectDetail(props: {
       loadRef.current += 1;
     };
   }, [refresh]);
+
+  const submitRestoreProject = async () => {
+    if (restoreProject.busy) return;
+    await restoreProject.run(async () => {
+      await client.restoreProject(project.id, project.revision);
+      await onProjectChanged();
+    });
+  };
 
   // 换项目时把手动收起 / 展开重置回默认（按新项目的就绪状态决定）。
   useEffect(() => {
@@ -793,11 +909,13 @@ function ProjectDetail(props: {
   // 四步就绪跑道：只按当前已读到的 nodes / repositories / bindings / bots 计算，绝不编造状态。
   const runwayLoading = repositories === null || bindings === null || bots === null;
   const confirmedNodes = nodes.filter((n) => n.identity_state === "confirmed").length;
-  const repoCount = repositories?.length ?? 0;
-  const bindingRows = bindings ?? [];
+  const repoCount = (repositories ?? []).filter((r) => !r.archived_at).length;
+  const bindingRows = (bindings ?? []).filter((b) => !b.archived_at);
   const confirmedBindings = bindingRows.filter((b) => b.state === "confirmed").length;
   const botRows = bots ?? [];
-  const usableBots = botRows.filter((b) => b.enabled && Boolean(b.current_version)).length;
+  const usableBots = botRows.filter(
+    (b) => !b.archived_at && b.enabled && Boolean(b.current_version),
+  ).length;
   const runwaySteps: {
     key: string;
     label: string;
@@ -860,13 +978,35 @@ function ProjectDetail(props: {
   return (
     <>
       <div className="panel__head">
-        <h3 className="section__title" style={{ margin: 0 }}>
-          {project.name}
-        </h3>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <h3 className="section__title" style={{ margin: 0 }}>
+            {project.name}
+          </h3>
+          {archivedProject && <span className="badge badge--warning">已归档</span>}
+        </div>
         <div className="row__actions">
           <button type="button" className="button button--sm" onClick={() => onRename(project)}>
             改名
           </button>
+          {canRemoveProject && (
+            <button
+              type="button"
+              className="button button--sm button--danger"
+              onClick={() => onRemove(project)}
+            >
+              移除项目
+            </button>
+          )}
+          {canRestoreProject && (
+            <button
+              type="button"
+              className="button button--sm button--primary"
+              disabled={restoreProject.busy}
+              onClick={() => void submitRestoreProject()}
+            >
+              恢复项目
+            </button>
+          )}
           {onOpenTasks && (
             <button
               type="button"
@@ -878,6 +1018,7 @@ function ProjectDetail(props: {
           )}
         </div>
       </div>
+      <Alert message={restoreProject.error} />
 
       <Facts
         rows={[
@@ -976,6 +1117,8 @@ function ProjectDetail(props: {
             nodes={nodes}
             bindings={bindings}
             canDistribute={canDistribute}
+            showArchived={showArchivedRepos}
+            onToggleArchived={() => setShowArchivedRepos((value) => !value)}
             onChanged={refresh}
           />
         )}
@@ -986,6 +1129,8 @@ function ProjectDetail(props: {
             repositories={repositories ?? []}
             nodes={nodes}
             bindings={bindings}
+            showArchived={showArchivedBindings}
+            onToggleArchived={() => setShowArchivedBindings((value) => !value)}
             onChanged={refresh}
             onPeek={setPeek}
           />
@@ -996,6 +1141,8 @@ function ProjectDetail(props: {
             projectId={project.id}
             bots={bots}
             nodes={nodes}
+            showArchived={showArchivedBots}
+            onToggleArchived={() => setShowArchivedBots((value) => !value)}
             onChanged={refresh}
           />
         )}
@@ -1004,6 +1151,8 @@ function ProjectDetail(props: {
             client={client}
             projectId={project.id}
             materials={materials}
+            showArchived={showArchivedMaterials}
+            onToggleArchived={() => setShowArchivedMaterials((value) => !value)}
             onChanged={refresh}
           />
         )}
@@ -1027,9 +1176,22 @@ function RepositorySection(props: {
   bindings: BindingView[] | null;
   /** 分发入口只在托管路径显式启用、且客户端有分发接口时才出现。 */
   canDistribute: boolean;
+  /** 是否一并列出已归档仓库（默认 false）。 */
+  showArchived: boolean;
+  onToggleArchived: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, repositories, nodes, bindings, canDistribute, onChanged } = props;
+  const {
+    client,
+    projectId,
+    repositories,
+    nodes,
+    bindings,
+    canDistribute,
+    showArchived,
+    onToggleArchived,
+    onChanged,
+  } = props;
   const [open, setOpen] = useState(false);
   const [logicalKey, setLogicalKey] = useState("");
   const [baseline, setBaseline] = useState("");
@@ -1037,9 +1199,28 @@ function RepositorySection(props: {
   const [distributing, setDistributing] = useState<RepositoryView | null>(null);
   const [aliasTarget, setAliasTarget] = useState<RepositoryView | null>(null);
   const [aliasRemote, setAliasRemote] = useState("");
+  // #84：编辑 / 移除 / 恢复逻辑仓库与移除远程来源。
+  const [editTarget, setEditTarget] = useState<{
+    repo: RepositoryView;
+    logicalKey: string;
+    baseline: string;
+  } | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<RepositoryView | null>(null);
+  const [aliasRemoval, setAliasRemoval] = useState<{
+    repo: RepositoryView;
+    alias: RepositoryAliasView;
+  } | null>(null);
   const action = useAction();
   const aliasAction = useAction();
+  const editAction = useAction();
+  const removeAction = useAction();
+  const deleteAliasAction = useAction();
+  const restoreAction = useAction();
   const canAddAlias = hasClientMethod(client, "createRepositoryAlias");
+  const canUpdateRepository = hasClientMethod(client, "updateRepository");
+  const canRemoveRepository = hasClientMethod(client, "removeRepository");
+  const canRestoreRepository = hasClientMethod(client, "restoreRepository");
+  const canDeleteAlias = hasClientMethod(client, "deleteRepositoryAlias");
 
   const openDialog = () => {
     action.clear();
@@ -1104,16 +1285,97 @@ function RepositorySection(props: {
     }
   };
 
+  const openEdit = (repo: RepositoryView) => {
+    editAction.clear();
+    setEditTarget({ repo, logicalKey: repo.logical_key, baseline: repo.default_baseline ?? "" });
+  };
+  const closeEdit = () => {
+    if (editAction.busy) return;
+    setEditTarget(null);
+    editAction.clear();
+  };
+  const editDirty =
+    editTarget !== null &&
+    (editTarget.logicalKey !== editTarget.repo.logical_key ||
+      editTarget.baseline !== (editTarget.repo.default_baseline ?? ""));
+  const submitEdit = async () => {
+    if (!editTarget) return;
+    const key = editTarget.logicalKey.trim();
+    if (!key) return;
+    const target = editTarget.repo;
+    const baselineValue = editTarget.baseline.trim();
+    const ok = await editAction.run(async () => {
+      await client.updateRepository(
+        projectId,
+        target.id,
+        { logical_key: key, default_baseline: baselineValue },
+        target.revision,
+      );
+      await onChanged();
+    });
+    if (ok) {
+      setEditTarget(null);
+      editAction.clear();
+    }
+  };
+
+  const submitRemove = async () => {
+    const target = removeTarget;
+    if (!target || removeAction.busy) return;
+    const ok = await removeAction.run(async () => {
+      await client.removeRepository(projectId, target.id, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setRemoveTarget(null);
+      removeAction.clear();
+    }
+  };
+
+  const submitRestore = async (repo: RepositoryView) => {
+    if (restoreAction.busy) return;
+    await restoreAction.run(async () => {
+      await client.restoreRepository(projectId, repo.id, repo.revision);
+      await onChanged();
+    });
+  };
+
+  const submitDeleteAlias = async () => {
+    const target = aliasRemoval;
+    if (!target || deleteAliasAction.busy) return;
+    const ok = await deleteAliasAction.run(async () => {
+      await client.deleteRepositoryAlias(projectId, target.repo.id, target.alias.id);
+      await onChanged();
+    });
+    if (ok) {
+      setAliasRemoval(null);
+      deleteAliasAction.clear();
+    }
+  };
+
   return (
     <section aria-label="逻辑仓库">
       <div className="panel__head">
         <h4 className="section__title">逻辑仓库</h4>
-        <button type="button" className="button button--sm" onClick={openDialog}>
-          <IconPlus size={14} />
-          登记仓库
-        </button>
+        <div className="row__actions">
+          {canRemoveRepository && (
+            <button
+              type="button"
+              className={`button button--sm${showArchived ? " button--primary" : ""}`}
+              aria-pressed={showArchived}
+              onClick={onToggleArchived}
+            >
+              显示已归档
+            </button>
+          )}
+          <button type="button" className="button button--sm" onClick={openDialog}>
+            <IconPlus size={14} />
+            登记仓库
+          </button>
+        </div>
       </div>
       <p className="label section__note">一个逻辑仓库对应一份源码基线；绑定负责把它落到具体节点上的目录。</p>
+      <Alert message={restoreAction.error} />
 
       {repositories === null && <p className="label loading-line">正在读取仓库……</p>}
       {repositories !== null && repositories.length === 0 && (
@@ -1121,12 +1383,15 @@ function RepositorySection(props: {
       )}
       {repositories !== null && repositories.length > 0 && (
         <ul className="rows">
-          {repositories.map((repo) => (
+          {repositories.map((repo) => {
+            const archived = Boolean(repo.archived_at);
+            return (
             <li className="row" key={repo.id}>
               <div>
                 <div className="row__headline">
                   <IconFolder size={14} />
                   <span className="row__title">{repo.logical_key}</span>
+                  {archived && <span className="badge badge--warning">已归档</span>}
                   <span className="badge">修订 {repo.revision}</span>
                 </div>
                 <p className="label row__id">
@@ -1150,14 +1415,38 @@ function RepositorySection(props: {
                           value={alias.trusted_remote}
                           label={`复制远程来源 ${alias.trusted_remote}`}
                         />
+                        {!archived && canDeleteAlias && (
+                          <button
+                            type="button"
+                            className="button button--sm button--quiet"
+                            aria-label={`移除远程来源 ${alias.trusted_remote}`}
+                            onClick={() => {
+                              deleteAliasAction.clear();
+                              setAliasRemoval({ repo, alias });
+                            }}
+                          >
+                            移除来源
+                          </button>
+                        )}
                       </li>
                     ))}
                   </ul>
                 )}
               </div>
-              {(canDistribute || canAddAlias) && (
+              {(archived
+                ? canRestoreRepository
+                : canDistribute || canAddAlias || canUpdateRepository || canRemoveRepository) && (
                 <div className="row__actions">
-                  {canAddAlias && (
+                  {!archived && canUpdateRepository && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openEdit(repo)}
+                    >
+                      编辑仓库
+                    </button>
+                  )}
+                  {!archived && canAddAlias && (
                     <button
                       type="button"
                       className="button button--sm"
@@ -1166,7 +1455,7 @@ function RepositorySection(props: {
                       添加远程来源
                     </button>
                   )}
-                  {canDistribute && (
+                  {!archived && canDistribute && (
                     <button
                       type="button"
                       className="button button--sm"
@@ -1176,10 +1465,33 @@ function RepositorySection(props: {
                       分发到节点
                     </button>
                   )}
+                  {!archived && canRemoveRepository && (
+                    <button
+                      type="button"
+                      className="button button--sm button--danger"
+                      onClick={() => {
+                        removeAction.clear();
+                        setRemoveTarget(repo);
+                      }}
+                    >
+                      移除仓库
+                    </button>
+                  )}
+                  {archived && canRestoreRepository && (
+                    <button
+                      type="button"
+                      className="button button--sm button--primary"
+                      disabled={restoreAction.busy}
+                      onClick={() => void submitRestore(repo)}
+                    >
+                      恢复仓库
+                    </button>
+                  )}
                 </div>
               )}
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
 
@@ -1310,6 +1622,109 @@ function RepositorySection(props: {
         </form>
         <Alert message={aliasAction.error} />
       </ModalDialog>
+
+      <ModalDialog
+        open={editTarget !== null}
+        title="编辑逻辑仓库"
+        subtitle="修改标识或默认基线；默认基线留空表示不指定。保存会带上页面读到的仓库修订。"
+        onClose={closeEdit}
+        dirty={editDirty}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeEdit}
+              disabled={editAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitEdit()}
+              disabled={editAction.busy || !(editTarget?.logicalKey.trim() ?? "")}
+            >
+              保存修改
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitEdit();
+          }}
+        >
+          <Field label="逻辑仓库标识" info={REPO_KEY_INFO}>
+            <TextInput
+              aria-label="逻辑仓库标识"
+              value={editTarget?.logicalKey ?? ""}
+              onChange={(ev) =>
+                setEditTarget((cur) => (cur ? { ...cur, logicalKey: ev.target.value } : cur))
+              }
+              placeholder="例如：luwu-core"
+            />
+          </Field>
+          <Field label="默认基线（可选）" info={REPO_BASELINE_INFO}>
+            <TextInput
+              aria-label="默认基线"
+              mono
+              placeholder="留空表示不指定基线"
+              value={editTarget?.baseline ?? ""}
+              onChange={(ev) =>
+                setEditTarget((cur) => (cur ? { ...cur, baseline: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={editAction.error} />
+      </ModalDialog>
+
+      <ConfirmDialog
+        open={removeTarget !== null}
+        danger
+        title="移除逻辑仓库"
+        description={
+          removeTarget
+            ? `移除逻辑仓库「${removeTarget.logical_key}」：没有任何绑定与历史引用时直接删除；已有历史记录时转为归档收起，可随时恢复。`
+            : "没有任何绑定与历史引用时直接删除；已有历史记录时转为归档收起，可随时恢复。"
+        }
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={removeAction.busy}
+        onCancel={() => {
+          if (removeAction.busy) return;
+          setRemoveTarget(null);
+          removeAction.clear();
+        }}
+        onConfirm={() => void submitRemove()}
+      >
+        <Alert message={removeAction.error} />
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={aliasRemoval !== null}
+        danger
+        title="移除远程来源"
+        description={
+          aliasRemoval
+            ? `移除逻辑仓库「${aliasRemoval.repo.logical_key}」的可信远程来源「${aliasRemoval.alias.trusted_remote}」。移除后它会从仓库行与分发抽屉的快捷选项里消失，并释放同项目内该远端的互斥占用。`
+            : "移除后它会从仓库行与分发抽屉的快捷选项里消失，并释放同项目内该远端的互斥占用。"
+        }
+        confirmLabel="确认移除"
+        cancelLabel="先不移除"
+        busy={deleteAliasAction.busy}
+        onCancel={() => {
+          if (deleteAliasAction.busy) return;
+          setAliasRemoval(null);
+          deleteAliasAction.clear();
+        }}
+        onConfirm={() => void submitDeleteAlias()}
+      >
+        <Alert message={deleteAliasAction.error} />
+      </ConfirmDialog>
     </section>
   );
 }
@@ -1371,6 +1786,9 @@ function DistributionDrawer(props: {
   const [untrustedHost, setUntrustedHost] = useState<GitHostScanResult | null>(null);
   const [trustBusy, setTrustBusy] = useState(false);
   const [trustError, setTrustError] = useState<string | null>(null);
+  // #84：就在分发抽屉里管理 SSH 钥匙 / HTTPS 令牌 / Git 主机信任；变更后重挂凭据选择器重读列表。
+  const [managerOpen, setManagerOpen] = useState(false);
+  const [credEpoch, setCredEpoch] = useState(0);
   const submit = useAction();
   const jobAction = useAction();
   const reload = useAction();
@@ -1382,6 +1800,8 @@ function DistributionDrawer(props: {
   const plaintextHTTP = /^http:\/\//i.test(remote.trim());
   const pickerMode = pickerModeForRemote(remote);
   const canListRefs = hasClientMethod(client, "listDistributionRefs");
+  const canOpenCredManager =
+    hasClientMethod(client, "listGitKnownHosts") || hasClientMethod(client, "deleteManagedSSHKey");
 
   // 远程来源或凭据引用一改，旧的分支列表与未信任主机提示就作废，避免张冠李戴。
   const clearProbe = () => {
@@ -1667,6 +2087,7 @@ function DistributionDrawer(props: {
             />
           )}
           <CredentialPicker
+            key={credEpoch}
             client={client}
             mode={pickerMode}
             usageTarget="git"
@@ -1679,6 +2100,19 @@ function DistributionDrawer(props: {
             onChange={changeCredential}
             disabled={submit.busy}
           />
+          {canOpenCredManager && (
+            <div style={DIST_ACTIONS}>
+              <button
+                type="button"
+                className="button button--sm"
+                onClick={() => setManagerOpen(true)}
+              >
+                <IconKey size={14} />
+                管理钥匙与主机信任
+              </button>
+              <span className="label">生成 / 撤销 SSH 钥匙、保存 HTTPS 令牌与核对 Git 主机指纹。</span>
+            </div>
+          )}
           {canListRefs && (
             <div style={DIST_ACTIONS}>
               <button
@@ -1883,6 +2317,13 @@ function DistributionDrawer(props: {
         onClose={() => setConfirming(null)}
         onChanged={onChanged}
       />
+
+      <CredentialsManagerDrawer
+        client={client}
+        open={managerOpen}
+        onClose={() => setManagerOpen(false)}
+        onChanged={() => setCredEpoch((value) => value + 1)}
+      />
     </>
   );
 }
@@ -1893,16 +2334,32 @@ function BindingSection(props: {
   repositories: RepositoryView[];
   nodes: NodeView[];
   bindings: BindingView[] | null;
+  /** 是否一并列出已归档绑定（默认 false）。 */
+  showArchived: boolean;
+  onToggleArchived: () => void;
   onChanged: () => Promise<void>;
   onPeek: (target: PeekTarget) => void;
 }): JSX.Element {
-  const { client, projectId, repositories, nodes, bindings, onChanged, onPeek } = props;
+  const { client, projectId, repositories, nodes, bindings, showArchived, onToggleArchived, onChanged, onPeek } =
+    props;
   const [createOpen, setCreateOpen] = useState(false);
   const [repoId, setRepoId] = useState("");
   const [nodeId, setNodeId] = useState("");
   const [path, setPath] = useState("");
   const [confirming, setConfirming] = useState<BindingConfirmDraft | null>(null);
+  // #84：修改绑定目录 / 解除绑定 / 恢复绑定。
+  const [pathTarget, setPathTarget] = useState<{
+    binding: BindingView;
+    path: string;
+  } | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<BindingView | null>(null);
   const create = useAction();
+  const pathAction = useAction();
+  const removeAction = useAction();
+  const restoreAction = useAction();
+  const canEditPath = hasClientMethod(client, "updateBindingPath");
+  const canRemoveBinding = hasClientMethod(client, "removeBinding");
+  const canRestoreBinding = hasClientMethod(client, "restoreBinding");
 
   const openCreate = () => {
     create.clear();
@@ -1944,24 +2401,85 @@ function BindingSection(props: {
     });
   };
 
+  const openEditPath = (binding: BindingView) => {
+    pathAction.clear();
+    setPathTarget({ binding, path: binding.canonical_path });
+  };
+  const closeEditPath = () => {
+    if (pathAction.busy) return;
+    setPathTarget(null);
+    pathAction.clear();
+  };
+  const pathDirty = pathTarget !== null && pathTarget.path !== pathTarget.binding.canonical_path;
+  const submitEditPath = async () => {
+    if (!pathTarget) return;
+    const nextPath = pathTarget.path.trim();
+    if (nextPath === "") return;
+    const target = pathTarget.binding;
+    const ok = await pathAction.run(async () => {
+      await client.updateBindingPath(target.id, nextPath, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setPathTarget(null);
+      pathAction.clear();
+    }
+  };
+
+  const submitRemove = async () => {
+    const target = removeTarget;
+    if (!target || removeAction.busy) return;
+    const ok = await removeAction.run(async () => {
+      await client.removeBinding(target.id, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setRemoveTarget(null);
+      removeAction.clear();
+    }
+  };
+
+  const submitRestore = async (binding: BindingView) => {
+    if (restoreAction.busy) return;
+    await restoreAction.run(async () => {
+      await client.restoreBinding(binding.id, binding.revision);
+      await onChanged();
+    });
+  };
+
   return (
     <section aria-label="仓库绑定">
       <div className="panel__head">
         <h4 className="section__title">仓库绑定</h4>
-        <button type="button" className="button button--sm" onClick={openCreate}>
-          <IconPlus size={14} />
-          登记绑定
-        </button>
+        <div className="row__actions">
+          {canRemoveBinding && (
+            <button
+              type="button"
+              className={`button button--sm${showArchived ? " button--primary" : ""}`}
+              aria-pressed={showArchived}
+              onClick={onToggleArchived}
+            >
+              显示已归档
+            </button>
+          )}
+          <button type="button" className="button button--sm" onClick={openCreate}>
+            <IconPlus size={14} />
+            登记绑定
+          </button>
+        </div>
       </div>
       <p className="label section__note">
         绑定把逻辑仓库对到一个节点上的目录。路径必须在节点的允许根目录内，同一节点上的重复占用会被拒绝。
       </p>
+      <Alert message={restoreAction.error} />
 
       {bindings === null && <p className="label loading-line">正在读取绑定……</p>}
       {bindings !== null && bindings.length === 0 && <p className="label">这个项目还没有绑定。</p>}
       {bindings !== null && bindings.length > 0 && (
         <ul className="rows">
-          {bindings.map((binding) => (
+          {bindings.map((binding) => {
+            const archived = Boolean(binding.archived_at);
+            return (
             <li className="row" key={binding.id}>
               <div>
                 <div className="row__headline">
@@ -1975,6 +2493,7 @@ function BindingSection(props: {
                   ) : (
                     <span className="badge badge--warning">待确认</span>
                   )}
+                  {archived && <span className="badge badge--warning">已归档</span>}
                 </div>
                 <Facts
                   rows={[
@@ -2019,12 +2538,50 @@ function BindingSection(props: {
                 />
               </div>
               <div className="row__actions">
-                <button type="button" className="button button--sm" onClick={() => openConfirm(binding)}>
-                  确认绑定
-                </button>
+                {!archived && (
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() => openConfirm(binding)}
+                  >
+                    确认绑定
+                  </button>
+                )}
+                {!archived && canEditPath && (
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() => openEditPath(binding)}
+                  >
+                    修改目录
+                  </button>
+                )}
+                {!archived && canRemoveBinding && (
+                  <button
+                    type="button"
+                    className="button button--sm button--danger"
+                    onClick={() => {
+                      removeAction.clear();
+                      setRemoveTarget(binding);
+                    }}
+                  >
+                    解除绑定
+                  </button>
+                )}
+                {archived && canRestoreBinding && (
+                  <button
+                    type="button"
+                    className="button button--sm button--primary"
+                    disabled={restoreAction.busy}
+                    onClick={() => void submitRestore(binding)}
+                  >
+                    恢复绑定
+                  </button>
+                )}
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
 
@@ -2111,6 +2668,76 @@ function BindingSection(props: {
         onClose={() => setConfirming(null)}
         onChanged={onChanged}
       />
+
+      <ModalDialog
+        open={pathTarget !== null}
+        title="修改绑定目录"
+        subtitle="修改目录后绑定将回到「待确认」状态并使既有预检过期；不会移动或删除节点上的原目录。"
+        onClose={closeEditPath}
+        dirty={pathDirty}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeEditPath}
+              disabled={pathAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitEditPath()}
+              disabled={pathAction.busy || (pathTarget?.path.trim() ?? "") === ""}
+            >
+              保存新目录
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitEditPath();
+          }}
+        >
+          <p className="label" style={{ margin: 0 }}>
+            修改目录后绑定会回到「待确认」状态，既有预检随之过期；节点上的原目录不会被移动或删除。
+          </p>
+          <Field label="绑定目录" info={BINDING_PATH_INFO}>
+            <TextInput
+              aria-label="新的绑定目录"
+              mono
+              placeholder="例如：/srv/luwu/core"
+              value={pathTarget?.path ?? ""}
+              onChange={(ev) =>
+                setPathTarget((cur) => (cur ? { ...cur, path: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={pathAction.error} />
+      </ModalDialog>
+
+      <ConfirmDialog
+        open={removeTarget !== null}
+        danger
+        title="解除仓库绑定"
+        description="未被分工引用的绑定将直接删除；已有历史分工记录的绑定将归档退役并释放该节点目录占用，不会删除节点磁盘上的代码目录"
+        confirmLabel="确认解除"
+        cancelLabel="先不解除"
+        busy={removeAction.busy}
+        onCancel={() => {
+          if (removeAction.busy) return;
+          setRemoveTarget(null);
+          removeAction.clear();
+        }}
+        onConfirm={() => void submitRemove()}
+      >
+        <Alert message={removeAction.error} />
+      </ConfirmDialog>
     </section>
   );
 }
@@ -2250,9 +2877,12 @@ function MaterialSection(props: {
   client: LuWuClient;
   projectId: string;
   materials: MaterialView[] | null;
+  /** 是否一并列出已归档材料（默认 false）。 */
+  showArchived: boolean;
+  onToggleArchived: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, materials, onChanged } = props;
+  const { client, projectId, materials, showArchived, onToggleArchived, onChanged } = props;
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [scope, setScope] = useState("project");
@@ -2267,13 +2897,26 @@ function MaterialSection(props: {
     null,
   );
   const [authReason, setAuthReason] = useState("");
+  // #84：编辑材料信息 / 归档 / 恢复。
+  const [editTarget, setEditTarget] = useState<{
+    material: MaterialView;
+    name: string;
+    sourceRef: string;
+  } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<MaterialView | null>(null);
   const create = useAction();
   const versionAction = useAction();
   const authAction = useAction();
+  const editAction = useAction();
+  const archiveAction = useAction();
+  const restoreAction = useAction();
 
   const canCreate = hasClientMethod(client, "createMaterial");
   const canVersion = hasClientMethod(client, "createMaterialVersion");
   const canAuthorize = hasClientMethod(client, "authorizeMaterialVersion");
+  const canUpdate = hasClientMethod(client, "updateMaterial");
+  const canArchive = hasClientMethod(client, "archiveMaterial");
+  const canRestore = hasClientMethod(client, "restoreMaterial");
 
   const openCreate = () => {
     create.clear();
@@ -2381,20 +3024,83 @@ function MaterialSection(props: {
     }
   };
 
+  const openEdit = (material: MaterialView) => {
+    editAction.clear();
+    setEditTarget({ material, name: material.name, sourceRef: material.source_ref ?? "" });
+  };
+  const closeEdit = () => {
+    if (editAction.busy) return;
+    setEditTarget(null);
+    editAction.clear();
+  };
+  const editDirty =
+    editTarget !== null &&
+    (editTarget.name !== editTarget.material.name ||
+      editTarget.sourceRef !== (editTarget.material.source_ref ?? ""));
+  const submitEdit = async () => {
+    if (!editTarget) return;
+    const nextName = editTarget.name.trim();
+    if (nextName === "") return;
+    const target = editTarget.material;
+    const sourceRefValue = editTarget.sourceRef.trim();
+    const ok = await editAction.run(async () => {
+      await client.updateMaterial(target.id, { name: nextName, source_ref: sourceRefValue });
+      await onChanged();
+    });
+    if (ok) {
+      setEditTarget(null);
+      editAction.clear();
+    }
+  };
+
+  const submitArchive = async () => {
+    const target = archiveTarget;
+    if (!target || archiveAction.busy) return;
+    const ok = await archiveAction.run(async () => {
+      await client.archiveMaterial(target.id);
+      await onChanged();
+    });
+    if (ok) {
+      setArchiveTarget(null);
+      archiveAction.clear();
+    }
+  };
+
+  const submitRestore = async (material: MaterialView) => {
+    if (restoreAction.busy) return;
+    await restoreAction.run(async () => {
+      await client.restoreMaterial(material.id);
+      await onChanged();
+    });
+  };
+
   return (
     <section aria-label="项目材料">
       <div className="panel__head">
         <h4 className="section__title">项目材料</h4>
-        {canCreate && (
-          <button type="button" className="button button--sm" onClick={openCreate}>
-            <IconPlus size={14} />
-            登记材料
-          </button>
-        )}
+        <div className="row__actions">
+          {canArchive && (
+            <button
+              type="button"
+              className={`button button--sm${showArchived ? " button--primary" : ""}`}
+              aria-pressed={showArchived}
+              onClick={onToggleArchived}
+            >
+              显示已归档
+            </button>
+          )}
+          {canCreate && (
+            <button type="button" className="button button--sm" onClick={openCreate}>
+              <IconPlus size={14} />
+              登记材料
+            </button>
+          )}
+        </div>
       </div>
       <p className="label section__note">
         材料正文保存在服务端本地，接口不回传正文。敏感材料不会默认进入上下文：每个版本要单独授予读取授权，追加新版本后旧授权不会自动延续。
       </p>
+      <Alert message={restoreAction.error} />
 
       {materials === null && <p className="label loading-line">正在读取材料……</p>}
       {materials !== null && materials.length === 0 && <p className="label">这个项目还没有登记材料。</p>}
@@ -2405,6 +3111,7 @@ function MaterialSection(props: {
             const version = material.version ?? null;
             const digest = version?.content_digest ?? "";
             const authorized = version?.authorized === true;
+            const archived = Boolean(material.archived_at);
             return (
               <li className="row" key={material.id}>
                 <div>
@@ -2415,6 +3122,7 @@ function MaterialSection(props: {
                     ) : (
                       <span className="badge">普通</span>
                     )}
+                    {archived && <span className="badge badge--warning">已归档</span>}
                     <span className="badge">修订 {material.current_revision}</span>
                   </div>
                   <Facts
@@ -2451,7 +3159,7 @@ function MaterialSection(props: {
                   />
                 </div>
                 <div className="row__actions">
-                  {canVersion && (
+                  {!archived && canVersion && (
                     <button
                       type="button"
                       className="button button--sm"
@@ -2460,13 +3168,44 @@ function MaterialSection(props: {
                       追加新版本
                     </button>
                   )}
-                  {sensitive && canAuthorize && (
+                  {!archived && sensitive && canAuthorize && (
                     <button
                       type="button"
                       className="button button--sm"
                       onClick={() => openAuth(material, !authorized)}
                     >
                       {authorized ? "撤回读取授权" : "授予读取授权"}
+                    </button>
+                  )}
+                  {!archived && canUpdate && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openEdit(material)}
+                    >
+                      编辑材料
+                    </button>
+                  )}
+                  {!archived && canArchive && (
+                    <button
+                      type="button"
+                      className="button button--sm button--danger"
+                      onClick={() => {
+                        archiveAction.clear();
+                        setArchiveTarget(material);
+                      }}
+                    >
+                      归档材料
+                    </button>
+                  )}
+                  {archived && canRestore && (
+                    <button
+                      type="button"
+                      className="button button--sm button--primary"
+                      disabled={restoreAction.busy}
+                      onClick={() => void submitRestore(material)}
+                    >
+                      恢复材料
                     </button>
                   )}
                 </div>
@@ -2689,6 +3428,86 @@ function MaterialSection(props: {
         </form>
         <Alert message={authAction.error} />
       </ModalDialog>
+
+      <ModalDialog
+        open={editTarget !== null}
+        title="编辑材料信息"
+        subtitle="只改显示名与来源引用；材料正文只能通过「追加新版本」更新。"
+        onClose={closeEdit}
+        dirty={editDirty}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeEdit}
+              disabled={editAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitEdit()}
+              disabled={editAction.busy || (editTarget?.name.trim() ?? "") === ""}
+            >
+              保存修改
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitEdit();
+          }}
+        >
+          <Field label="材料名称" info={MATERIAL_NAME_INFO}>
+            <TextInput
+              aria-label="材料名称"
+              value={editTarget?.name ?? ""}
+              placeholder="例如：接口约定"
+              onChange={(ev) =>
+                setEditTarget((cur) => (cur ? { ...cur, name: ev.target.value } : cur))
+              }
+            />
+          </Field>
+          <Field label="来源引用（可选）" info={MATERIAL_SOURCE_REF_INFO}>
+            <TextInput
+              aria-label="来源引用"
+              value={editTarget?.sourceRef ?? ""}
+              placeholder="例如：docs/contract.md"
+              onChange={(ev) =>
+                setEditTarget((cur) => (cur ? { ...cur, sourceRef: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={editAction.error} />
+      </ModalDialog>
+
+      <ConfirmDialog
+        open={archiveTarget !== null}
+        danger
+        title="归档材料"
+        description={
+          archiveTarget
+            ? `归档材料「${archiveTarget.name}」后，它不再出现在默认清单与上下文装配里；已有历史记录保持不变，可随时恢复。`
+            : "归档后材料不再出现在默认清单与上下文装配里；已有历史记录保持不变，可随时恢复。"
+        }
+        confirmLabel="确认归档"
+        cancelLabel="先不归档"
+        busy={archiveAction.busy}
+        onCancel={() => {
+          if (archiveAction.busy) return;
+          setArchiveTarget(null);
+          archiveAction.clear();
+        }}
+        onConfirm={() => void submitArchive()}
+      >
+        <Alert message={archiveAction.error} />
+      </ConfirmDialog>
     </section>
   );
 }
@@ -2698,9 +3517,12 @@ function BotSection(props: {
   projectId: string;
   bots: BotView[] | null;
   nodes: NodeView[];
+  /** 是否一并列出已归档 Bot（默认 false）。 */
+  showArchived: boolean;
+  onToggleArchived: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, bots, nodes, onChanged } = props;
+  const { client, projectId, bots, nodes, showArchived, onToggleArchived, onChanged } = props;
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
@@ -2709,13 +3531,21 @@ function BotSection(props: {
   const [concurrencyTarget, setConcurrencyTarget] = useState<{ bot: BotView; value: string } | null>(
     null,
   );
+  // #84：Bot 改名 / 归档 / 恢复。
+  const [renameTarget, setRenameTarget] = useState<{ bot: BotView; name: string } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<BotView | null>(null);
   // 编程工具快捷芯片：节点能力快照里观测到的可用工具在前，常见预设兜底在后。
   const [toolSuggestions, setToolSuggestions] = useState<string[]>(() => mergeToolNames([]));
   const create = useAction();
   const version = useAction();
   const toggleAction = useAction();
   const concurrencyAction = useAction();
+  const renameAction = useAction();
+  const archiveAction = useAction();
+  const restoreAction = useAction();
   const canUpdateBot = hasClientMethod(client, "updateBot");
+  const canArchiveBot = hasClientMethod(client, "archiveBot");
+  const canRestoreBot = hasClientMethod(client, "restoreBot");
 
   // 只读有可信快照的节点的工具观测；读不到就退回预设，不编造工具名。
   const snapshotKey = nodes
@@ -2788,6 +3618,52 @@ function BotSection(props: {
     }
   };
 
+  const openRename = (bot: BotView) => {
+    renameAction.clear();
+    setRenameTarget({ bot, name: bot.name });
+  };
+  const closeRename = () => {
+    if (renameAction.busy) return;
+    setRenameTarget(null);
+    renameAction.clear();
+  };
+  const renameDirty = renameTarget !== null && renameTarget.name !== renameTarget.bot.name;
+  const submitRename = async () => {
+    if (!renameTarget) return;
+    const nextName = renameTarget.name.trim();
+    if (nextName === "") return;
+    const target = renameTarget.bot;
+    const ok = await renameAction.run(async () => {
+      await client.updateBot(target.id, { name: nextName }, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setRenameTarget(null);
+      renameAction.clear();
+    }
+  };
+
+  const submitArchive = async () => {
+    const target = archiveTarget;
+    if (!target || archiveAction.busy) return;
+    const ok = await archiveAction.run(async () => {
+      await client.archiveBot(target.id, target.revision);
+      await onChanged();
+    });
+    if (ok) {
+      setArchiveTarget(null);
+      archiveAction.clear();
+    }
+  };
+
+  const submitRestore = async (bot: BotView) => {
+    if (restoreAction.busy) return;
+    await restoreAction.run(async () => {
+      await client.restoreBot(bot.id, bot.revision);
+      await onChanged();
+    });
+  };
+
   const openCreate = () => {
     create.clear();
     setVersioning(null);
@@ -2852,25 +3728,41 @@ function BotSection(props: {
     <section aria-label="Bot 成员">
       <div className="panel__head">
         <h4 className="section__title">Bot 成员</h4>
-        <button type="button" className="button button--sm" onClick={openCreate}>
-          <IconPlus size={14} />
-          创建 Bot
-        </button>
+        <div className="row__actions">
+          {canArchiveBot && (
+            <button
+              type="button"
+              className={`button button--sm${showArchived ? " button--primary" : ""}`}
+              aria-pressed={showArchived}
+              onClick={onToggleArchived}
+            >
+              显示已归档
+            </button>
+          )}
+          <button type="button" className="button button--sm" onClick={openCreate}>
+            <IconPlus size={14} />
+            创建 Bot
+          </button>
+        </div>
       </div>
       <p className="label section__note">
         Bot 的改动永远是新增一个不可变版本：已有预检仍指向它当初装配的版本，不会在用户脚下换掉。
       </p>
+      <Alert message={restoreAction.error} />
 
       {bots === null && <p className="label loading-line">正在读取 Bot……</p>}
       {bots !== null && bots.length === 0 && <p className="label">这个项目还没有 Bot。</p>}
       {bots !== null && bots.length > 0 && (
         <ul className="rows">
-          {bots.map((bot) => (
+          {bots.map((bot) => {
+            const archived = Boolean(bot.archived_at);
+            return (
             <li className="row" key={bot.id}>
               <div>
                 <div className="row__headline">
                   <span className="row__title">{bot.name}</span>
                   <span className="badge">{bot.enabled ? "已启用" : "已停用"}</span>
+                  {archived && <span className="badge badge--warning">已归档</span>}
                   <span className="badge">修订 {bot.revision}</span>
                 </div>
                 <Facts
@@ -2897,7 +3789,7 @@ function BotSection(props: {
                 />
               </div>
               <div className="row__actions">
-                {canUpdateBot && (
+                {!archived && canUpdateBot && (
                   <>
                     <button
                       type="button"
@@ -2915,14 +3807,46 @@ function BotSection(props: {
                     >
                       调整并发
                     </button>
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      onClick={() => openRename(bot)}
+                    >
+                      改名
+                    </button>
                   </>
                 )}
-                <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
-                  新增版本
-                </button>
+                {!archived && (
+                  <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
+                    新增版本
+                  </button>
+                )}
+                {!archived && canArchiveBot && (
+                  <button
+                    type="button"
+                    className="button button--sm button--danger"
+                    onClick={() => {
+                      archiveAction.clear();
+                      setArchiveTarget(bot);
+                    }}
+                  >
+                    归档 Bot
+                  </button>
+                )}
+                {archived && canRestoreBot && (
+                  <button
+                    type="button"
+                    className="button button--sm button--primary"
+                    disabled={restoreAction.busy}
+                    onClick={() => void submitRestore(bot)}
+                  >
+                    恢复 Bot
+                  </button>
+                )}
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       <Alert message={toggleAction.error} />
@@ -3081,6 +4005,76 @@ function BotSection(props: {
         </form>
         <Alert message={concurrencyAction.error} />
       </ModalDialog>
+
+      <ModalDialog
+        open={renameTarget !== null}
+        title="修改 Bot 名字"
+        subtitle="只改 Bot 的显示名，不改它已有的不可变版本；保存会带上页面读到的 Bot 修订。"
+        onClose={closeRename}
+        dirty={renameDirty}
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeRename}
+              disabled={renameAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitRename()}
+              disabled={renameAction.busy || (renameTarget?.name.trim() ?? "") === ""}
+            >
+              保存名字
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitRename();
+          }}
+        >
+          <Field label="Bot 名字" info={BOT_NAME_INFO}>
+            <TextInput
+              aria-label="新的 Bot 名字"
+              value={renameTarget?.name ?? ""}
+              placeholder="例如：实现 Bot"
+              onChange={(ev) =>
+                setRenameTarget((cur) => (cur ? { ...cur, name: ev.target.value } : cur))
+              }
+            />
+          </Field>
+        </form>
+        <Alert message={renameAction.error} />
+      </ModalDialog>
+
+      <ConfirmDialog
+        open={archiveTarget !== null}
+        danger
+        title="归档 Bot"
+        description={
+          archiveTarget
+            ? `归档 Bot「${archiveTarget.name}」后，它不再出现在默认清单与派发选择里；已有执行与不可变版本保持不变，可随时恢复。`
+            : "归档后 Bot 不再出现在默认清单与派发选择里；已有执行与不可变版本保持不变，可随时恢复。"
+        }
+        confirmLabel="确认归档"
+        cancelLabel="先不归档"
+        busy={archiveAction.busy}
+        onCancel={() => {
+          if (archiveAction.busy) return;
+          setArchiveTarget(null);
+          archiveAction.clear();
+        }}
+        onConfirm={() => void submitArchive()}
+      >
+        <Alert message={archiveAction.error} />
+      </ConfirmDialog>
     </section>
   );
 }

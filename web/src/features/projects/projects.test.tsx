@@ -12,6 +12,7 @@ import type {
   MaterialView,
   NodeView,
   ProjectView,
+  RepositoryAliasView,
   RepositoryView,
 } from "../../api/client";
 import { BindingQuickCreateDialog, BotQuickCreateDialog } from "../tasks/QuickCreateDrawers";
@@ -1789,5 +1790,473 @@ describe("项目页：#74 逻辑仓库远程来源", () => {
     await waitFor(() => expect(within(repoDrawer).getByText("远程来源")).toBeTruthy());
     expect(repoDrawer.textContent).toContain("git@github.com:org/luwu.git");
     expect(repoDrawer.textContent).toContain("https://github.com/org/luwu.git");
+  });
+});
+
+// ----------------------------------------------------- #84 项目页生命周期闭环
+
+const repoAlias = (over: Partial<RepositoryAliasView> = {}): RepositoryAliasView => ({
+  id: "alias-1",
+  repo_id: "repo-1",
+  project_id: "proj-1",
+  trusted_remote: "git@github.com:org/luwu.git",
+  confirmed_by: "act-1",
+  confirmed_at: 1,
+  ...over,
+});
+
+describe("项目页生命周期闭环（#84）", () => {
+  it("默认关闭「显示已归档」时：项目/仓库/绑定/Bot/材料列表方法都不带第二个参数", async () => {
+    const listProjects = vi.fn(async () => ({ projects: [project()], workspaceId: "ws-1" }));
+    const listRepositories = vi.fn(async () => [repository()]);
+    const listBindings = vi.fn(async () => [binding()]);
+    const listBots = vi.fn(async () => [bot()]);
+    const listMaterials = vi.fn(async () => [material()]);
+    const client = makeClient({
+      listProjects,
+      listRepositories,
+      listBindings,
+      listBots,
+      listMaterials,
+      removeProject: vi.fn(),
+      updateRepository: vi.fn(),
+      removeRepository: vi.fn(),
+      updateBindingPath: vi.fn(),
+      removeBinding: vi.fn(),
+      archiveBot: vi.fn(),
+      updateMaterial: vi.fn(),
+      archiveMaterial: vi.fn(),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    expect(callsOf(listProjects)[0]).toEqual([]);
+
+    await openFirstProject();
+    await waitFor(() => expect(callsOf(listRepositories).length).toBeGreaterThan(0));
+    for (const call of callsOf(listRepositories)) expect(call).toEqual(["proj-1"]);
+    for (const call of callsOf(listBindings)) expect(call).toEqual(["proj-1"]);
+    for (const call of callsOf(listBots)) expect(call).toEqual(["proj-1"]);
+    for (const call of callsOf(listMaterials)) expect(call).toEqual(["proj-1"]);
+  });
+
+  it("左栏「显示已归档」开启后调 listProjects(true) 并列出归档项目，再关回不带参", async () => {
+    const listProjects = vi.fn(async (includeArchived?: boolean) => ({
+      projects: includeArchived
+        ? [
+            project(),
+            project({ id: "proj-2", name: "结算网关", revision: 1 }),
+            project({ id: "proj-3", name: "归档项目", revision: 1, archived_at: 3 }),
+          ]
+        : [project(), project({ id: "proj-2", name: "结算网关", revision: 1 })],
+      workspaceId: "ws-1",
+    }));
+    const client = makeClient({ listProjects, removeProject: vi.fn() });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    expect(listProjects).toHaveBeenCalledWith();
+
+    fireEvent.click(screen.getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listProjects).toHaveBeenCalledWith(true));
+    const list = screen.getByLabelText("项目列表");
+    await waitFor(() => expect(within(list).getByText("归档项目")).toBeTruthy());
+    expect(within(list).getByText("已归档")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listProjects).toHaveBeenLastCalledWith());
+    await waitFor(() => expect(within(list).queryByText("归档项目")).toBeNull());
+  });
+
+  it("移除项目走确认弹窗：被服务端直接删除后选中移到剩余首个项目，并通知外壳刷新", async () => {
+    const remaining = project({ id: "proj-2", name: "结算网关", revision: 1 });
+    let removed = false;
+    const listProjects = vi.fn(async () => ({
+      projects: removed ? [remaining] : [project(), remaining],
+      workspaceId: "ws-1",
+    }));
+    const removeProject = vi.fn(async () => {
+      removed = true;
+      return { mode: "deleted" as const, project_id: "proj-1" };
+    });
+    const onProjectsChanged = vi.fn();
+    const onSelectProject = vi.fn();
+    const client = makeClient({ listProjects, removeProject });
+    render(
+      <ProjectsPage
+        client={client}
+        onProjectsChanged={onProjectsChanged}
+        onSelectProject={onSelectProject}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+
+    fireEvent.click(screen.getAllByRole("button", { name: "查看项目" })[0]!);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "移除项目" }));
+    const dialog = screen.getByRole("dialog", { name: "移除项目" });
+    expect(dialog.textContent).toContain("无任务与历史记录的空项目将直接删除");
+    expect(dialog.textContent).toContain("已有任务、Bot 或材料的项目将转为归档收起");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+
+    await waitFor(() => expect(removeProject).toHaveBeenCalledWith("proj-1", 4));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "结算网关" })).toBeTruthy());
+    await waitFor(() => expect(onProjectsChanged).toHaveBeenCalled());
+    expect(onSelectProject).toHaveBeenLastCalledWith("proj-2");
+  });
+
+  it("已归档项目：详情头部显示已归档徽标与恢复项目按钮，恢复时带上页面读到的修订", async () => {
+    const archived = project({ archived_at: 11 });
+    const listProjects = vi.fn(async () => ({ projects: [archived], workspaceId: "ws-1" }));
+    const restoreProject = vi.fn(async (_id: string, revision: number) =>
+      project({ revision: revision + 1, archived_at: null }),
+    );
+    const onProjectsChanged = vi.fn();
+    const client = makeClient({ listProjects, restoreProject });
+    render(<ProjectsPage client={client} onProjectsChanged={onProjectsChanged} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+
+    fireEvent.click(screen.getAllByRole("button", { name: "查看项目" })[0]!);
+    await waitFor(() => expect(screen.getByRole("button", { name: "恢复项目" })).toBeTruthy());
+    const header = screen.getByRole("heading", { name: "控制面" }).closest(".panel__head") as HTMLElement;
+    expect(within(header).getByText("已归档")).toBeTruthy();
+    expect(within(header).queryByRole("button", { name: "移除项目" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "恢复项目" }));
+    await waitFor(() => expect(restoreProject).toHaveBeenCalledWith("proj-1", 4));
+    await waitFor(() => expect(onProjectsChanged).toHaveBeenCalled());
+    await waitFor(() => expect(listProjects).toHaveBeenCalledTimes(2));
+  });
+
+  it("编辑逻辑仓库：预填标识与默认基线、脏表单守卫，保存时带修订且可清空默认基线", async () => {
+    const updateRepository = vi.fn(async () => repository({ logical_key: "luwu-core-next" }));
+    const client = makeClient({ updateRepository });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    const section = await screen.findByLabelText("逻辑仓库");
+
+    fireEvent.click(within(section).getByRole("button", { name: "编辑仓库" }));
+    let dialog = screen.getByRole("dialog", { name: "编辑逻辑仓库" });
+    expect((within(dialog).getByLabelText("逻辑仓库标识") as HTMLInputElement).value).toBe("luwu-core");
+    expect((within(dialog).getByLabelText("默认基线") as HTMLInputElement).value).toBe(
+      "0123456789abcdef0123456789abcdef01234567",
+    );
+
+    // 改了标识没保存：Escape 先弹确认条，放弃后不提交、不残留下次草稿。
+    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
+      target: { value: "luwu-core-next" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "编辑逻辑仓库" })).toBeNull();
+    expect(updateRepository).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "编辑仓库" }));
+    dialog = screen.getByRole("dialog", { name: "编辑逻辑仓库" });
+    expect((within(dialog).getByLabelText("逻辑仓库标识") as HTMLInputElement).value).toBe("luwu-core");
+    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
+      target: { value: " luwu-core-next " },
+    });
+    fireEvent.change(within(dialog).getByLabelText("默认基线"), { target: { value: "" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() =>
+      expect(updateRepository).toHaveBeenCalledWith(
+        "proj-1",
+        "repo-1",
+        { logical_key: "luwu-core-next", default_baseline: "" },
+        1,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑逻辑仓库" })).toBeNull());
+    await waitFor(() => expect(client.listRepositories).toHaveBeenCalledTimes(2));
+  });
+
+  it("逻辑仓库：移除（带确认与修订）、显示已归档才传 true、已归档行只给恢复仓库", async () => {
+    const archivedRepo = repository({
+      id: "repo-arch",
+      logical_key: "legacy-core",
+      revision: 3,
+      archived_at: 7,
+    });
+    const listRepositories = vi.fn(async (_projectId: string, includeArchived?: boolean) =>
+      includeArchived ? [repository(), archivedRepo] : [repository()],
+    );
+    const removeRepository = vi.fn(async () => ({
+      mode: "archived" as const,
+      repository_id: "repo-1",
+    }));
+    const restoreRepository = vi.fn(async () => repository({ archived_at: null }));
+    const client = makeClient({ listRepositories, removeRepository, restoreRepository });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    const section = await screen.findByLabelText("逻辑仓库");
+
+    expect(callsOf(listRepositories).every((call) => call.length === 1)).toBe(true);
+    expect(within(section).queryByText("legacy-core")).toBeNull();
+
+    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listRepositories).toHaveBeenCalledWith("proj-1", true));
+    await waitFor(() => expect(within(section).getByText("legacy-core")).toBeTruthy());
+    const archivedRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("legacy-core"))!;
+    expect(within(archivedRow).getByText("已归档")).toBeTruthy();
+    expect(within(archivedRow).queryByRole("button", { name: "移除仓库" })).toBeNull();
+    expect(within(archivedRow).queryByRole("button", { name: "编辑仓库" })).toBeNull();
+    expect(within(archivedRow).queryByRole("button", { name: "添加远程来源" })).toBeNull();
+
+    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复仓库" }));
+    await waitFor(() => expect(restoreRepository).toHaveBeenCalledWith("proj-1", "repo-arch", 3));
+
+    const activeRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("luwu-core"))!;
+    fireEvent.click(within(activeRow).getByRole("button", { name: "移除仓库" }));
+    const dialog = screen.getByRole("dialog", { name: "移除逻辑仓库" });
+    expect(dialog.textContent).toContain("直接删除");
+    expect(dialog.textContent).toContain("归档");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+    await waitFor(() => expect(removeRepository).toHaveBeenCalledWith("proj-1", "repo-1", 1));
+  });
+
+  it("仓库行可移除单条远程来源（带确认），成功后刷新仓库列表", async () => {
+    const listRepositories = vi.fn(async () => [repository({ aliases: [repoAlias()] })]);
+    const deleteRepositoryAlias = vi.fn(async () => ({ deleted: true, alias_id: "alias-1" }));
+    const client = makeClient({ listRepositories, deleteRepositoryAlias });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    const section = await screen.findByLabelText("逻辑仓库");
+    await waitFor(() => expect(within(section).getByText("git@github.com:org/luwu.git")).toBeTruthy());
+
+    fireEvent.click(
+      within(section).getByRole("button", { name: "移除远程来源 git@github.com:org/luwu.git" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "移除远程来源" });
+    expect(dialog.textContent).toContain("git@github.com:org/luwu.git");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+
+    await waitFor(() =>
+      expect(deleteRepositoryAlias).toHaveBeenCalledWith("proj-1", "repo-1", "alias-1"),
+    );
+    await waitFor(() => expect(listRepositories).toHaveBeenCalledTimes(2));
+  });
+
+  it("仓库绑定：修改目录带脏守卫并带上修订，解除绑定与恢复、显示已归档", async () => {
+    const archivedBinding = binding({
+      id: "bind-arch",
+      canonical_path: "/srv/luwu/old",
+      state: "confirmed",
+      revision: 6,
+      archived_at: 9,
+    });
+    const listBindings = vi.fn(async (_projectId: string, includeArchived?: boolean) =>
+      includeArchived ? [binding(), archivedBinding] : [binding()],
+    );
+    const updateBindingPath = vi.fn(async () => binding({ state: "pending", revision: 3 }));
+    const removeBinding = vi.fn(async () => ({ mode: "archived" as const, binding_id: "bind-1" }));
+    const restoreBinding = vi.fn(async () => binding({ archived_at: null }));
+    const client = makeClient({ listBindings, updateBindingPath, removeBinding, restoreBinding });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+    const section = await screen.findByLabelText("仓库绑定");
+
+    // 未改动直接 Esc 关闭，不发请求。
+    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
+    let dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
+    expect(dialog.textContent).toContain("待确认");
+    expect(dialog.textContent).toContain("预检");
+    expect((within(dialog).getByLabelText("新的绑定目录") as HTMLInputElement).value).toBe(
+      "/srv/luwu/core",
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull();
+    expect(updateBindingPath).not.toHaveBeenCalled();
+
+    // 改了目录未保存：Esc 先弹确认条，放弃后丢弃草稿。
+    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
+    dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
+    fireEvent.change(within(dialog).getByLabelText("新的绑定目录"), {
+      target: { value: "/srv/luwu/core-v2" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull();
+
+    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
+    dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
+    fireEvent.change(within(dialog).getByLabelText("新的绑定目录"), {
+      target: { value: " /srv/luwu/core-v2 " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存新目录" }));
+    await waitFor(() =>
+      expect(updateBindingPath).toHaveBeenCalledWith("bind-1", "/srv/luwu/core-v2", 2),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull());
+
+    fireEvent.click(within(section).getByRole("button", { name: "解除绑定" }));
+    const removeDialog = screen.getByRole("dialog", { name: "解除仓库绑定" });
+    expect(removeDialog.textContent).toContain("未被分工引用的绑定将直接删除");
+    expect(removeDialog.textContent).toContain("不会删除节点磁盘上的代码目录");
+    fireEvent.click(within(removeDialog).getByRole("button", { name: "确认解除" }));
+    await waitFor(() => expect(removeBinding).toHaveBeenCalledWith("bind-1", 2));
+
+    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listBindings).toHaveBeenCalledWith("proj-1", true));
+    await waitFor(() => expect(within(section).getByText("/srv/luwu/old")).toBeTruthy());
+    const archivedRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("/srv/luwu/old"))!;
+    expect(within(archivedRow).getByText("已归档")).toBeTruthy();
+    expect(within(archivedRow).queryByRole("button", { name: "确认绑定" })).toBeNull();
+    expect(within(archivedRow).queryByRole("button", { name: "解除绑定" })).toBeNull();
+    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复绑定" }));
+    await waitFor(() => expect(restoreBinding).toHaveBeenCalledWith("bind-arch", 6));
+  });
+
+  it("Bot：改名只发 name 并带修订、归档与恢复、显示已归档才传 true", async () => {
+    const archivedBot = bot({ id: "bot-arch", name: "旧 Bot", revision: 2, archived_at: 4 });
+    const listBots = vi.fn(async (_projectId: string, includeArchived?: boolean) =>
+      includeArchived ? [bot(), archivedBot] : [bot()],
+    );
+    const updateBot = vi.fn(async (_id: string, input: { name?: string }) =>
+      bot({ name: input.name ?? "实现 Bot" }),
+    );
+    const archiveBot = vi.fn(async () => bot({ archived_at: 6 }));
+    const restoreBot = vi.fn(async () => bot({ archived_at: null }));
+    const client = makeClient({ listBots, updateBot, archiveBot, restoreBot });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    const section = await screen.findByLabelText("Bot 成员");
+    await waitFor(() => expect(within(section).getByText("实现 Bot")).toBeTruthy());
+
+    fireEvent.click(within(section).getByRole("button", { name: "改名" }));
+    let dialog = screen.getByRole("dialog", { name: "修改 Bot 名字" });
+    expect((within(dialog).getByLabelText("新的 Bot 名字") as HTMLInputElement).value).toBe(
+      "实现 Bot",
+    );
+    fireEvent.change(within(dialog).getByLabelText("新的 Bot 名字"), {
+      target: { value: "实现 Bot 二号" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "修改 Bot 名字" })).toBeNull();
+    expect(updateBot).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "改名" }));
+    dialog = screen.getByRole("dialog", { name: "修改 Bot 名字" });
+    fireEvent.change(within(dialog).getByLabelText("新的 Bot 名字"), {
+      target: { value: " 实现 Bot 二号 " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存名字" }));
+    await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { name: "实现 Bot 二号" }, 5));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改 Bot 名字" })).toBeNull());
+
+    fireEvent.click(within(section).getByRole("button", { name: "归档 Bot" }));
+    const archiveDialog = screen.getByRole("dialog", { name: "归档 Bot" });
+    fireEvent.click(within(archiveDialog).getByRole("button", { name: "确认归档" }));
+    await waitFor(() => expect(archiveBot).toHaveBeenCalledWith("bot-1", 5));
+
+    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listBots).toHaveBeenCalledWith("proj-1", true));
+    await waitFor(() => expect(within(section).getByText("旧 Bot")).toBeTruthy());
+    const archivedRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("旧 Bot"))!;
+    expect(within(archivedRow).getByText("已归档")).toBeTruthy();
+    expect(within(archivedRow).queryByRole("button", { name: "新增版本" })).toBeNull();
+    expect(within(archivedRow).queryByRole("button", { name: "归档 Bot" })).toBeNull();
+    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复 Bot" }));
+    await waitFor(() => expect(restoreBot).toHaveBeenCalledWith("bot-arch", 2));
+  });
+
+  it("项目材料：编辑名称与来源引用、归档与恢复、显示已归档才传 true", async () => {
+    const archivedMaterial = material({ id: "mat-arch", name: "旧材料", archived_at: 8 });
+    const listMaterials = vi.fn(async (_projectId: string, includeArchived?: boolean) =>
+      includeArchived ? [material(), archivedMaterial] : [material()],
+    );
+    const updateMaterial = vi.fn(async (_id: string, input: { name: string; source_ref?: string }) =>
+      material({ name: input.name, source_ref: input.source_ref }),
+    );
+    const archiveMaterial = vi.fn(async () => material({ archived_at: 12 }));
+    const restoreMaterial = vi.fn(async () => material({ archived_at: null }));
+    const client = makeClient({ listMaterials, updateMaterial, archiveMaterial, restoreMaterial });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(await screen.findByRole("button", { name: /项目材料/ }));
+    const section = await screen.findByLabelText("项目材料");
+    await waitFor(() => expect(within(section).getByText("接口约定")).toBeTruthy());
+
+    fireEvent.click(within(section).getByRole("button", { name: "编辑材料" }));
+    let dialog = screen.getByRole("dialog", { name: "编辑材料信息" });
+    expect((within(dialog).getByLabelText("材料名称") as HTMLInputElement).value).toBe("接口约定");
+    expect((within(dialog).getByLabelText("来源引用") as HTMLInputElement).value).toBe(
+      "docs/contract.md",
+    );
+    fireEvent.change(within(dialog).getByLabelText("材料名称"), {
+      target: { value: "接口约定 v2" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "编辑材料信息" })).toBeNull();
+    expect(updateMaterial).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "编辑材料" }));
+    dialog = screen.getByRole("dialog", { name: "编辑材料信息" });
+    fireEvent.change(within(dialog).getByLabelText("材料名称"), { target: { value: " 接口约定 v2 " } });
+    fireEvent.change(within(dialog).getByLabelText("来源引用"), { target: { value: " docs/v2.md " } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
+    await waitFor(() =>
+      expect(updateMaterial).toHaveBeenCalledWith("mat-1", {
+        name: "接口约定 v2",
+        source_ref: "docs/v2.md",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑材料信息" })).toBeNull());
+
+    fireEvent.click(within(section).getByRole("button", { name: "归档材料" }));
+    const archiveDialog = screen.getByRole("dialog", { name: "归档材料" });
+    fireEvent.click(within(archiveDialog).getByRole("button", { name: "确认归档" }));
+    await waitFor(() => expect(archiveMaterial).toHaveBeenCalledWith("mat-1"));
+
+    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listMaterials).toHaveBeenCalledWith("proj-1", true));
+    await waitFor(() => expect(within(section).getByText("旧材料")).toBeTruthy());
+    const archivedRow = within(section)
+      .getAllByRole("listitem")
+      .find((li) => within(li).queryByText("旧材料"))!;
+    expect(within(archivedRow).getByText("已归档")).toBeTruthy();
+    expect(within(archivedRow).queryByRole("button", { name: "追加新版本" })).toBeNull();
+    expect(within(archivedRow).queryByRole("button", { name: "归档材料" })).toBeNull();
+    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复材料" }));
+    await waitFor(() => expect(restoreMaterial).toHaveBeenCalledWith("mat-arch"));
+  });
+
+  it("速览抽屉：归档的逻辑仓库额外显示「归档状态：已归档」一行", async () => {
+    const listRepositories = vi.fn(async () => [repository({ archived_at: 5 })]);
+    const client = makeClient({ listRepositories });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
+    const section = await screen.findByLabelText("仓库绑定");
+    const chip = within(section)
+      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
+      .find((button) => button.className.includes("entity-chip"))!;
+    fireEvent.click(chip);
+    const drawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    await waitFor(() => expect(within(drawer).getByText("归档状态")).toBeTruthy());
+    expect(within(drawer).getByText("已归档")).toBeTruthy();
   });
 });
