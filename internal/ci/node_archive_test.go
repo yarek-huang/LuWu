@@ -185,8 +185,8 @@ func TestNodeArchiveIsDocumented(t *testing.T) {
 
 	install := readFile(t, "docs", "installation", "README.md")
 	mustContain(t, "docs/installation/README.md", install,
-		"luwu-node-0.2.3-linux-amd64.tar.gz",
-		"luwu-node-0.2.3-linux-arm64.tar.gz",
+		"luwu-node-0.2.4-linux-amd64.tar.gz",
+		"luwu-node-0.2.4-linux-arm64.tar.gz",
 		"managed-nodes.md",
 	)
 

@@ -35,7 +35,7 @@
 节点工具直接用同版本发布产物里的独立归档，不用自己装 Go：`luwu-node-<版本>-linux-amd64.tar.gz` 与 `luwu-node-<版本>-linux-arm64.tar.gz` 各对应一个节点架构。归档里只有两件平铺的文件：可执行的 `luwu-node` 与 `LICENSE`。在空目录里解开，把 `luwu-node` 放进对应架构的 `packages/` 目录，再写入它的摘要。
 
 ```sh
-ver=0.2.3
+ver=0.2.4
 arch=amd64                      # arm64 节点换成 arm64，目录名与归档名同时换
 tar -tzf "luwu-node-$ver-linux-$arch.tar.gz"   # 先看一眼成员，应当只有 luwu-node 与 LICENSE
 mkdir -p unpack && tar -xzf "luwu-node-$ver-linux-$arch.tar.gz" -C unpack
@@ -69,6 +69,8 @@ sha256sum "$pkg/luwu-node" | cut -d ' ' -f 1 > "$pkg/luwu-node.sha256"
 | 私有 SSH | 将带外确认的 Git 服务器主机公钥按 OpenSSH 格式放入 `DIR/git_known_hosts`，指定只读部署密钥的文件名或 `agent` |
 | 受信任内网 HTTP（需启动白名单） | 启动服务时用 `--git-http-allow-host host:port` 精确放行（可重复；不支持通配符、子域或 `:80`/`:8080` 互配）。匿名拉取可留空凭据引用；需要认证时同样用 `DIR/tokens/<name>`（`0600`，两行格式）。凭据与代码会明文传输，仅限受信任内网 |
 | 离线仓库 | 管理员预置在 `DIR/sources/` 下，填写实际仓库绝对路径，凭据引用留空 |
+
+`v0.2.4` 起不必手工改托管目录：节点页的「钥匙与主机信任」、项目页分发抽屉里的「管理钥匙与主机信任」打开同一个管理抽屉，可集中生成 / 删除受管 SSH 钥匙、保存 / 撤销 HTTPS 令牌、扫描并把确认过的 Git 主机公钥加入信任，或把已信任的主机公钥移除。私钥与令牌正文永不回显；删除钥匙或撤销令牌后，引用它的分发与节点连接会在下一次使用时立即失败。
 
 `DIR/git_ca_bundle.pem` 是可选的 HTTPS 自定义 CA 包。文件不存在时 git 沿用系统信任库；文件存在时必须能解析为托管目录内的普通文件，且一旦存在就**替换** git 的系统信任库（不是追加），所以请放入「系统根证书 + 企业根证书」的完整链。断开的软链、指向托管目录之外的软链或非普通文件都会让 HTTPS 来源直接失败，不会静默回退到系统 CA。
 
