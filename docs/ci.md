@@ -262,7 +262,7 @@ LuWu-<版本>-<平台>-<架构>.${ext}
   本次版本。三个都用 `docker build --label` 写在命令行上，不依赖 Dockerfile 里的 ARG。
   真实版本同时用 `--build-arg LUWU_VERSION=<版本>` 传进 Dockerfile（#41 的约定，参数名写在
   `docker-manifest.mjs` 一处），所以镜像自己声明的 version 与命令行上的 `--label` 是同一个值，
-  不靠 Dockerfile 里的默认值（`ARG LUWU_VERSION`，当前是 `0.2.4`）。本仓库是 SHA-256 对象格式，`github.sha` 与
+  不靠 Dockerfile 里的默认值（`ARG LUWU_VERSION`，当前是 `0.2.5`）。本仓库是 SHA-256 对象格式，`github.sha` 与
   `repos/<repo>/commits/v<版本>` 给出的提交号都是 64 位，`assertRevision` 认 40 位与 64 位两种。
 - **只 inspect / save，绝不运行**：`docker image inspect` 核对架构、非 root `10001`、
   健康检查（`Healthcheck.Test` 不是 `NONE`）、OCI 标注与入口，然后 `docker save | gzip`。
