@@ -202,11 +202,12 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7777:127.0.0.1:7777 your-user@yo
 docker load -i luwu-0.2.5-docker-amd64.tar.gz     # 新版本归档
 docker compose stop luwu                          # 停机
 # 备份与校验见第 9 节；这一步不要省
-echo 'LUWU_IMAGE=luwu:0.2.5-amd64' > .env
+sed -i 's/^LUWU_IMAGE=.*/LUWU_IMAGE=luwu:0.2.5-amd64/' .env   # 只换这一行，不动 .env 里的其他设置
 docker compose up -d
 docker compose ps                                 # 应为 healthy
 ```
 
+- `.env` 里还没有 `LUWU_IMAGE` 这一行时，用第 4 节那条 `grep … || printf … >> .env` 追加；**不要用 `echo … > .env` 覆盖**，那会把 `.env` 里已有的其他设置一起抹掉。
 - 回退：把 `.env` 里的标签换回旧版本再 `up -d`。数据库迁移**只向前**，回退前请用第 9 节从旧版本做的那份备份恢复到新目录核对。
 - 换版本、重启不会把已登录的浏览器踢掉：会话密钥保存在 `./data/session.key`（0600），普通重启复用它。每次启动仍会作废未用的旧引导凭据并发一张新的；需要让所有会话立即失效时用第 5 节的 `docker compose exec luwu luwu session revoke-all`。
 - 不要为了「不中断」而同时起两个容器指向同一个 `./data`：数据目录锁会拒绝第二个实例（「数据目录已被另一个控制服务实例占用」）。
