@@ -750,3 +750,111 @@ describe("节点页生命周期操作闭环（#83）", () => {
     expect(screen.queryByRole("button", { name: "恢复节点" })).toBeNull();
   });
 });
+
+describe("节点页：多 CLI 探测展示（#97）", () => {
+  it("claude / pi 工具与 claude-auth / pi-auth 认证检查按工具数组呈现：可读名称、版本、可用状态与认证状态", async () => {
+    const client = makeClient({
+      listNodeCapabilities: vi.fn(async () => [
+        capability({
+          tools: [
+            { name: "codex", version: "0.42.0", available: true },
+            { name: "claude", version: "2.0.1", available: true },
+            { name: "pi", version: "", available: false, detail: "path=none source=none" },
+          ],
+          auth: [
+            { name: "codex-login", present: true, detail: "status=logged-in" },
+            { name: "codex-auth", present: true },
+            { name: "claude-auth", present: true, detail: "mode=0600" },
+            { name: "pi-auth", present: false, detail: "missing" },
+          ],
+        }),
+      ]),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    fireEvent.click(screen.getByRole("button", { name: /能力快照记录/ }));
+
+    const list = await screen.findByLabelText("CLI 探测");
+    const rowOf = (label: string) => {
+      const row = within(list).getByText(label).closest("li");
+      if (!row) throw new Error(`缺少 CLI 行：${label}`);
+      return row;
+    };
+
+    const claudeRow = rowOf("Claude Code（claude）");
+    expect(claudeRow.textContent).toContain("可用");
+    expect(claudeRow.textContent).toContain("版本 2.0.1");
+    expect(claudeRow.textContent).toContain("claude 凭据文件：已找到凭据");
+    expect(claudeRow.textContent).toContain("mode=0600");
+
+    const codexRow = rowOf("Codex（codex）");
+    expect(codexRow.textContent).toContain("版本 0.42.0");
+    expect(codexRow.textContent).toContain("codex 登录状态：已登录");
+    expect(codexRow.textContent).toContain("codex 凭据文件：已找到凭据");
+
+    const piRow = rowOf("Pi（pi）");
+    expect(piRow.textContent).toContain("不可用");
+    expect(piRow.textContent).toContain("版本 未报告");
+    expect(piRow.textContent).toContain("pi 凭据文件：未找到凭据");
+
+    // 原有的「工具」汇总行保持原格式，不给老用例添乱。
+    const section = screen.getByLabelText("能力快照记录");
+    expect(section.textContent).toContain("claude 2.0.1：可用");
+    expect(section.textContent).toContain("pi：不可用");
+  });
+
+  it("观测检查结果里也展示 CLI 探测：claude 可用、pi 不可用", async () => {
+    const client = makeClient({
+      nodeCheck: vi.fn(async () => ({
+        check: capability({
+          tools: [
+            { name: "claude", version: "2.0.1", available: true },
+            { name: "pi", version: "0.9.0", available: false },
+          ],
+          auth: [{ name: "claude-auth", present: true }],
+        }),
+        trusted: true,
+        identity_state: "confirmed",
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    fireEvent.click(screen.getByRole("button", { name: "发起检查" }));
+
+    const result = await screen.findByLabelText("检查结果");
+    const list = within(result).getByLabelText("CLI 探测");
+    expect(list.textContent).toContain("Claude Code（claude）");
+    expect(list.textContent).toContain("版本 2.0.1");
+    expect(list.textContent).toContain("可用");
+    expect(list.textContent).toContain("claude 凭据文件：已找到凭据");
+    expect(list.textContent).toContain("Pi（pi）");
+    expect(list.textContent).toContain("不可用");
+    expect(list.textContent).toContain("认证：未报告");
+    // 服务端没报 codex 的工具与认证，就不显示 codex 这一行。
+    expect(within(list).queryByText("Codex（codex）")).toBeNull();
+  });
+
+  it("老服务端只报 tools 不带 auth 时：只列出返回的 CLI，认证写「未报告」，不出现认证检查汇总行", async () => {
+    const client = makeClient({
+      nodeCheck: vi.fn(async () => ({
+        check: capability({ tools: [{ name: "claude", version: "2.0.1", available: true }] }),
+        trusted: true,
+        identity_state: "confirmed",
+      })),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    await openFirstNode();
+    fireEvent.click(screen.getByRole("button", { name: "发起检查" }));
+
+    const result = await screen.findByLabelText("检查结果");
+    const list = within(result).getByLabelText("CLI 探测");
+    expect(within(list).getByText("Claude Code（claude）")).toBeTruthy();
+    expect(list.textContent).toContain("版本 2.0.1");
+    expect(list.textContent).toContain("认证：未报告");
+    expect(within(list).queryByText("Pi（pi）")).toBeNull();
+    expect(within(result).queryByText("认证检查")).toBeNull();
+  });
+});

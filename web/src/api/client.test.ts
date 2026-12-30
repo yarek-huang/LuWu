@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { LuWuClient } from "./client";
+import { ApiFailure, LuWuClient } from "./client";
 
 // 这一组用例只验证客户端外壳的安全边界：写动作一定带 CSRF 与幂等键，修订只在
 // 调用方给出时才发 If-Match（没有修订的写就是盲写，服务端会拒），并且不改写
@@ -531,3 +531,287 @@ describe("#65 闲置后端接口补齐：路径、动词、If-Match 与响应解
     expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
   });
 });
+
+describe("#97 v0.2.5 运行控制与受管包接口：路径、动词、头、正文与响应解析", () => {
+  const stopResult = {
+    run_id: "run-1",
+    stop_intent_id: "si-1",
+    action: "terminate",
+    state: "requested",
+    released: false,
+    detail: "已记录停止意图，等待远端确认",
+  };
+
+  it("stopRun 走 POST /runs/{id}/stop，带 If-Match、CSRF 与幂等键，正文只含 action 与 reason", async () => {
+    const { client, calls } = clientWith(stopResult);
+
+    const got = await client.stopRun("run-1", { action: "terminate", reason: "用户确认终止", revision: 7 });
+
+    expect(got).toEqual(stopResult);
+    expect(calls[0]?.url).toBe("/api/v1/runs/run-1/stop");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["If-Match"]).toBe("7");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ action: "terminate", reason: "用户确认终止" });
+  });
+
+  it("stopRun 不带 revision 时不发 If-Match（不冒充带修订的写），仍带幂等键；interrupt 原样发送", async () => {
+    const { client, calls } = clientWith({ ...stopResult, action: "interrupt", state: "confirmed", released: true });
+    const got = await client.stopRun("run/2", { action: "interrupt", reason: "只中断输入" });
+
+    expect(got.state).toBe("confirmed");
+    expect(got.released).toBe(true);
+    expect(calls[0]?.url).toBe("/api/v1/runs/run%2F2/stop");
+    expect(calls[0]?.init.headers["If-Match"]).toBeUndefined();
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ action: "interrupt", reason: "只中断输入" });
+  });
+
+  it("stopRun 把 409 冲突按 ApiFailure 原样抛出，带上服务端错误码与说明", async () => {
+    const calls: Call[] = [];
+    const client = new LuWuClient({
+      fetchImpl: rejectingFetch(
+        409,
+        { code: "RUN_STATE_CONFLICT", message: "执行已隔离，不能再发停止请求", retryable: false },
+        calls,
+      ),
+    });
+    client.setCSRF("csrf-1");
+
+    const failure = await client.stopRun("run-1", { action: "terminate", reason: "重试", revision: 3 }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+
+    expect(failure).toBeInstanceOf(ApiFailure);
+    expect((failure as ApiFailure).status).toBe(409);
+    expect((failure as ApiFailure).error.code).toBe("RUN_STATE_CONFLICT");
+    expect((failure as ApiFailure).error.retryable).toBe(false);
+    expect((failure as ApiFailure).message).toBe("执行已隔离，不能再发停止请求");
+    expect(calls[0]?.init.headers["If-Match"]).toBe("3");
+  });
+
+  it("inspectRunWorktree 走 POST /runs/{id}/worktree-inspect，无请求体字段，原样返回工作树现场", async () => {
+    const inspect = {
+      run_id: "run-1",
+      worktree: {
+        canonical_path: "/srv/luwu/repo",
+        branch: "luwu/run-1",
+        head_oid: "a".repeat(40),
+        head_algorithm: "sha1",
+        head_subject: "初始提交",
+        dirty: false,
+        entries: [],
+        checked: true,
+        observed_at: 1700000000000,
+        state: "present",
+        cleaned_at: 0,
+        cleaned: false,
+      },
+    };
+    const { client, calls } = clientWith(inspect);
+
+    const got = await client.inspectRunWorktree("run-1");
+
+    expect(got).toEqual(inspect);
+    expect(calls[0]?.url).toBe("/api/v1/runs/run-1/worktree-inspect");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["If-Match"]).toBeUndefined();
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({});
+  });
+
+  it("cleanupRunWorktree 走 POST /runs/{id}/worktree-cleanup，带 If-Match 与幂等键，正文只含 reason", async () => {
+    const cleaned = {
+      run_id: "run-1",
+      cleaned: true,
+      canonical_path: "/srv/luwu/repo",
+      branch: "luwu/run-1",
+      head_oid: "b".repeat(40),
+      branch_deleted: true,
+    };
+    const { client, calls } = clientWith(cleaned);
+
+    const got = await client.cleanupRunWorktree("run-1", { reason: "现场已核对", revision: 4 });
+
+    expect(got).toEqual(cleaned);
+    expect(calls[0]?.url).toBe("/api/v1/runs/run-1/worktree-cleanup");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["If-Match"]).toBe("4");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({ reason: "现场已核对" });
+  });
+
+  it("fetchManagedPackage 走 POST /managed-nodes/packages/fetch，带幂等键，正文五个字段一字不差", async () => {
+    const fetched = {
+      package: {
+        name: "hc",
+        os: "linux",
+        arch: "amd64",
+        version: "0.1.23",
+        sha256: "c".repeat(64),
+        path: "/managed/packages/linux-amd64/hc",
+        size: 1024,
+        available: true,
+        source: "remote",
+        source_url: "https://example.test/hc-linux-amd64",
+        fetched_at: 1700000001000,
+      },
+      source_url: "https://example.test/hc-linux-amd64",
+      fetched_at: 1700000001000,
+      reused: false,
+    };
+    const { client, calls } = clientWith(fetched);
+    const input = {
+      name: "hc",
+      arch: "amd64",
+      version: "0.1.23",
+      url: "https://example.test/hc-linux-amd64",
+      sha256: "c".repeat(64),
+    };
+
+    const got = await client.fetchManagedPackage(input);
+
+    expect(got).toEqual(fetched);
+    expect(calls[0]?.url).toBe("/api/v1/managed-nodes/packages/fetch");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["If-Match"]).toBeUndefined();
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual(input);
+  });
+
+  it("fetchManagedPackage 解包 reused 提示与可选字段，并把 422/502 错误原样抛出", async () => {
+    const { client } = clientWith({
+      package: { name: "git", arch: "arm64", version: "2.45.0", available: true },
+      source_url: "https://example.test/git-arm64",
+      fetched_at: 1700000002000,
+      reused: true,
+    });
+    const got = await client.fetchManagedPackage({
+      name: "git",
+      arch: "arm64",
+      version: "2.45.0",
+      url: "https://example.test/git-arm64",
+      sha256: "d".repeat(64),
+    });
+    expect(got.reused).toBe(true);
+    expect(got.package.name).toBe("git");
+    expect(got.fetched_at).toBe(1700000002000);
+
+    const calls: Call[] = [];
+    const failing = new LuWuClient({
+      fetchImpl: rejectingFetch(
+        422,
+        { code: "INVALID_PACKAGE_URL", message: "URL 必须是 https:// 且不含账号信息", retryable: false },
+        calls,
+      ),
+    });
+    const failure = await failing
+      .fetchManagedPackage({ name: "hc", arch: "amd64", version: "0.1.23", url: "http://x", sha256: "e".repeat(64) })
+      .then(() => null, (err: unknown) => err);
+    expect(failure).toBeInstanceOf(ApiFailure);
+    expect((failure as ApiFailure).status).toBe(422);
+    expect((failure as ApiFailure).error.code).toBe("INVALID_PACKAGE_URL");
+  });
+
+  it("getManagedNodes 同时给出包名清单与完整目录项（来源、URL、抓取时间与可用性）", async () => {
+    const packageRow = (over: Record<string, unknown>) => ({
+      name: "hc",
+      os: "linux",
+      arch: "amd64",
+      version: "0.1.23",
+      sha256: "f".repeat(64),
+      available: true,
+      ...over,
+    });
+    const { client } = clientWith({
+      enabled: true,
+      profiles: [],
+      jobs: [],
+      packages: [
+        packageRow({ source: "remote", source_url: "https://example.test/hc-amd64", fetched_at: 1700000000000 }),
+        packageRow({ name: "git", arch: "amd64", available: false, detail: "预置包文件不存在" }),
+        "codex",
+      ],
+    });
+
+    const view = await client.getManagedNodes();
+
+    expect(view.packages).toEqual(["hc", "git", "codex"]);
+    expect(view.package_details).toHaveLength(3);
+    expect(view.package_details?.[0]).toMatchObject({
+      name: "hc",
+      arch: "amd64",
+      source: "remote",
+      source_url: "https://example.test/hc-amd64",
+      fetched_at: 1700000000000,
+      available: true,
+    });
+    expect(view.package_details?.[1]).toMatchObject({ name: "git", available: false, detail: "预置包文件不存在" });
+    expect(view.package_details?.[1]?.source).toBeUndefined();
+    // 旧替身给的裸字符串只保留名字，不编造来源或可用性。
+    expect(view.package_details?.[2]).toEqual({ name: "codex" });
+  });
+
+  it("acceptanceReview 原样带回可选 availability_checks，缺字段时不报错", async () => {
+    const base = {
+      review: {
+        task_id: "task-1",
+        task_revision: 3,
+        scope_revision: 1,
+        candidate_set_revision: 1,
+        items: [],
+        blockers: [],
+        acceptable: true,
+        stale_evidence_ids: [],
+        changed_inputs: [],
+        review_token: "tok-1",
+        sections: {},
+      },
+      review_token: "tok-1",
+      task_revision: 3,
+      task_state: "open",
+      snapshots: { count: 0, ids: [] },
+      decisions: [],
+    };
+    const checks = [
+      {
+        id: "chk-1",
+        delivery_id: "del-1",
+        target_node_id: "node-1",
+        commit_algorithm: "sha1",
+        commit_oid: "a".repeat(40),
+        method: "node_git_cat_file",
+        result: "available",
+        source: "node_observed",
+        checked_at: 1700000000000,
+        proves_availability: true,
+      },
+    ];
+    const withChecks = clientWith({ ...base, availability_checks: checks });
+    const got = await withChecks.client.acceptanceReview("task-1");
+    expect(got.availability_checks).toEqual(checks);
+    expect(withChecks.calls[0]?.url).toBe("/api/v1/tasks/task-1/acceptance-review");
+
+    const withoutChecks = clientWith(base);
+    const plain = await withoutChecks.client.acceptanceReview("task-1");
+    expect(plain.availability_checks).toBeUndefined();
+  });
+});
+
+/** rejectingFetch 模拟服务端错误信封：非 2xx 响应里带 error，客户端应抛出 ApiFailure。 */
+function rejectingFetch(
+  status: number,
+  error: { code: string; message: string; retryable: boolean },
+  calls: Call[],
+): typeof fetch {
+  return (async (url: string, init: RequestInit) => {
+    calls.push({ url: String(url), init: init as Call["init"] });
+    return {
+      ok: false,
+      status,
+      text: async () => JSON.stringify({ error, request_id: "req-err" }),
+    } as unknown as Response;
+  }) as unknown as typeof fetch;
+}
