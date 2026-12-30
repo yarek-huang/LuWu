@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -45,6 +46,8 @@ const (
 	AuditJobCancel    = "provision.job_cancel"
 	AuditJobRetry     = "provision.job_retry"
 	AuditJobRecovered = "provision.job_recovered"
+	// AuditPackageFetch records one managed package downloaded from a URL.
+	AuditPackageFetch = "provision.package_fetch"
 )
 
 // Business event kinds published on the event stream of the control service.
@@ -57,6 +60,9 @@ const (
 	EventJobUnknown    = "provision.job.unknown"
 	EventScanObserved  = "provision.scan.observed"
 	EventPackageIssues = "provision.packages.blocked"
+	// EventPackageFetched is published after a managed package was downloaded
+	// and staged from a URL.
+	EventPackageFetched = "provision.package.fetched"
 )
 
 // Options builds one provisioning service.
@@ -80,6 +86,12 @@ type Options struct {
 	// host:port entries already validated by ParseHTTPAllowHosts. Empty refuses
 	// every http:// source.
 	GitHTTPAllowHosts []string
+	// PackageHTTPClient is the HTTPS client managed packages are downloaded
+	// with. Left nil a client with a bounded timeout is built. The redirect
+	// guard (https only, no userinfo, at most five hops) is always applied on
+	// top of it, so a test may inject an httptest TLS server's client without
+	// weakening the guard.
+	PackageHTTPClient *http.Client
 	Now               func() time.Time
 	Logger            *slog.Logger
 }
@@ -98,6 +110,16 @@ type Service struct {
 	// gitHTTPAllowHosts is the plaintext HTTP allow list this service validates
 	// sources against; the default fetcher gets the same list.
 	gitHTTPAllowHosts []string
+
+	// packageHTTPClient is the HTTPS client package downloads use; nil builds
+	// a default one with a bounded timeout.
+	packageHTTPClient *http.Client
+	// packageMaxBytes is the download size ceiling; zero means MaxPackageBytes.
+	// Tests lower it to exercise the limit without moving 256 MiB.
+	packageMaxBytes int64
+	// pkgMu guards pkgLocks, the per-(arch, name) fetch locks.
+	pkgMu    sync.Mutex
+	pkgLocks map[string]*sync.Mutex
 
 	mu      sync.Mutex
 	running map[string]context.CancelFunc
@@ -119,6 +141,7 @@ func New(o Options) *Service {
 		now:               o.Now,
 		log:               o.Logger,
 		gitHTTPAllowHosts: append([]string(nil), o.GitHTTPAllowHosts...),
+		packageHTTPClient: o.PackageHTTPClient,
 		running:           map[string]context.CancelFunc{},
 	}
 	if s.now == nil {

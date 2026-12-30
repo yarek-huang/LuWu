@@ -484,28 +484,50 @@ func TestPublishVerifiesArchitectureVersionAndCommit(t *testing.T) {
 }
 
 // 预发布绝不能抢占 stable：浮动标签只在当前正式最新发布上打，精确版本照旧。
+//
+// 判定不看 releases/latest——它只认时间上最近公开的 Release，补发旧版本（例如 0.2.4
+// 公开之后才公开 0.2.3）会让它指向旧版本，浮动标签就倒挂回去了。工作流把仓库里
+// 所有已公开的 Release 列出来交给 should-tag-floating.mjs，按 SemVer 数值比较：
+// 只有本次版本 >= 其中最高稳定版本才允许打浮动标签。
 func TestFloatingTagsOnlyForTheLatestOfficialRelease(t *testing.T) {
 	content := workflow(t, "publish-image")
-	mustContain(t, "publish-image.yml", content,
+	verify := jobSection(content, "verify")
+	mustContain(t, "publish-image.yml 的 verify 作业", verify,
 		// 是不是预发布，由 Release 自己说。
 		"PRERELEASE: ${{ github.event.release.prerelease }}",
 		// 是不是语义版本预发布，由版本号自己说（VERSION 来自 resolve-version.mjs）。
 		"VERSION: ${{ steps.version.outputs.version }}",
-		"if [ \"$PRERELEASE\" = \"true\" ]; then",
-		"elif [ \"${VERSION#*-}\" != \"$VERSION\" ]; then",
-		// 是不是「当前正式最新发布」，问注册表以外的唯一权威：GitHub 的 releases/latest。
-		"releases/latest",
-		"if [ \"$latest\" = \"$TAG\" ]; then",
-		"floating=true",
-		"floating=false",
+		// 已公开的全部 Release（分页取全）交给脚本判定。
+		"gh api --paginate \"repos/$GITHUB_REPOSITORY/releases\"",
+		"node .github/scripts/should-tag-floating.mjs",
 	)
-	// 两道预发布门槛都必须排在 releases/latest 之前：预发布根本不该去问谁是最新。
-	prerelease := strings.Index(content, "if [ \"$PRERELEASE\" = \"true\" ]; then")
-	semverPre := strings.Index(content, "elif [ \"${VERSION#*-}\" != \"$VERSION\" ]; then")
-	latest := strings.Index(content, "releases/latest\" --jq .tag_name")
-	if prerelease < 0 || semverPre < 0 || latest < 0 || !(prerelease < semverPre && semverPre < latest) {
-		t.Errorf("浮动标签判定顺序应为 GitHub prerelease → 语义版本预发布 → releases/latest")
-	}
+	// releases/latest 只认时间上最近公开的 Release：拿它判定，补发旧版本就会倒挂。
+	// 整个工作流里都不该再有这个接口。
+	mustNotContain(t, "publish-image.yml", content, "releases/latest", "--jq .tag_name")
+
+	script := readFile(t, ".github", "scripts", "should-tag-floating.mjs")
+	mustContain(t, "should-tag-floating.mjs", script,
+		"export function parseStableTag",
+		"export function parseVersion",
+		"export function compareParsed",
+		"export function parseReleaseList",
+		"export function highestPublishedStable",
+		"export function shouldTagFloating",
+		// 只认稳定的 vMAJOR.MINOR.PATCH 标签：带预发布后缀的、不是 semver 的都不算。
+		"const STABLE_TAG = /^v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$/;",
+		// 草稿与预发布不算「已公开稳定版本」。
+		"release.draft === true || release.prerelease === true",
+		// 按 SemVer 数值比较（不是字符串比较），>= 最高稳定版本才允许。
+		"compareParsed(parsed, highest.version) > 0",
+		"const order = compareParsed(parsed, highest.version);",
+		"if (order < 0)",
+		// 两道预发布门槛。
+		"if (prerelease === true)",
+		"if (parsed.prerelease)",
+		// 结果经 stdout 与 GITHUB_OUTPUT 交给工作流。
+		"floating=${result.floating}",
+		"fs.appendFileSync(output, `floating=${result.floating}\\n`)",
+	)
 
 	manifest := readFile(t, ".github", "scripts", "docker-manifest.mjs")
 	mustContain(t, "docker-manifest.mjs", manifest,

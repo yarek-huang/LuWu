@@ -86,6 +86,48 @@ export function electronBuilderArgs(cli, target, version) {
   ];
 }
 
+// macOS 打包重试：GitHub 的 macOS 运行器偶发 hdiutil 卷被占用（dmgbuild 报
+// 「Unable to detach device cleanly」），一次环境抖动就会让整条 Release 失败。
+// 只在 mac 目标上重试：最多再试 2 次（共 3 次尝试），每次重试前清掉 desktop/dist
+// 并短暂退避；其他平台失败就是失败，不重试。
+export const MAC_PACK_ATTEMPTS = 3;
+export const MAC_RETRY_BACKOFF_MS = 3000;
+
+// packAttempts 是某平台允许的尝试次数：只有 macOS 重试。
+export function packAttempts(os) {
+  return os === 'mac' ? MAC_PACK_ATTEMPTS : 1;
+}
+
+// sleepSync 是同步退避：打包流程本身是同步的，这里不引入异步。
+export function sleepSync(ms) {
+  if (!(ms > 0)) {
+    return;
+  }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// packageWithRetry 一次一次地跑打包：每次先清理输出目录再调用 run()。
+// 退出码非 0 时最多尝试 attempts 次（中间等 wait 退避）；进程根本起不来
+// （run() 返回 error）不重试，直接报错。返回实际成功的那次是第几次。
+export function packageWithRetry({ attempts, run, cleanup, wait, log = console.log }) {
+  let last = null;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    cleanup();
+    last = run();
+    if (last.error) {
+      throw new Error(`electron-builder 无法执行：${last.error.message}`);
+    }
+    if (last.status === 0) {
+      return attempt;
+    }
+    if (attempt < attempts) {
+      log(`第 ${attempt} 次打包失败（退出码 ${last.status}），清理 desktop/dist 后重试`);
+      wait(MAC_RETRY_BACKOFF_MS * attempt);
+    }
+  }
+  throw new Error(`打包失败，退出码 ${last.status}`);
+}
+
 // 关掉所有签名、公证与发布相关的环境变量：即使运行器上有机器的钥匙串身份，也用不上。
 export function unsignedEnv(base) {
   return {
@@ -157,19 +199,21 @@ function main() {
     process.exit(1);
   }
 
-  fs.rmSync(distDir, { recursive: true, force: true });
   const args = electronBuilderArgs(cli, target, version);
   console.log(`electron-builder ${args.slice(1).join(' ')}`);
-  const result = spawnSync(process.execPath, args, {
-    cwd: root,
-    stdio: 'inherit',
-    env: unsignedEnv(process.env),
+  const used = packageWithRetry({
+    attempts: packAttempts(target.os),
+    cleanup: () => fs.rmSync(distDir, { recursive: true, force: true }),
+    wait: sleepSync,
+    run: () =>
+      spawnSync(process.execPath, args, {
+        cwd: root,
+        stdio: 'inherit',
+        env: unsignedEnv(process.env),
+      }),
   });
-  if (result.error) {
-    throw new Error(`electron-builder 无法执行：${result.error.message}`);
-  }
-  if (result.status !== 0) {
-    throw new Error(`打包失败，退出码 ${result.status}`);
+  if (used > 1) {
+    console.log(`打包在第 ${used} 次尝试成功（macOS 运行器偶发 hdiutil 占用，重试后通过）`);
   }
 
   const artifacts = collectArtifacts(distDir, expected);

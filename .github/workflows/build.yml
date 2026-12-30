@@ -57,6 +57,7 @@ jobs:
   prepare:
     name: 解析版本号
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -86,6 +87,7 @@ jobs:
       - ci
       - prepare
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       # 一个平台失败也要看清其余平台的结果，不互相取消。
       fail-fast: false
@@ -188,6 +190,7 @@ jobs:
       - build
       - prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       bundle: ${{ steps.bundle.outputs.bundle }}
     steps:
@@ -252,6 +255,7 @@ jobs:
       - aggregate
       - prepare
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       # 一个架构失败也要看清另一个架构的结果，不互相取消。
       fail-fast: false
@@ -310,6 +314,7 @@ jobs:
       - docker
       - prepare
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       bundle: ${{ steps.bundle.outputs.bundle }}
     steps:
