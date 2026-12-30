@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,14 @@ var SupportedPackageNames = []string{PackageHC, PackageGit, PackageCodex}
 // SupportedArches is the set the package directory is staged for.
 var SupportedArches = []string{"amd64", "arm64"}
 
+// Where a staged package came from. A package fetched over HTTPS carries a
+// .source.json beside it and reads as remote; one an operator copied in by
+// hand has no sidecar and reads as manual. An unusable package has neither.
+const (
+	PackageSourceManual = "manual"
+	PackageSourceRemote = "remote"
+)
+
 // Package is one staged package file: what it is, which version it holds and
 // the checksum the node verifies before it installs anything.
 type Package struct {
@@ -52,6 +61,37 @@ type Package struct {
 	Size      int64  `json:"size,omitempty"`
 	Available bool   `json:"available"`
 	Detail    string `json:"detail,omitempty"`
+	// Source is "manual" for a package staged by hand and "remote" for one
+	// fetched from a URL; empty when the package is not usable.
+	Source    string `json:"source,omitempty"`
+	SourceURL string `json:"source_url,omitempty"`
+	FetchedAt int64  `json:"fetched_at,omitempty"`
+}
+
+// packageSource is the sidecar written beside a package fetched from a URL:
+// where it came from and when. It carries no credential — a fetch URL never
+// has userinfo.
+type packageSource struct {
+	Source    string `json:"source"`
+	SourceURL string `json:"source_url"`
+	FetchedAt int64  `json:"fetched_at"`
+}
+
+// readPackageSource reads <name>.source.json when it exists. A sidecar that
+// cannot be parsed still marks the package as remote (the file was written by
+// a fetch); only the details are then unknown. It never decides whether the
+// package is usable — the digest does.
+func readPackageSource(path string) (packageSource, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return packageSource{}, false
+	}
+	var src packageSource
+	if err := json.Unmarshal(raw, &src); err != nil {
+		return packageSource{Source: PackageSourceRemote}, true
+	}
+	src.Source = PackageSourceRemote
+	return src, true
 }
 
 // PackageError classifies why a staged package cannot be used. Every case is a
@@ -126,6 +166,15 @@ func readPackage(dir, name, arch string) Package {
 	path := filepath.Join(dir, "packages", "linux-"+arch, name)
 	pkg.Path = path
 
+	// A .source.json beside the file is the mark of a package fetched over
+	// HTTPS: where it came from and when. Its absence on a usable package means
+	// an operator staged it by hand.
+	if src, ok := readPackageSource(path + ".source.json"); ok {
+		pkg.Source = PackageSourceRemote
+		pkg.SourceURL = src.SourceURL
+		pkg.FetchedAt = src.FetchedAt
+	}
+
 	info, err := os.Stat(path)
 	if err != nil {
 		pkg.Detail = "预置包文件不存在"
@@ -177,6 +226,9 @@ func readPackage(dir, name, arch string) Package {
 	pkg.SHA256 = digest
 
 	pkg.Available = true
+	if pkg.Source == "" {
+		pkg.Source = PackageSourceManual
+	}
 	pkg.Detail = "就绪（发送前核对摘要）"
 	return pkg
 }

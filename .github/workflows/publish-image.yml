@@ -25,7 +25,7 @@ permissions:
   contents: read
 
 # 组名是**固定**的，不跟着 github.ref 走：浮动标签（latest / <major>.<minor> / <major>）
-# 是全局唯一的，两个 Release 各跑各的就会同时去读 releases/latest 再各自覆盖它——
+# 是全局唯一的，两个 Release 各跑各的就会同时去读已公开 Release 列表再各自覆盖它——
 # 谁最后写谁赢，stable 可能被写回旧版本。固定组名让不同 Release 的推送排成一队。
 concurrency:
   group: luwu-ghcr-publish
@@ -38,6 +38,7 @@ jobs:
   verify:
     name: 校验同版本 Release 的镜像资产
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
       revision: ${{ steps.revision.outputs.revision }}
@@ -114,39 +115,29 @@ jobs:
           REVISION: ${{ steps.revision.outputs.revision }}
         run: node .github/scripts/verify-docker-assets.mjs --dir dist
 
-      # 浮动标签（latest / <major>.<minor> / <major>）只在**当前正式最新发布**上打，三道门
-      # 全过才允许：GitHub Release 没标 prerelease、版本号本身不是语义版本预发布（没有
-      # -rc.1 之类的后缀）、并且 releases/latest 指的就是本次标签。预发布一律不打，旧版本
-      # 补发也不打——否则 stable 会被预发布或旧版本抢走。
+      # 浮动标签（latest / <major>.<minor> / <major>）只在**当前正式最新发布**上打。
+      # 判定不看 GitHub 的 latest 指针：它只认时间上最近公开的 Release，补发旧版本
+      # （例如 0.2.4 之后才公开 0.2.3）会让它指向旧版本，浮动标签就倒挂回去了。这里
+      # 把仓库里所有已公开的稳定 Release 列出来交给 should-tag-floating.mjs，按 SemVer
+      # 数值比较：只有本次版本 >= 其中最高版本才允许打。两道预发布门槛照旧——GitHub
+      # Release 标了 prerelease 不打，版本号本身带预发布后缀（-rc.1）也不打。
       - id: floating
         name: 判断是否允许打浮动标签
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
           VERSION: ${{ steps.version.outputs.version }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
-          floating=false
-          latest=''
-          if [ "$PRERELEASE" = "true" ]; then
-            echo "GitHub Release 标了 prerelease，不打浮动标签"
-          elif [ "${VERSION#*-}" != "$VERSION" ]; then
-            echo "版本 ${VERSION} 是语义版本预发布，不打浮动标签"
-          else
-            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-            if [ "$latest" = "$TAG" ]; then
-              floating=true
-            fi
-          fi
-          echo "floating=$floating" >> "$GITHUB_OUTPUT"
-          echo "浮动标签：$floating（预发布=$PRERELEASE，版本=$VERSION，当前正式最新发布=${latest:-无}）"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            | node .github/scripts/should-tag-floating.mjs
 
   # 只有这个作业拿 packages 权限，也只有这一步用 GITHUB_TOKEN 登录。
   publish:
     name: 推送多架构镜像到 GHCR
     needs: verify
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write

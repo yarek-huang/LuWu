@@ -34,6 +34,7 @@ jobs:
   web:
     name: Web 测试与构建
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -64,6 +65,7 @@ jobs:
   desktop:
     name: 桌面端 mock 测试
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -89,6 +91,7 @@ jobs:
   go:
     name: Go 静态检查与竞态测试
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7.0.1
         with:

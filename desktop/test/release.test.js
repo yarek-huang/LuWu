@@ -165,6 +165,89 @@ test('electron-builder 命令行明确 --publish never 并写死产物名', () =
   assert.equal(args.includes('onTagOrDraft'), false);
 });
 
+test('macOS 打包失败最多重试两次（共 3 次尝试），每次重试前清理 dist 并退避', () => {
+  assert.equal(packRelease.packAttempts('mac'), 3, 'mac 目标共 3 次尝试');
+  assert.equal(packRelease.packAttempts('win'), 1, 'windows 不重试');
+  assert.equal(packRelease.packAttempts('linux'), 1, 'linux 不重试');
+  assert.equal(packRelease.MAC_PACK_ATTEMPTS, 3);
+
+  const events = [];
+  let calls = 0;
+  const used = packRelease.packageWithRetry({
+    attempts: packRelease.packAttempts('mac'),
+    cleanup: () => events.push('cleanup'),
+    wait: (ms) => events.push(`wait:${ms}`),
+    log: () => {},
+    run: () => {
+      calls += 1;
+      events.push(`run:${calls}`);
+      return { status: calls < 3 ? 1 : 0 };
+    },
+  });
+  assert.equal(used, 3, '第 3 次尝试成功');
+  assert.deepEqual(events, [
+    'cleanup', 'run:1', 'wait:3000',
+    'cleanup', 'run:2', 'wait:6000',
+    'cleanup', 'run:3',
+  ]);
+});
+
+test('macOS 打包三次都失败才报错；其他平台第一次失败就报错、不重试', () => {
+  let calls = 0;
+  assert.throws(
+    () => packRelease.packageWithRetry({
+      attempts: packRelease.packAttempts('mac'),
+      cleanup: () => {},
+      wait: () => {},
+      log: () => {},
+      run: () => {
+        calls += 1;
+        return { status: 2 };
+      },
+    }),
+    /打包失败，退出码 2/,
+  );
+  assert.equal(calls, 3, 'mac 目标用满 3 次尝试');
+
+  let once = 0;
+  assert.throws(
+    () => packRelease.packageWithRetry({
+      attempts: packRelease.packAttempts('linux'),
+      cleanup: () => {},
+      wait: () => {
+        throw new Error('非 mac 目标不应退避');
+      },
+      log: () => {},
+      run: () => {
+        once += 1;
+        return { status: 1 };
+      },
+    }),
+    /打包失败，退出码 1/,
+  );
+  assert.equal(once, 1, 'linux 目标只尝试一次');
+});
+
+test('electron-builder 根本起不来时不重试', () => {
+  let calls = 0;
+  assert.throws(
+    () => packRelease.packageWithRetry({
+      attempts: packRelease.packAttempts('mac'),
+      cleanup: () => {},
+      wait: () => {
+        throw new Error('起不来的错误不应重试');
+      },
+      log: () => {},
+      run: () => {
+        calls += 1;
+        return { error: new Error('spawn ENOENT') };
+      },
+    }),
+    /electron-builder 无法执行：spawn ENOENT/,
+  );
+  assert.equal(calls, 1);
+});
+
 test('打包环境清空签名、公证与发布凭据', () => {
   const env = packRelease.unsignedEnv({ PATH: '/usr/bin', GH_TOKEN: 'secret', APPLE_ID: 'me@example.com', CSC_LINK: 'cert' });
   assert.equal(env.PATH, '/usr/bin', '其他环境变量原样保留');
