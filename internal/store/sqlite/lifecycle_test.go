@@ -32,7 +32,7 @@ func provisionFixtureFrom(t *testing.T, st *Store, f preflightFixture, snapshotI
 	return provisionFixture{preflightFixture: f, SnapshotID: snapshotID}
 }
 
-func TestLifecycleMigration0011AddsColumnsAndKeepsTriggers(t *testing.T) {
+func TestLifecycleMigration0011And0012AddColumnsAndKeepTriggers(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t, nil)
 	migrate(t, st)
@@ -41,16 +41,18 @@ func TestLifecycleMigration0011AddsColumnsAndKeepsTriggers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema version: %v", err)
 	}
-	if version != 11 {
-		t.Fatalf("schema version = %d, want 11 (0011_lifecycle_closure)", version)
+	if version != 12 {
+		t.Fatalf("schema version = %d, want 12 (0012_archive_residual_keys)", version)
 	}
 
 	wantColumns := map[string][]string{
-		"repositories": {"archived_at", "archived_logical_key"},
-		"materials":    {"archived_at", "archived_name"},
-		"bots":         {"archived_name"},
-		"bindings":     {"archived_path_key"},
-		"tasks":        {"pre_archive_state"},
+		"repositories":          {"archived_at", "archived_logical_key"},
+		"materials":             {"archived_at", "archived_name"},
+		"bots":                  {"archived_name"},
+		"bindings":              {"archived_path_key"},
+		"tasks":                 {"pre_archive_state"},
+		"node_endpoints":        {"archived_connection_ref"},
+		"managed_node_profiles": {"archived_at"},
 	}
 	for table, want := range wantColumns {
 		rows, err := st.Read().QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
@@ -74,11 +76,13 @@ func TestLifecycleMigration0011AddsColumnsAndKeepsTriggers(t *testing.T) {
 	}
 
 	// The append-only / no-delete triggers of the earlier migrations are still
-	// in place: 0011 only added columns.
+	// in place: 0011 and 0012 only added columns, and the pinned managed
+	// connection trigger of 0010 still freezes host, port, user, host key,
+	// connection reference and node id.
 	for _, trigger := range []string{
 		"material_versions_no_delete", "bot_versions_no_delete",
 		"capability_snapshots_no_delete", "runs_no_delete",
-		"managed_node_profiles_no_delete", "provision_jobs_no_delete",
+		"managed_node_profiles_no_delete", "managed_node_profiles_pinned",
 		"provision_jobs_no_delete", "worktrees_no_delete",
 	} {
 		var n int

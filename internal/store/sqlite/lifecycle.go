@@ -341,6 +341,9 @@ func (s *Store) RemoveOrArchiveNode(ctx context.Context, q Querier, nodeID strin
 		now, now, nodeID, expectRev); err != nil {
 		return "", nil, fmt.Errorf("sqlite: archive node: %w", err)
 	}
+	if err := archiveNodeResidualKeys(ctx, q, nodeID, now); err != nil {
+		return "", nil, err
+	}
 	archived, err := s.Node(ctx, q, nodeID)
 	if err != nil {
 		return "", nil, err
@@ -348,7 +351,139 @@ func (s *Store) RemoveOrArchiveNode(ctx context.Context, q Querier, nodeID strin
 	return "archived", archived, nil
 }
 
-// RestoreNode clears the archive mark of a node.
+// archiveNodeResidualKeys releases the entry point addresses and the managed
+// connection an archived node still held, so another node can take them.
+//
+// The archived rows stay exactly where they are — they are the history a person
+// reads later — and their live unique keys move aside the way 0011 moves the
+// keys of an archived repository, material, bot or binding: the original
+// connection reference goes into archived_connection_ref and the live column
+// takes a placeholder naming the row, so one_node_per_endpoint_address cannot
+// collide with anything. The managed connection keeps its pinned columns
+// untouched (the pinned trigger forbids changing them) and only takes an
+// archive mark, which the partial unique index leaves out.
+func archiveNodeResidualKeys(ctx context.Context, q Querier, nodeID string, now int64) error {
+	if _, err := q.ExecContext(ctx,
+		`UPDATE node_endpoints
+		    SET archived_connection_ref = connection_ref,
+		        connection_ref = 'archived:' || id || ':' || connection_ref
+		  WHERE node_id = ? AND archived_connection_ref IS NULL`, nodeID); err != nil {
+		if isConstraintError(err) {
+			return fmt.Errorf("%w: %v", ErrConflict, err)
+		}
+		return fmt.Errorf("sqlite: archive node endpoints: %w", err)
+	}
+	if _, err := q.ExecContext(ctx,
+		`UPDATE managed_node_profiles SET archived_at = ?, updated_at = ?
+		  WHERE node_id = ? AND archived_at IS NULL`, now, now, nodeID); err != nil {
+		if isConstraintError(err) {
+			return fmt.Errorf("%w: %v", ErrConflict, err)
+		}
+		return fmt.Errorf("sqlite: archive managed connection: %w", err)
+	}
+	return nil
+}
+
+// restoreNodeResidualKeys puts the entry point addresses and the managed
+// connection of a node back in force. A key another live row took while the
+// node was archived is a conflict: the node is not restored, and the reason
+// says which address and which kind of occupant it is.
+func restoreNodeResidualKeys(ctx context.Context, q Querier, nodeID string, now int64) error {
+	rows, err := q.QueryContext(ctx,
+		`SELECT archived_connection_ref FROM node_endpoints
+		  WHERE node_id = ? AND archived_connection_ref IS NOT NULL`, nodeID)
+	if err != nil {
+		return fmt.Errorf("sqlite: read archived node endpoints: %w", err)
+	}
+	var archivedRefs []string
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			rows.Close()
+			return fmt.Errorf("sqlite: read archived node endpoint: %w", err)
+		}
+		archivedRefs = append(archivedRefs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, ref := range archivedRefs {
+		taken, err := existsRow(ctx, q,
+			`SELECT EXISTS(SELECT 1 FROM node_endpoints
+			                WHERE connection_ref = ? AND archived_connection_ref IS NULL)`, ref)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("%w: 连接地址 %s 已被另一个节点占用，不能恢复该节点", ErrConflict, ref)
+		}
+	}
+
+	var (
+		host     string
+		port     int
+		connRef  string
+		archived bool
+	)
+	err = q.QueryRowContext(ctx,
+		`SELECT connection_ref, host, port, archived_at IS NOT NULL FROM managed_node_profiles
+		  WHERE node_id = ?`, nodeID).Scan(&connRef, &host, &port, &archived)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// The node was never managed: nothing to restore.
+	case err != nil:
+		return fmt.Errorf("sqlite: read managed connection: %w", err)
+	case archived:
+		taken, err := existsRow(ctx, q,
+			`SELECT EXISTS(SELECT 1 FROM managed_node_profiles
+			                WHERE connection_ref = ? AND node_id <> ? AND archived_at IS NULL)`,
+			connRef, nodeID)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("%w: 连接地址 %s 已被另一个节点的受管连接占用，不能恢复该节点", ErrConflict, connRef)
+		}
+		taken, err = existsRow(ctx, q,
+			`SELECT EXISTS(SELECT 1 FROM managed_node_profiles
+			                WHERE host = ? AND port = ? AND node_id <> ? AND archived_at IS NULL)`,
+			host, port, nodeID)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return fmt.Errorf("%w: 主机 %s:%d 已被另一个节点的受管连接占用，不能恢复该节点",
+				ErrConflict, host, port)
+		}
+	}
+
+	if _, err := q.ExecContext(ctx,
+		`UPDATE node_endpoints
+		    SET connection_ref = archived_connection_ref, archived_connection_ref = NULL
+		  WHERE node_id = ? AND archived_connection_ref IS NOT NULL`, nodeID); err != nil {
+		if isConstraintError(err) {
+			return fmt.Errorf("%w: 该节点的连接地址已被另一个节点占用，不能恢复该节点", ErrConflict)
+		}
+		return fmt.Errorf("sqlite: restore node endpoints: %w", err)
+	}
+	if _, err := q.ExecContext(ctx,
+		`UPDATE managed_node_profiles SET archived_at = NULL, updated_at = ?
+		  WHERE node_id = ? AND archived_at IS NOT NULL`, now, nodeID); err != nil {
+		if isConstraintError(err) {
+			return fmt.Errorf("%w: 该节点的受管连接已被另一个节点占用，不能恢复该节点", ErrConflict)
+		}
+		return fmt.Errorf("sqlite: restore managed connection: %w", err)
+	}
+	return nil
+}
+
+// RestoreNode clears the archive mark of a node and puts the entry point
+// addresses and the managed connection the archive released back in force. An
+// address another live node took in the meantime refuses the restore with
+// ErrConflict: the node is left archived rather than restored into a state
+// where two nodes share one address.
 func (s *Store) RestoreNode(ctx context.Context, q Querier, nodeID string, expectRev int64, now int64) (Node, error) {
 	n, err := s.Node(ctx, q, nodeID)
 	if err != nil {
@@ -359,6 +494,9 @@ func (s *Store) RestoreNode(ctx context.Context, q Querier, nodeID string, expec
 	}
 	if expectRev != n.Revision {
 		return Node{}, ErrRevisionConflict
+	}
+	if err := restoreNodeResidualKeys(ctx, q, nodeID, now); err != nil {
+		return Node{}, err
 	}
 	if _, err := q.ExecContext(ctx,
 		`UPDATE nodes SET archived_at = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?`,
@@ -376,9 +514,12 @@ func (s *Store) RestoreNode(ctx context.Context, q Querier, nodeID string, expec
 // so: the node keeps at least one endpoint, and an endpoint some capability
 // snapshot or managed connection still names is refused with ErrResourceBusy.
 func (s *Store) DeleteNodeEndpoint(ctx context.Context, q Querier, nodeID, endpointID string, now int64) error {
+	// The display address: a managed connection names the address the endpoint
+	// was registered with, which an archived node keeps in archived_connection_ref.
 	var connectionRef string
 	err := q.QueryRowContext(ctx,
-		`SELECT connection_ref FROM node_endpoints WHERE id = ? AND node_id = ?`, endpointID, nodeID).
+		`SELECT COALESCE(archived_connection_ref, connection_ref) FROM node_endpoints WHERE id = ? AND node_id = ?`,
+		endpointID, nodeID).
 		Scan(&connectionRef)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

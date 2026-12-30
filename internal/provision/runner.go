@@ -695,6 +695,13 @@ func (r *jobRun) stepDistribute(ctx context.Context) (string, string) {
 // never rewritten or replaced — the same repository at the same path is
 // reported as it is, and any other combination is a conflict for a person to
 // resolve.
+//
+// A binding this project, repository and node had before and that was archived
+// is revived in place, exactly as the HTTP create-binding call revives one:
+// UNIQUE(project_id, repo_id, node_id) still covers the archived row, so a
+// second row could never be inserted, and the slot is the same one the person
+// archived. The revival moves the binding to the path this distribution wrote
+// and leaves it pending for a person to confirm.
 func (r *jobRun) stepBinding(ctx context.Context) (string, string) {
 	if r.job.ProjectID == nil || r.job.RepoID == nil {
 		return "分发作业缺少项目或仓库", sqlite.StepFailed
@@ -707,7 +714,7 @@ func (r *jobRun) stepBinding(ctx context.Context) (string, string) {
 	now := r.svc.nowMS()
 	head, dirty := r.sentHead, r.sentDirty
 	var bindingID string
-	var reused bool
+	var reused, revived bool
 
 	err := r.svc.store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		bindings, err := r.svc.store.ListBindingsByNode(ctx, tx, r.job.NodeID)
@@ -726,6 +733,29 @@ func (r *jobRun) stepBinding(ctx context.Context) (string, string) {
 			case b.PathKey == pathKey:
 				return fmt.Errorf("%w: 该路径在这台节点上已绑定到另一个仓库", sqlite.ErrConflict)
 			}
+		}
+		// Nothing live occupies this slot or this path. An archived binding of
+		// the same project, repository and node is the row to bring back: its
+		// path edit clears the archive mark, so no second row is inserted into
+		// a slot UNIQUE(project_id, repo_id, node_id) still covers.
+		all, err := r.svc.store.ListBindingsByNodeAll(ctx, tx, r.job.NodeID, true)
+		if err != nil {
+			return err
+		}
+		for i := range all {
+			b := all[i]
+			if b.ArchivedAt == nil || b.ProjectID != projectID || b.RepoID != repoID {
+				continue
+			}
+			updated, err := r.svc.store.UpdateBindingPath(ctx, tx, b.ID, r.canonicalPath, pathKey, b.Revision, now)
+			if err != nil {
+				if errors.Is(err, sqlite.ErrConflict) {
+					return fmt.Errorf("%w: 该路径在这台节点上已绑定到另一个仓库，已归档的绑定不能在这里复活", sqlite.ErrConflict)
+				}
+				return err
+			}
+			bindingID, revived = updated.ID, true
+			return r.svc.store.RecordProvisionObservation(ctx, tx, r.job.ID, &head, &dirty, &updated.ID, now)
 		}
 		id := uuid.NewString()
 		if err := r.svc.store.InsertBinding(ctx, tx, sqlite.Binding{
@@ -747,6 +777,10 @@ func (r *jobRun) stepBinding(ctx context.Context) (string, string) {
 		return "建立待确认绑定失败：" + err.Error(), sqlite.StepFailed
 	}
 	r.bindingID = bindingID
+	if revived {
+		return "重新启用已归档的绑定 " + bindingID + " 到 " + r.canonicalPath +
+			"：head=" + shortOID(head) + "，仍需人工确认", sqlite.StepSucceeded
+	}
 	if reused {
 		return "该仓库在这台节点上已有绑定 " + bindingID + "，未新建也未确认（仍需人工确认）", sqlite.StepSucceeded
 	}

@@ -1273,3 +1273,109 @@ func TestDistributionPlainHTTPIsRefusedByDefaultAndMarkedWhenAllowed(t *testing.
 		t.Fatalf("审计记录没有标注明文 HTTP: %+v", records)
 	}
 }
+
+// TestDistributionRevivesAnArchivedBindingInTheSameSlot pins #87 (4): a project,
+// repository and node keep one slot — UNIQUE(project_id, repo_id, node_id) still
+// covers an archived row — so the next distribution onto that node brings the
+// binding the person archived back instead of inserting a second row. The row
+// keeps its id, drops its archive mark and moves to the path the distribution
+// wrote, pending a person's confirmation as always.
+func TestDistributionRevivesAnArchivedBindingInTheSameSlot(t *testing.T) {
+	f := newRunnerFixture(t)
+	f.conn.on(ActionDistribute, func(_ context.Context, req Request) (Response, error) {
+		return Response{
+			Head: req.OID,
+			Distributed: &Distribution{
+				Path: req.Path, Branch: "luwu-baseline", Head: req.OID, Changed: false, Verified: true,
+			},
+		}, nil
+	})
+	f.service(nil)
+	ctx := context.Background()
+
+	first := f.run(f.newDistributionJob("job-revive-1", fxRepoID, fxTrustedRemote, fxCommit, fxRoot+"/repos/app"))
+	if first.State != sqlite.ProvSucceeded || first.BindingID == nil {
+		t.Fatalf("第一次分发没有成功：%s（%s）", first.State, first.Error)
+	}
+	bindingID := *first.BindingID
+	before, err := f.store.Binding(ctx, f.store.Read(), bindingID)
+	if err != nil {
+		t.Fatalf("读取绑定: %v", err)
+	}
+
+	// 人把这个绑定归档了：它有分发作业记录，所以留档而不是真的删除。
+	now := f.clock.Now().UTC().UnixMilli()
+	if err := f.store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		mode, _, err := f.store.RemoveOrArchiveBinding(ctx, tx, bindingID, before.Revision, now)
+		if err != nil {
+			return err
+		}
+		if mode != "archived" {
+			return errors.New("绑定被真的删除了，模式是 " + mode)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("归档绑定: %v", err)
+	}
+	archived, err := f.store.Binding(ctx, f.store.Read(), bindingID)
+	if err != nil {
+		t.Fatalf("读取归档后的绑定: %v", err)
+	}
+	if archived.ArchivedAt == nil {
+		t.Fatalf("归档后 archived_at 仍为空: %+v", archived)
+	}
+
+	// 再往这台节点分发同一个仓库，这一次落在另一个路径上。
+	const movedPath = fxRoot + "/repos/app-moved"
+	second := f.run(f.newDistributionJob("job-revive-2", fxRepoID, fxTrustedRemote, fxCommit, movedPath))
+	if second.State != sqlite.ProvSucceeded {
+		t.Fatalf("第二次分发状态 = %s，期望 succeeded（%s）", second.State, second.Error)
+	}
+	if second.BindingID == nil || *second.BindingID != bindingID {
+		t.Fatalf("第二次分发新建了绑定 %v，期望复活原绑定 %s", second.BindingID, bindingID)
+	}
+	after, err := f.store.Binding(ctx, f.store.Read(), bindingID)
+	if err != nil {
+		t.Fatalf("读取复活后的绑定: %v", err)
+	}
+	if after.ArchivedAt != nil {
+		t.Errorf("复活后的绑定仍带 archived_at: %+v", after)
+	}
+	if after.CanonicalPath != movedPath {
+		t.Errorf("复活后的路径 = %q，期望 %q", after.CanonicalPath, movedPath)
+	}
+	if after.State != bindingPending {
+		t.Errorf("复活后的绑定状态 = %q，期望 %q（仍需人工确认）", after.State, bindingPending)
+	}
+	if after.Revision <= before.Revision {
+		t.Errorf("复活后的 revision = %d，期望晚于归档前的 %d", after.Revision, before.Revision)
+	}
+
+	// 该（项目、仓库、节点）三元组在库里仍然只有一行。
+	rows, err := f.store.Read().QueryContext(ctx,
+		`SELECT COUNT(*) FROM bindings WHERE project_id = ? AND repo_id = ? AND node_id = ?`,
+		fxProject, fxRepoID, fxNodeID)
+	if err != nil {
+		t.Fatalf("统计三元组的绑定行: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	if !rows.Next() {
+		t.Fatal("统计三元组的绑定行没有结果")
+	}
+	if err := rows.Scan(&count); err != nil {
+		t.Fatalf("读取三元组的绑定行数: %v", err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("三元组的绑定行数: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("该（项目、仓库、节点）三元组有 %d 行绑定，期望 1 行", count)
+	}
+
+	// 步骤说明写明这是复活，而不是新建。
+	_, steps := f.stepStates(second.ID)
+	if detail := f.stepDetail(steps, StepBinding); !strings.Contains(detail, "归档") {
+		t.Errorf("复活步骤的说明 = %q，期望说明复活了已归档的绑定", detail)
+	}
+}

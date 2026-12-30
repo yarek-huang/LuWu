@@ -259,6 +259,11 @@ func (s *Server) handleManagedNodes(w http.ResponseWriter, r *http.Request) {
 // key the host presents with the pinned one instead of reporting it as a fresh
 // candidate. A host nobody registered has nothing to compare against, which is
 // what a first registration is.
+//
+// A registration whose node is archived is not a pin: the archive released the
+// machine, so the host is a candidate again rather than a node whose key
+// "changed" — a mismatch reported against a node nobody has any more would
+// refuse exactly the re-registration the archive freed.
 func (s *Server) pinnedScanProfile(ctx context.Context, p provision.Profile) (provision.Profile, *sqlite.ProvisionProfile) {
 	profiles, err := s.deps.Store.ListProvisionProfiles(ctx, s.deps.Store.Read())
 	if err != nil {
@@ -266,7 +271,7 @@ func (s *Server) pinnedScanProfile(ctx context.Context, p provision.Profile) (pr
 	}
 	for i := range profiles {
 		stored := profiles[i]
-		if stored.Host != p.Host || stored.Port != p.Port {
+		if stored.ArchivedAt != nil || stored.Host != p.Host || stored.Port != p.Port {
 			continue
 		}
 		p.NodeID, p.ConnectionRef = stored.NodeID, stored.ConnectionRef
@@ -989,11 +994,16 @@ func (s *Server) pinManagedProfile(ctx context.Context, tx *sql.Tx, node *sqlite
 // and port. One host and port is one node: two registrations would share one
 // known_hosts entry and one node lock, so the second is refused before it is
 // stored.
+//
+// Only a live registration counts: an archived node's connection is kept for
+// the record but holds neither its address nor its host and port, which is
+// what lets the machine be registered again under a new node.
 func (s *Server) profileSharingAddress(ctx context.Context, q sqlite.Querier,
 	host string, port int, nodeID string) (string, error) {
 	var other string
 	err := q.QueryRowContext(ctx,
-		`SELECT node_id FROM managed_node_profiles WHERE host = ? AND port = ? AND node_id <> ?`,
+		`SELECT node_id FROM managed_node_profiles
+		  WHERE host = ? AND port = ? AND node_id <> ? AND archived_at IS NULL`,
 		host, port, nodeID).Scan(&other)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
