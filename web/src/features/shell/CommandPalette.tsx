@@ -212,12 +212,15 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
         ),
       ]);
       if (ticket !== requestRef.current) return;
+      // #95：归档 = 逻辑删除，归档任务不进默认搜索结果（列表接口本身不排除它们）；
+      // 节点与 Bot 的读取不带 include_archived，这里再按 archived_at 兜一层，口径一致。
       const taskSeen = new Set<string>();
       const tasks: ProjectTask[] = [];
       taskLists.forEach((list, index) => {
         const projectId = targetProjectIds[index] ?? "";
         for (const task of list) {
           if (!task || typeof task.id !== "string" || taskSeen.has(task.id)) continue;
+          if (task.state === "archived" || task.archived_at != null) continue;
           taskSeen.add(task.id);
           tasks.push({ task, projectId });
         }
@@ -228,11 +231,19 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
         const projectId = targetProjectIds[index] ?? "";
         for (const bot of list) {
           if (!bot || typeof bot.id !== "string" || botSeen.has(bot.id)) continue;
+          if (bot.archived_at != null) continue;
           botSeen.add(bot.id);
           bots.push({ bot, projectId });
         }
       });
-      setData({ inboxItems, nodes, sessions, tasks, bots, projectNames });
+      setData({
+        inboxItems,
+        nodes: nodes.filter((node) => node && node.archived_at == null),
+        sessions,
+        tasks,
+        bots,
+        projectNames,
+      });
       setLoading(false);
     })();
   }, [open, client, activeProjectId, projects]);

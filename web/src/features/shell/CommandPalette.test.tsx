@@ -8,7 +8,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { BotView, LuWuClient, ProjectView, TaskView } from "../../api/client";
+import type { BotView, LuWuClient, NodeView, ProjectView, TaskView } from "../../api/client";
 import { ModalDialog } from "../ui/controls";
 import { CommandPalette, type CommandPaletteProps } from "./CommandPalette";
 
@@ -66,6 +66,7 @@ function makeBot(id: string, projectId: string, name: string, tool: string, role
 function makeClient(options: {
   tasks?: Record<string, TaskView[]>;
   bots?: Record<string, BotView[]>;
+  nodes?: NodeView[];
   failBots?: boolean;
   failTasks?: boolean;
 } = {}) {
@@ -79,7 +80,7 @@ function makeClient(options: {
   });
   const client = {
     inbox: vi.fn(async () => ({ items: [], cursor: 0 })),
-    listNodes: vi.fn(async () => []),
+    listNodes: vi.fn(async () => options.nodes ?? []),
     listTerminalSessions: vi.fn(async () => []),
     listTasks,
     listBots,
@@ -339,6 +340,50 @@ describe("⌘K 命令面板跨项目检索与最近访问（#66）", () => {
     fireEvent.change(searchInput(), { target: { value: "无归属字段" } });
     fireEvent.keyDown(searchInput(), { key: "Enter" });
     expect(onNavigate).toHaveBeenCalledWith({ name: "task", taskId: "task-x" }, "p2");
+  });
+
+  it("归档任务不进默认搜索结果；归档节点与 Bot 同样不出现（#95）", async () => {
+    const nodeView: NodeView = {
+      id: "node-live",
+      workspace_id: "ws-1",
+      display_name: "在岗节点",
+      identity_state: "confirmed",
+      os: "linux",
+      allowed_root: "/srv/luwu",
+      revision: 1,
+      created_at: 1,
+      updated_at: 1,
+      endpoints: [],
+    };
+    const archivedTask: TaskView = { ...makeTask("task-arch", "p1", "归档任务"), state: "archived" };
+    const archivedAtTask: TaskView = {
+      ...makeTask("task-arch-at", "p1", "带归档时间的任务"),
+      archived_at: 5,
+    };
+    const archivedBot: BotView = {
+      ...makeBot("bot-arch", "p1", "归档 Bot", "codex", "实现"),
+      archived_at: 3,
+    };
+    const { client } = makeClient({
+      tasks: { p1: [makeTask("task-live", "p1", "在办任务"), archivedTask, archivedAtTask] },
+      bots: { p1: [makeBot("bot-a", "p1", "在岗 Bot", "codex", "实现"), archivedBot] },
+      nodes: [nodeView, { ...nodeView, id: "node-arch", display_name: "归档节点", archived_at: 4 }],
+    });
+    render(<CommandPalette {...baseProps({ client })} />);
+    const dialog = paletteDialog();
+    await waitFor(() => expect(within(dialog).getByRole("option", { name: /在办任务/ })).toBeTruthy());
+    expect(within(dialog).getByRole("option", { name: /在岗节点/ })).toBeTruthy();
+    expect(within(dialog).getByRole("option", { name: /Bot · 在岗 Bot/ })).toBeTruthy();
+
+    // 归档 = 逻辑删除：默认搜索结果里不出现归档任务 / 节点 / Bot。
+    expect(within(dialog).queryByRole("option", { name: /任务 · 归档任务/ })).toBeNull();
+    expect(within(dialog).queryByRole("option", { name: /带归档时间的任务/ })).toBeNull();
+    expect(within(dialog).queryByRole("option", { name: /节点 · 归档节点/ })).toBeNull();
+    expect(within(dialog).queryByRole("option", { name: /Bot · 归档 Bot/ })).toBeNull();
+
+    // 按关键词搜也搜不到归档任务。
+    fireEvent.change(searchInput(), { target: { value: "归档任务" } });
+    expect(within(dialog).queryByRole("option", { name: /任务 · 归档任务/ })).toBeNull();
   });
 });
 

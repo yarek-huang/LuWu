@@ -336,12 +336,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       const current = (): boolean => stillLive(sent, connRef.current, requestSeqRef.current);
       setBusy(true);
       try {
-        const grant = await client.takeControl(
-          sessionId,
-          connectionId,
-          live.controlEpoch || control.control_epoch,
-          takeover,
-        );
+        const grant = await client.takeControl(sessionId, connectionId, live.controlEpoch, takeover);
         // 迟到的旧授权：连接或附加已经换了，绝不写进新的一轮。
         if (!current()) return;
         conn.applyControl({
@@ -390,6 +385,10 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   }, []);
 
   const writable = live.writable && status === "writable";
+  // #95：已收到服务端 attached 控制帧（状态离开 connecting 且未断开）才允许接管。
+  // 全新终端从未被接管过，服务端报的 epoch 就是 0（TakeControl 也按 expectedEpoch=0 授权），
+  // 不能再拿 epoch===0 当禁用条件；这里只看「控制帧到了没有」。
+  const controlObserved = status === "read_only" || status === "writable";
 
   // 读屏聚焦到终端的隐藏输入框时，说清这是哪个会话、现在是只读还是可写（#73 P1-07）。
   useEffect(() => {
@@ -481,7 +480,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
               type="button"
               className="terminal__button"
               onClick={() => void takeControl(false)}
-              disabled={busy || writable || live.controlEpoch === 0}
+              disabled={busy || writable || !controlObserved}
             >
               接管输入
             </button>

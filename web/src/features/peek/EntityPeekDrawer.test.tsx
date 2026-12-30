@@ -105,7 +105,8 @@ describe("EntityPeekDrawer", () => {
     );
     const dialog = await screen.findByRole("dialog", { name: "Bot 速览" });
     await waitFor(() => expect(within(dialog).getByText("实现 Bot")).toBeTruthy());
-    expect(client.listBots).toHaveBeenCalledWith("proj-1");
+    // #95：连归档一起读，归档的 Bot 同样能速览到。
+    expect(client.listBots).toHaveBeenCalledWith("proj-1", true);
     expect(within(dialog).getByText("已启用")).toBeTruthy();
     expect(within(dialog).getByText("2")).toBeTruthy();
     expect(within(dialog).getByText("3")).toBeTruthy();
@@ -177,14 +178,17 @@ describe("EntityPeekDrawer", () => {
   it("归档节点的速览不渲染「发起观测检查」，只留只读快照与说明（#89）", async () => {
     const archivedNode: NodeView = { ...node, archived_at: Date.UTC(2026, 2, 2, 12, 0, 0) };
     const nodeCheck = vi.fn();
+    // #95：默认清单里没有归档节点，只有带 include_archived 读才拿得到它。
+    const listNodes = vi.fn(async (includeArchived = false) => (includeArchived ? [archivedNode] : []));
     const client = {
-      listNodes: vi.fn(async () => [archivedNode]),
+      listNodes,
       listNodeCapabilities: vi.fn(async () => [capability("cap-old", 100, "degraded")]),
       nodeCheck,
     } as unknown as LuWuClient;
     render(<EntityPeekDrawer client={client} target={{ kind: "node", nodeId: "node-1" }} onClose={vi.fn()} />);
     const dialog = await screen.findByRole("dialog", { name: "节点速览" });
     await waitFor(() => expect(within(dialog).getByText("本机节点")).toBeTruthy());
+    expect(listNodes).toHaveBeenCalledWith(true);
 
     expect(within(dialog).getByText("已归档")).toBeTruthy();
     expect(within(dialog).queryByRole("button", { name: "发起观测检查" })).toBeNull();
@@ -238,8 +242,98 @@ describe("EntityPeekDrawer", () => {
     expect(within(dialog).getByText("confirmed")).toBeTruthy();
     expect(within(dialog).getByText("abc123")).toBeTruthy();
     expect(within(dialog).getByText("有未提交改动")).toBeTruthy();
-    expect(client.listBindings).toHaveBeenCalledWith("proj-1");
-    expect(client.listRepositories).toHaveBeenCalledWith("proj-1");
+    // #95：绑定、逻辑仓库与节点都连归档一起读。
+    expect(client.listBindings).toHaveBeenCalledWith("proj-1", true);
+    expect(client.listRepositories).toHaveBeenCalledWith("proj-1", true);
+    expect(client.listNodes).toHaveBeenCalledWith(true);
+  });
+
+  it("已归档的 Bot / 绑定 / 逻辑仓库 / 节点在速览里能查到，并显示「已归档」（#95）", async () => {
+    const archivedBot: BotView = { ...bot, archived_at: 11 };
+    const archivedNode: NodeView = { ...node, archived_at: 12 };
+    const archivedRepo = { ...repo, archived_at: 13 };
+    const archivedBinding = {
+      id: "bind-1",
+      project_id: "proj-1",
+      repo_id: "repo-1",
+      node_id: "node-1",
+      canonical_path: "/srv/luwu/repo",
+      path_key: "/srv/luwu/repo",
+      state: "confirmed",
+      observed_head: null,
+      observed_dirty: null,
+      observed_at: null,
+      revision: 2,
+      created_at: 1,
+      updated_at: 1,
+      archived_at: 14,
+    };
+    // 替身按真实接口语义：不带 includeArchived 时归档对象不在清单里。
+    const client = {
+      listBots: vi.fn(async (_projectId: string, includeArchived = false) =>
+        includeArchived ? [archivedBot] : [],
+      ),
+      listNodes: vi.fn(async (includeArchived = false) => (includeArchived ? [archivedNode] : [])),
+      listNodeCapabilities: vi.fn(async () => []),
+      listBindings: vi.fn(async (_projectId: string, includeArchived = false) =>
+        includeArchived ? [archivedBinding] : [],
+      ),
+      listRepositories: vi.fn(async (_projectId: string, includeArchived = false) =>
+        includeArchived ? [archivedRepo] : [],
+      ),
+    } as unknown as LuWuClient;
+    const view = render(
+      <EntityPeekDrawer
+        client={client}
+        target={{ kind: "bot", projectId: "proj-1", botId: "bot-1" }}
+        onClose={vi.fn()}
+      />,
+    );
+    let dialog = await screen.findByRole("dialog", { name: "Bot 速览" });
+    await waitFor(() => expect(within(dialog).getByText("实现 Bot")).toBeTruthy());
+    expect(within(dialog).getByText("已归档")).toBeTruthy();
+    expect(within(dialog).queryByText("没有找到这个 Bot。")).toBeNull();
+
+    view.rerender(
+      <EntityPeekDrawer
+        client={client}
+        target={{ kind: "node", nodeId: "node-1" }}
+        onClose={vi.fn()}
+      />,
+    );
+    dialog = await screen.findByRole("dialog", { name: "节点速览" });
+    await waitFor(() => expect(within(dialog).getByText("本机节点")).toBeTruthy());
+    expect(within(dialog).getByText("已归档")).toBeTruthy();
+    expect(within(dialog).queryByText("没有找到这个节点。")).toBeNull();
+    // 归档节点不出现观测检查写入口。
+    expect(within(dialog).queryByRole("button", { name: "发起观测检查" })).toBeNull();
+
+    view.rerender(
+      <EntityPeekDrawer
+        client={client}
+        target={{ kind: "binding", projectId: "proj-1", bindingId: "bind-1" }}
+        onClose={vi.fn()}
+      />,
+    );
+    dialog = await screen.findByRole("dialog", { name: "绑定速览" });
+    await waitFor(() => expect(within(dialog).getByText("/srv/luwu/repo")).toBeTruthy());
+    // 归档绑定同样解析出逻辑仓库与节点名（不是裸 ID），并标明已归档。
+    expect(within(dialog).getByText("luwu/core")).toBeTruthy();
+    expect(within(dialog).getByText("本机节点")).toBeTruthy();
+    expect(within(dialog).getByText("已归档")).toBeTruthy();
+    expect(within(dialog).queryByText("没有找到这个绑定。")).toBeNull();
+
+    view.rerender(
+      <EntityPeekDrawer
+        client={client}
+        target={{ kind: "repo", projectId: "proj-1", repoId: "repo-1" }}
+        onClose={vi.fn()}
+      />,
+    );
+    dialog = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    await waitFor(() => expect(within(dialog).getByText("luwu/core")).toBeTruthy());
+    expect(within(dialog).getByText("已归档")).toBeTruthy();
+    expect(within(dialog).queryByText("没有找到这个逻辑仓库。")).toBeNull();
   });
 
   it("逻辑仓库速览：逻辑键、默认基线与修订", async () => {

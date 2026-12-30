@@ -128,15 +128,16 @@ export function EntityPeekDrawer(props: EntityPeekDrawerProps): JSX.Element | nu
     async (current: PeekTarget): Promise<PeekSnapshot> => {
       switch (current.kind) {
         case "bot": {
+          // #95：归档 = 逻辑删除，但历史引用仍要能速览到（带「已归档」徽标），所以连归档一起读。
           const bots = await safeList<BotView>(() =>
-            typeof client.listBots === "function" ? client.listBots(current.projectId) : undefined,
+            typeof client.listBots === "function" ? client.listBots(current.projectId, true) : undefined,
           );
           return { kind: "bot", bot: bots.find((bot) => bot.id === current.botId) ?? null };
         }
         case "node": {
           const [nodes, capabilities] = await Promise.all([
             safeList<NodeView>(() =>
-              typeof client.listNodes === "function" ? client.listNodes() : undefined,
+              typeof client.listNodes === "function" ? client.listNodes(true) : undefined,
             ),
             safeList<CapabilityView>(() =>
               typeof client.listNodeCapabilities === "function"
@@ -153,15 +154,17 @@ export function EntityPeekDrawer(props: EntityPeekDrawerProps): JSX.Element | nu
         case "binding": {
           const [bindings, repos, nodes] = await Promise.all([
             safeList<BindingView>(() =>
-              typeof client.listBindings === "function" ? client.listBindings(current.projectId) : undefined,
+              typeof client.listBindings === "function"
+                ? client.listBindings(current.projectId, true)
+                : undefined,
             ),
             safeList<RepositoryView>(() =>
               typeof client.listRepositories === "function"
-                ? client.listRepositories(current.projectId)
+                ? client.listRepositories(current.projectId, true)
                 : undefined,
             ),
             safeList<NodeView>(() =>
-              typeof client.listNodes === "function" ? client.listNodes() : undefined,
+              typeof client.listNodes === "function" ? client.listNodes(true) : undefined,
             ),
           ]);
           const binding = bindings.find((item) => item.id === current.bindingId) ?? null;
@@ -177,7 +180,7 @@ export function EntityPeekDrawer(props: EntityPeekDrawerProps): JSX.Element | nu
         case "repo": {
           const repos = await safeList<RepositoryView>(() =>
             typeof client.listRepositories === "function"
-              ? client.listRepositories(current.projectId)
+              ? client.listRepositories(current.projectId, true)
               : undefined,
           );
           return { kind: "repo", repo: repos.find((item) => item.id === current.repoId) ?? null };
