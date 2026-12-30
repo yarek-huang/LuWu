@@ -1960,11 +1960,17 @@ export function mergeRunWorktree(
   prev: RunView["worktree"],
   status: RunWorktreeStatus,
 ): NonNullable<RunView["worktree"]> {
+  const cleanedAt = status.cleaned_at ?? prev?.cleaned_at ?? null;
+  const cleaned = Boolean(
+    status.cleaned || status.cleaned_at != null || prev?.cleaned || prev?.cleaned_at != null,
+  );
   return {
     branch: status.branch ?? prev?.branch ?? "",
     canonical_path: status.canonical_path || prev?.canonical_path || "",
     state: status.state || prev?.state || "",
     ...(status.head_oid ? { head_oid: status.head_oid } : prev?.head_oid ? { head_oid: prev.head_oid } : {}),
+    ...(cleanedAt != null ? { cleaned_at: cleanedAt } : {}),
+    ...(cleaned ? { cleaned: true } : {}),
   };
 }
 
@@ -2018,6 +2024,15 @@ export function RunFacts(props: RunFactsProps): JSX.Element {
   const wtBranch = worktree?.branch ?? inspect?.branch ?? "";
   const headOid = worktree?.head_oid ?? inspect?.head_oid ?? "";
   const worktreeKnown = Boolean(worktree || inspect);
+  // 工作树已经安全清理过（清理回执、刷新后的 run view 或现场读取任意一处为真）：
+  // 事实行明确标「已清理」，清理入口收起，不再重复渲染「清理工作树」。
+  const isWorktreeCleaned = Boolean(
+    worktree?.cleaned ||
+      worktree?.cleaned_at != null ||
+      inspect?.cleaned ||
+      inspect?.cleaned_at != null ||
+      cleanupResult?.cleaned,
+  );
   const needsDelivery = run.first_instruction?.claimed !== true;
   const canInspect = typeof client.inspectRunWorktree === "function";
   const canStopRun = typeof client.stopRun === "function";
@@ -2025,7 +2040,10 @@ export function RunFacts(props: RunFactsProps): JSX.Element {
   const canDeliver = typeof client.deliverFirstInstruction === "function";
   const showStop = run.active && canStopRun;
   const showCleanup =
-    (run.active === false || Boolean(run.release_proof_id)) && worktreeKnown && canCleanupRun;
+    (run.active === false || Boolean(run.release_proof_id)) &&
+    worktreeKnown &&
+    canCleanupRun &&
+    !isWorktreeCleaned;
 
   const refreshRun = async () => {
     if (typeof client.getRun !== "function") return;
@@ -2036,12 +2054,18 @@ export function RunFacts(props: RunFactsProps): JSX.Element {
     }
   };
 
+  // 在途的异步读取回来时要合并的是「此刻」的 run，而不是发起请求时闭包里那份
+  // 旧快照——否则并发刷新得到的更新会被旧 run 覆盖。
+  const runRef = useRef(run);
+  runRef.current = run;
+
   const runInspect = () => {
     if (!canInspect || inspectAction.busy) return;
     void inspectAction.run(async () => {
       const result = await client.inspectRunWorktree(run.run_id);
       setInspect(result.worktree);
-      onRunChange?.({ ...run, worktree: mergeRunWorktree(run.worktree, result.worktree) });
+      const current = runRef.current;
+      onRunChange?.({ ...current, worktree: mergeRunWorktree(current.worktree, result.worktree) });
     });
   };
 
@@ -2103,6 +2127,7 @@ export function RunFacts(props: RunFactsProps): JSX.Element {
               <span>
                 {wtPath ? <span className="mono">{wtPath}</span> : "—"}
                 {wtState ? `（${wtState}）` : ""}
+                {isWorktreeCleaned ? " · 已清理" : ""}
                 <br />
                 分支 <span className="mono">{wtBranch || "—"}</span> · 提交{" "}
                 {headOid ? (
@@ -2276,21 +2301,29 @@ export function RunFacts(props: RunFactsProps): JSX.Element {
       {stopResult && (
         <div className="result" role="region" aria-label="停止结果">
           <p className="result__headline">
-            停止请求 {stopResult.action} · 状态 {stopResult.state} · {stopResult.released ? "已释放" : "尚未确认停止"}
+            {stopResult.already_ended
+              ? `停止请求 ${stopResult.action} · 执行此前已结束（无需再停止）`
+              : `停止请求 ${stopResult.action} · 状态 ${stopResult.state} · ${stopResult.released ? "已释放" : "尚未确认停止"}`}
           </p>
           <Facts
             rows={[
-              ["停止意图", <span className="mono">{stopResult.stop_intent_id}</span>],
+              ...(stopResult.already_ended
+                ? ([["执行状态", "执行此前已结束（无需再停止）"]] as [string, React.ReactNode][])
+                : []),
+              ["停止意图", <span className="mono">{stopResult.stop_intent_id || "—"}</span>],
               ["动作", stopActionLabel(stopResult.action)],
               ["状态", stopResult.state],
-              ["是否释放", stopResult.released ? "已释放" : "未释放"],
+              [
+                "是否释放",
+                stopResult.already_ended ? "此前已结束，无需再释放" : stopResult.released ? "已释放" : "未释放",
+              ],
               ...(stopResult.release_proof_id
                 ? ([["释放证明", <span className="mono">{stopResult.release_proof_id}</span>]] as [string, React.ReactNode][])
                 : []),
               ["说明", stopResult.detail || "—"],
             ]}
           />
-          {!stopResult.released && (
+          {!stopResult.released && !stopResult.already_ended && (
             <p className="label" role="status">
               尚未确认停止，仍占用分工：回执只是请求，服务端核对确认结束之后才会释放。
             </p>

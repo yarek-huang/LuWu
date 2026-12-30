@@ -1249,6 +1249,23 @@ func (s *Service) ReconcileIn(ctx context.Context, tx *sql.Tx, in ReconcileInput
 			return out, err
 		}
 		released = true
+		if decision.Action == runtime.ReconcileProvenEnded {
+			// 核对确认执行已经结束：同一次尝试上还挂着的停止意图一并确认，
+			// 不让它们永远停在 requested / pending 上。
+			intents, ierr := s.deps.Store.ListStopIntentsForRun(ctx, tx, run.ID)
+			if ierr != nil {
+				return out, ierr
+			}
+			for _, intent := range intents {
+				if intent.State == sqlite.StopStateConfirmed {
+					continue
+				}
+				if serr := s.deps.Store.SetStopIntentState(ctx, tx, intent.ID,
+					sqlite.StopStateConfirmed, "经核对确认执行已结束"); serr != nil && !errors.Is(serr, sqlite.ErrConflict) {
+					return out, serr
+				}
+			}
+		}
 	default:
 		// Still unknown: keep the qualification, record that a check ran, and
 		// hand the question to a person.

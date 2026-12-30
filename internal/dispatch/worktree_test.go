@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -76,6 +77,43 @@ func TestInspectWorktreeWritesHeadsAndCheckedAtBack(t *testing.T) {
 	}
 	if !dirty.Dirty || len(dirty.Entries) != 2 {
 		t.Fatalf("脏条目 = %+v", dirty)
+	}
+}
+
+// TestInspectWorktreeOnRecoveryCopyDoesNotWrite：恢复只读副本（安装处于
+// ModeRecovery）上，检查只做只读观测，不写回 worktrees 的 head/checked_at。
+func TestInspectWorktreeOnRecoveryCopyDoesNotWrite(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFixture(t)
+	runID, wtPath := f.seedRun(runSpec{Attempt: true})
+	// 恢复副本：安装记录被新身份接管并锁为只读恢复模式。
+	mustWriteTx(t, f.store, func(ctx context.Context, tx *sql.Tx) error {
+		return f.store.TakeInstallation(ctx, tx, "install-recovery", f.clock.Now().UnixMilli())
+	})
+	head := strings.Repeat("d", 40)
+	ws := &fakeWorkspaces{status: gitops.WorktreeStatus{
+		Path: wtPath, Branch: "task/t1/a1/" + runID, HeadOID: head,
+		HeadSubject: "只读副本上观测到的提交", Checked: true,
+		ObservedAt: f.clock.Now(),
+	}}
+	svc := f.service(newFakeNode(f.identity), ws, Options{})
+
+	inspection, err := svc.InspectWorktree(ctx, runID)
+	if err != nil {
+		t.Fatalf("InspectWorktree on recovery copy: %v", err)
+	}
+	if !inspection.Checked || inspection.HeadOID != head || inspection.HeadAlgorithm != "sha1" {
+		t.Fatalf("只读观测结果 = %+v，期望带出观测到的 HEAD", inspection)
+	}
+	if inspection.CheckedAt != 0 {
+		t.Fatalf("只读副本不应写回 checked_at，观测返回 %d", inspection.CheckedAt)
+	}
+	wt, err := f.store.WorktreeForRun(ctx, f.store.Read(), runID)
+	if err != nil {
+		t.Fatalf("read worktree: %v", err)
+	}
+	if wt.HeadOID != nil || wt.HeadCheckedAt != nil {
+		t.Fatalf("只读副本上发生了写库：head_oid=%v head_checked_at=%v", wt.HeadOID, wt.HeadCheckedAt)
 	}
 }
 

@@ -164,3 +164,59 @@ func TestResumeFirstInstructionRetriesRebuildsWaitingRuns(t *testing.T) {
 		t.Fatalf("未 acknowledged 的执行不应被投递: %v", err)
 	}
 }
+
+// TestReconcileProvenEndedConfirmsPendingStopIntents：核对确认执行已结束（proven_ended）
+// 时，这次尝试上还挂着的停止意图（requested / pending）一并置为 confirmed，并写明
+// 是经核对确认结束；已经 confirmed 的意图保持原样，proven_not_started 不动停止意图。
+func TestReconcileProvenEndedConfirmsPendingStopIntents(t *testing.T) {
+	ctx := context.Background()
+	f := newTestFixture(t)
+	runID, _ := f.seedRun(runSpec{Attempt: true})
+	now := f.clock.Now().UnixMilli()
+	mustWriteTx(t, f.store, func(ctx context.Context, tx *sql.Tx) error {
+		for _, in := range []sqlite.StopIntent{
+			{ID: "intent-pending", RunID: runID, Action: sqlite.StopInterrupt, Reason: "用户中断",
+				State: sqlite.StopStatePending, RequestedBy: f.actorID, RequestedAt: now, Detail: "中断"},
+			{ID: "intent-requested", RunID: runID, Action: sqlite.StopTerminate, Reason: "用户终止",
+				State: sqlite.StopStateRequested, RequestedBy: f.actorID, RequestedAt: now, Detail: "终止"},
+			{ID: "intent-confirmed", RunID: runID, Action: sqlite.StopTerminate, Reason: "早已确认",
+				State: sqlite.StopStateConfirmed, RequestedBy: f.actorID, RequestedAt: now, Detail: "原备注"},
+		} {
+			if err := f.store.InsertStopIntent(ctx, tx, in); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	node := newFakeNode(f.identity)
+	node.setRecords(finishedRecordOf(t, f, runID))
+	svc := f.service(node, cleanResidual(), Options{})
+
+	results, err := svc.ReconcileActiveOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReconcileActiveOnce: %v", err)
+	}
+	if len(results) != 1 || results[0].RunID != runID || results[0].Action != "proven_ended" {
+		t.Fatalf("核对结果 = %+v，期望 proven_ended", results)
+	}
+	intents, err := f.store.ListStopIntentsForRun(ctx, f.store.Read(), runID)
+	if err != nil {
+		t.Fatalf("read stop intents: %v", err)
+	}
+	byID := map[string]sqlite.StopIntent{}
+	for _, in := range intents {
+		byID[in.ID] = in
+	}
+	for _, id := range []string{"intent-pending", "intent-requested"} {
+		got, ok := byID[id]
+		if !ok {
+			t.Fatalf("停止意图 %s 不见了: %+v", id, intents)
+		}
+		if got.State != sqlite.StopStateConfirmed || got.Detail != "经核对确认执行已结束" {
+			t.Fatalf("停止意图 %s = state:%q detail:%q，期望 confirmed 并写明经核对确认结束", id, got.State, got.Detail)
+		}
+	}
+	if got := byID["intent-confirmed"]; got.State != sqlite.StopStateConfirmed || got.Detail != "原备注" {
+		t.Fatalf("已确认的停止意图被改写了: %+v", got)
+	}
+}

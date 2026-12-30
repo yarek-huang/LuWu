@@ -25,7 +25,7 @@ func archivedInput() preflight.Input {
 		Bot:        preflight.BotInput{ID: "bot-1", Name: "Bot", Enabled: true, MaxConcurrency: 1},
 		BotVersion: &preflight.BotVersionInput{
 			ID: "bv-1", Number: 1, Role: "backend", AllowedTools: []string{"claude-code"},
-			Tool: preflight.ToolChoice{Name: "claude-code", Mode: "interactive-pty"},
+			Tool:       preflight.ToolChoice{Name: "claude-code", Mode: "interactive-pty"},
 			CostSource: preflight.CostSource{Category: preflight.CostSubscription, Known: true},
 			Budget:     preflight.BudgetConfig{InputLimitBytes: 8192, ReservedOutputBytes: 512, ReservedSystemBytes: 256},
 		},

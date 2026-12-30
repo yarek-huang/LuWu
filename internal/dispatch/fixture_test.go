@@ -103,6 +103,11 @@ func newTestFixture(t *testing.T) *testFixture {
 	f.renderedDigest = digest
 
 	head := strings.Repeat("b", 40)
+	mustWriteTx(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		// 正常安装启动时总会有一条安装记录（空库由 prepareInstallation 写入
+		// active 模式）；夹具补齐它，让写路径的安装模式判断与真实库一致。
+		return st.InsertInstallation(ctx, tx, "install-fixture", sqlite.ModeActive, now)
+	})
 	var ident sqlite.Identity
 	mustWriteTx(t, st, func(ctx context.Context, tx *sql.Tx) error {
 		var err error

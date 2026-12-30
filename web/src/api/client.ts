@@ -860,7 +860,15 @@ export type RunView = {
   release_proof_id: string;
   created_at: number;
   updated_at: number;
-  worktree?: { branch: string; canonical_path: string; state: string; head_oid?: string; detail?: string };
+  worktree?: {
+    branch: string;
+    canonical_path: string;
+    state: string;
+    head_oid?: string;
+    detail?: string;
+    cleaned_at?: number | null;
+    cleaned?: boolean;
+  };
   launch?: {
     claimed_at: number;
     sent_at?: number | null;
@@ -964,6 +972,8 @@ export type StopRunResult = {
   released: boolean;
   release_proof_id?: string;
   detail?: string;
+  /** 为真表示这次请求前执行就已结束：没有写新的停止意图，也没有待确认动作。 */
+  already_ended?: boolean;
 };
 
 /** 一次运行工作树的现场状态（worktree-inspect 的 worktree 字段）。 */
