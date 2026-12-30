@@ -821,6 +821,9 @@ function ProjectDetail(props: {
   const [showArchivedBots, setShowArchivedBots] = useState(false);
   const [showArchivedMaterials, setShowArchivedMaterials] = useState(false);
   const [nodes, setNodes] = useState<NodeView[]>([]);
+  // #95：归档节点不在默认节点清单里，但分发作业卡要按「作业所属节点是否已归档」收起写按钮，
+  // 所以另留一份归档节点；nodes 本身仍只含未归档节点（下拉与就绪跑道口径不变）。
+  const [archivedNodes, setArchivedNodes] = useState<NodeView[]>([]);
   const [error, setError] = useState<string | null>(null);
   // 就绪跑道的收起 / 展开由用户决定；null 表示还没手动切过，按「未全齐就展开」走。
   // 不写 localStorage：保持本页无存储的既有行为。
@@ -851,14 +854,15 @@ function ProjectDetail(props: {
         showArchivedRepos ? client.listRepositories(project.id, true) : client.listRepositories(project.id),
         showArchivedBindings ? client.listBindings(project.id, true) : client.listBindings(project.id),
         showArchivedBots ? client.listBots(project.id, true) : client.listBots(project.id),
-        client.listNodes().catch(() => [] as NodeView[]),
+        client.listNodes(true).catch(() => [] as NodeView[]),
         materialList,
       ]);
       if (ticket !== loadRef.current) return;
       setRepositories(repos);
       setBindings(binds);
       setBots(botList);
-      setNodes(nodeList);
+      setNodes(nodeList.filter((item) => item.archived_at == null));
+      setArchivedNodes(nodeList.filter((item) => item.archived_at != null));
       setMaterials(materialRows);
     } catch (err) {
       if (ticket !== loadRef.current) return;
@@ -1126,6 +1130,7 @@ function ProjectDetail(props: {
             projectId={project.id}
             repositories={repositories}
             nodes={nodes}
+            archivedNodes={archivedNodes}
             bindings={bindings}
             canDistribute={canDistribute}
             projectArchived={archivedProject}
@@ -1188,6 +1193,8 @@ function RepositorySection(props: {
   projectId: string;
   repositories: RepositoryView[] | null;
   nodes: NodeView[];
+  /** 已归档节点（#95）：只用于判定分发作业所属节点已归档，不参与节点下拉。 */
+  archivedNodes?: NodeView[];
   bindings: BindingView[] | null;
   /** 分发入口只在托管路径显式启用、且客户端有分发接口时才出现。 */
   canDistribute: boolean;
@@ -1203,6 +1210,7 @@ function RepositorySection(props: {
     projectId,
     repositories,
     nodes,
+    archivedNodes = [],
     bindings,
     canDistribute,
     projectArchived = false,
@@ -1525,6 +1533,7 @@ function RepositorySection(props: {
           projectId={projectId}
           repo={distributing}
           nodes={nodes}
+          archivedNodes={archivedNodes}
           bindings={bindings}
           onClose={() => setDistributing(null)}
           onChanged={onChanged}
@@ -1789,11 +1798,13 @@ function DistributionDrawer(props: {
   projectId: string;
   repo: RepositoryView;
   nodes: NodeView[];
+  /** 已归档节点（#95）：节点不在未归档清单里时，靠它认出作业所属节点已归档。 */
+  archivedNodes?: NodeView[];
   bindings: BindingView[] | null;
   onClose: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, repo, nodes, bindings, onClose, onChanged } = props;
+  const { client, projectId, repo, nodes, archivedNodes = [], bindings, onClose, onChanged } = props;
   const [nodeId, setNodeId] = useState("");
   const [path, setPath] = useState("");
   const [remote, setRemote] = useState("");
@@ -2235,8 +2246,9 @@ function DistributionDrawer(props: {
             <ProvisionJobPanel
               job={job}
               label="分发步骤日志"
-              // 任务所属节点归档时，抽屉里的任务卡同样只留只读路径（#89）。
-              archived={nodes.some((item) => item.id === job.node_id && item.archived_at != null)}
+              // 任务所属节点归档时，抽屉里的任务卡同样只留只读路径（#89 / #95）：
+              // 归档节点不在未归档清单里，要看带归档读回来的那一份。
+              archived={archivedNodes.some((item) => item.id === job.node_id)}
               busy={jobAction.busy}
               cancelLabel="取消分发"
               retryLabel="重试分发"

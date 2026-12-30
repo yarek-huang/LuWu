@@ -657,4 +657,39 @@ describe("项目页：分发到节点", () => {
     const drawer = await openDistributionDrawer();
     expect(within(drawer).queryByRole("button", { name: "管理钥匙与主机信任" })).toBeNull();
   });
+
+  it("分发作业所属节点后来归档：任务卡显示「已归档」并收起取消 / 重试，归档节点不进可选下拉（#95）", async () => {
+    // 替身按真实接口语义：不带 include_archived 时拿不到归档节点。
+    let archived = false;
+    const listNodes = vi.fn(async (includeArchived = false) => {
+      if (!archived) return [node];
+      return includeArchived ? [{ ...node, archived_at: 9 }] : [];
+    });
+    const running = job({ state: "running" });
+    const client = makeClient({
+      listNodes,
+      distributeRepository: vi.fn(async () => {
+        archived = true;
+        return running;
+      }),
+      getProvisionJob: vi.fn(async () => running),
+    });
+    await openRepos(client);
+    const drawer = await openDistributionDrawer();
+    // 归档前：节点在下拉里可选。
+    expect((within(drawer).getByLabelText("分发到节点") as HTMLSelectElement).textContent).toContain("本机");
+
+    fillDistribution(drawer);
+    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
+    const panel = await within(drawer).findByRole("region", { name: "分发步骤日志" });
+
+    // 提交成功后父页重读节点清单（带归档）：节点已归档 → 任务卡只留只读路径。
+    await waitFor(() => expect(within(panel).getByText("已归档")).toBeTruthy());
+    expect(within(panel).queryByRole("button", { name: "取消分发" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: /重试分发/ })).toBeNull();
+    // 归档节点不再出现在可选下拉里（下拉只列未归档节点）。
+    expect((within(drawer).getByLabelText("分发到节点") as HTMLSelectElement).textContent).not.toContain(
+      "本机",
+    );
+  });
 });

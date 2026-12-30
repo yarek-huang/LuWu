@@ -541,6 +541,66 @@ describe("终端面板的接管与释放边界", () => {
     expect(screen.getByText(/可写 · epoch 7/)).toBeTruthy();
   });
 
+  it("全新终端的 takeover epoch 是 0：收到 attached 后「接管输入」可点并带 expectedEpoch 0 授权（#95）", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    const takeoverButton = (): HTMLButtonElement =>
+      screen.getByRole("button", { name: "接管输入" }) as HTMLButtonElement;
+    // 还没收到服务端 attached 控制帧：接管按钮不给点。
+    expect(takeoverButton().disabled).toBe(true);
+
+    await act(async () => {
+      f.sockets[0]!.push({
+        type: "attached",
+        session_id: "ses-1",
+        writable: false,
+        control_epoch: 0,
+        credit_bytes: 1024,
+      });
+    });
+    // 从未被接管过（epoch 0）正是最该能接管的时候：按钮不再被 epoch 锁死。
+    expect(takeoverButton().disabled).toBe(false);
+
+    await act(async () => {
+      takeoverButton().click();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(f.grant).toHaveBeenCalledTimes(1);
+    // 第三个参数是 expectedEpoch：服务端此刻报的就是 0。
+    expect(f.grant.mock.calls[0]?.[2]).toBe(0);
+    // 第四个参数是 takeover：false —— 走普通接管而不是强制抢占。
+    expect(f.grant.mock.calls[0]?.[3]).toBe(false);
+    expect(screen.getByText(/可写 · epoch 7/)).toBeTruthy();
+    // 拿到写权之后「接管输入」回到禁用。
+    expect(takeoverButton().disabled).toBe(true);
+  });
+
+  it("已可写时「接管输入」保持禁用；断线后它也不可点（#95）", async () => {
+    const f = fixture();
+    render(pane(f, "ses-1"));
+    await settle();
+    await act(async () => {
+      f.sockets[0]!.push({
+        type: "attached",
+        session_id: "ses-1",
+        writable: true,
+        control_epoch: 3,
+        credit_bytes: 1024,
+      });
+    });
+    const takeover = (): HTMLButtonElement =>
+      screen.getByRole("button", { name: "接管输入" }) as HTMLButtonElement;
+    expect(takeover().disabled).toBe(true);
+
+    await act(async () => {
+      f.sockets[0]!.push({ type: "close", session_id: "ses-1", reason: "exited" });
+    });
+    expect(screen.getByText("只读")).toBeTruthy();
+    // 断线之后没有可用的控制帧：接管输入保持禁用，重新连接后再按新连接接管。
+    expect(takeover().disabled).toBe(true);
+  });
+
   it("卸载就取消在途的取票：signal 被 abort，不只是忽略结果", async () => {
     const signals: AbortSignal[] = [];
     const f = fixture((_sessionId, signal) => {
