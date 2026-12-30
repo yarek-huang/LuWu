@@ -46,6 +46,11 @@ const (
 // host key they verified themselves. CredentialRef is a reference to a
 // credential recorded outside this database — never a secret — and HostKey is
 // the public host key, pinned so no job can be redirected to another machine.
+//
+// ArchivedAt marks the registration of an archived node: the row is never
+// deleted (the record of what was trusted stays readable) and while it is
+// archived it holds neither its connection reference nor its host and port, so
+// another node can be registered there.
 type ProvisionProfile struct {
 	NodeID        string
 	ConnectionRef string
@@ -57,6 +62,7 @@ type ProvisionProfile struct {
 	AllowedRoot   string
 	CreatedAt     int64
 	UpdatedAt     int64
+	ArchivedAt    *int64
 }
 
 // ProvisionJob is one assembly or distribution job. Everything in the request
@@ -119,7 +125,8 @@ func (s *Store) InsertProvisionProfile(ctx context.Context, q Querier, p Provisi
 	return nil
 }
 
-// ProvisionProfile reads the managed connection of one node.
+// ProvisionProfile reads the managed connection of one node. It answers about
+// the node's own registration, archived or not: a node keeps its record.
 func (s *Store) ProvisionProfile(ctx context.Context, q Querier, nodeID string) (*ProvisionProfile, error) {
 	row := q.QueryRowContext(ctx, provisionProfileSelect+` WHERE node_id = ?`, nodeID)
 	p, err := scanProvisionProfile(row)
@@ -132,7 +139,9 @@ func (s *Store) ProvisionProfile(ctx context.Context, q Querier, nodeID string) 
 	return p, nil
 }
 
-// ListProvisionProfiles returns every registered managed connection.
+// ListProvisionProfiles returns every registered managed connection, archived
+// ones included under their ArchivedAt mark: the managed view has always listed
+// a registration until the node list says otherwise.
 func (s *Store) ListProvisionProfiles(ctx context.Context, q Querier) ([]ProvisionProfile, error) {
 	rows, err := q.QueryContext(ctx, provisionProfileSelect+` ORDER BY created_at ASC, node_id ASC`)
 	if err != nil {
@@ -174,13 +183,20 @@ func (s *Store) SetProvisionCredentialRef(ctx context.Context, q Querier, nodeID
 }
 
 const provisionProfileSelect = `SELECT node_id, connection_ref, host, port, ssh_user, credential_ref,
-	host_key, allowed_root, created_at, updated_at FROM managed_node_profiles`
+	host_key, allowed_root, created_at, updated_at, archived_at FROM managed_node_profiles`
 
 func scanProvisionProfile(row scanner) (*ProvisionProfile, error) {
-	var p ProvisionProfile
+	var (
+		p        ProvisionProfile
+		archived sql.NullInt64
+	)
 	if err := row.Scan(&p.NodeID, &p.ConnectionRef, &p.Host, &p.Port, &p.User,
-		&p.CredentialRef, &p.HostKey, &p.AllowedRoot, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.CredentialRef, &p.HostKey, &p.AllowedRoot, &p.CreatedAt, &p.UpdatedAt, &archived); err != nil {
 		return nil, err
+	}
+	if archived.Valid {
+		v := archived.Int64
+		p.ArchivedAt = &v
 	}
 	return &p, nil
 }

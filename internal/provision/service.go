@@ -334,6 +334,10 @@ func (s *Service) Recover(ctx context.Context) ([]string, error) {
 // so a restarted service can call the nodes it was allowed to call without
 // asking again. A read-only (recovery) start must not call it: no connection is
 // registered and no assembly is resumed there.
+//
+// An archived node's registration is skipped: archiving dropped it from the
+// runtime registry on purpose, and a restart must not quietly put a connection
+// to a node nobody has any more back in force (issue #87).
 func (s *Service) RegisterStored(ctx context.Context) (int, error) {
 	if !s.Enabled() {
 		return 0, nil
@@ -344,6 +348,9 @@ func (s *Service) RegisterStored(ctx context.Context) (int, error) {
 	}
 	registered := 0
 	for _, p := range profiles {
+		if p.ArchivedAt != nil {
+			continue
+		}
 		if err := s.conn.Register(profileOf(p)); err != nil {
 			return registered, fmt.Errorf("provision: 登记节点 %s 的受管连接失败: %w", p.NodeID, err)
 		}
