@@ -835,8 +835,14 @@ function NodeDetail(props: {
       <div style={{ marginTop: 14 }}>
         {tab === "endpoints" && (
           <>
+            {/* 归档 = 逻辑删除（#88）：端点与检查的写入口全部收起，只留只读的端点清单。 */}
+            {archived && (
+              <p className="label section__note" role="note">
+                节点已归档：端点与检查都只读，恢复节点后才能追加 / 移除端点或发起检查。
+              </p>
+            )}
             <EndpointSection client={client} node={node} onChanged={onChanged} />
-            <CheckSection client={client} node={node} onChecked={onChecked} />
+            {!archived && <CheckSection client={client} node={node} onChecked={onChecked} />}
           </>
         )}
         {tab === "capabilities" && <CapabilitySection capabilities={capabilities} />}
@@ -936,8 +942,11 @@ function EndpointSection(props: {
   const [open, setOpen] = useState(false);
   const [endpointRef, setEndpointRef] = useState("");
   const addEndpoint = useAction();
+  // 归档节点 = 逻辑删除（#88）：端点清单只读，追加 / 移除都不再出现。
+  const archived = node.archived_at != null;
   // 移除端点：只在至少还有一个别的入口、且客户端实现了 deleteNodeEndpoint 时才出现（#83）。
-  const canRemoveEndpoint = hasClientMethod(client, "deleteNodeEndpoint") && node.endpoints.length > 1;
+  const canRemoveEndpoint =
+    !archived && hasClientMethod(client, "deleteNodeEndpoint") && node.endpoints.length > 1;
   const [removingEndpoint, setRemovingEndpoint] = useState<NodeEndpointView | null>(null);
   const removeEndpoint = useAction();
 
@@ -978,10 +987,12 @@ function EndpointSection(props: {
     <section className="section" aria-label="端点">
       <div className="panel__head">
         <h4 className="section__title">端点</h4>
-        <button type="button" className="button button--sm" onClick={openDialog}>
-          <IconPlus size={14} />
-          追加端点
-        </button>
+        {!archived && (
+          <button type="button" className="button button--sm" onClick={openDialog}>
+            <IconPlus size={14} />
+            追加端点
+          </button>
+        )}
       </div>
       <p className="label section__note">
         追加的入口与已有入口共享这个节点的身份、路径保护与资源占用。
@@ -1548,7 +1559,8 @@ function ManagedAccessSection(props: {
                 />
               </div>
               <div className="row__actions">
-                {canUpdateCredential && (
+                {/* 归档节点的画像只读（#88）：更换凭据与重新装配都是写入口，恢复节点后才出现。 */}
+                {!archivedNode(profile.node_id) && canUpdateCredential && (
                   <button
                     type="button"
                     className="button button--sm"
@@ -1557,21 +1569,23 @@ function ManagedAccessSection(props: {
                     更换凭据
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="button button--sm"
-                  onClick={() =>
-                    onOpenDrawer({
-                      nodeId: profile.node_id,
-                      host: profile.host,
-                      port: profile.port,
-                      user: profile.user,
-                      credentialRef: profile.credential_ref,
-                    })
-                  }
-                >
-                  重新装配
-                </button>
+                {!archivedNode(profile.node_id) && (
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() =>
+                      onOpenDrawer({
+                        nodeId: profile.node_id,
+                        host: profile.host,
+                        port: profile.port,
+                        user: profile.user,
+                        credentialRef: profile.credential_ref,
+                      })
+                    }
+                  >
+                    重新装配
+                  </button>
+                )}
               </div>
             </li>
           ))}
@@ -2058,11 +2072,14 @@ function ManagedNodeDrawer(props: {
                   onChange={(ev) => setExistingNodeId(ev.target.value)}
                 >
                   <option value="">选择节点</option>
-                  {nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.display_name}
-                    </option>
-                  ))}
+                  {/* 归档节点不能作为装配目标（#88）：它是逻辑删除，要从候选里拿掉。 */}
+                  {nodes
+                    .filter((node) => node.archived_at == null)
+                    .map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.display_name}
+                      </option>
+                    ))}
                 </Select>
               </Field>
               {existingNode ? (
