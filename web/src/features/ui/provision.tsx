@@ -214,6 +214,8 @@ export type ProvisionJobPanelProps = {
   /** 面板的无障碍名称，例如「装配步骤日志」。 */
   label: string;
   busy?: boolean;
+  /** 任务所属节点已归档时，标题行带「已归档」徽标（只有打开了「显示已归档」才会看到）。 */
+  archived?: boolean;
   cancelLabel?: string;
   retryLabel?: string;
   /** resolveLabel 是结束未知作业那一步的按钮文案。 */
@@ -250,6 +252,7 @@ export function ProvisionJobPanel(props: ProvisionJobPanelProps): JSX.Element {
     <section className="result" aria-label={props.label}>
       <div className="row__headline">
         {jobStateBadge(job.state)}
+        {props.archived && <span className="badge">已归档</span>}
         <span className="label mono">{job.id}</span>
         <CopyButton value={job.id} label="复制任务 ID" />
         {kindText !== "" && (
