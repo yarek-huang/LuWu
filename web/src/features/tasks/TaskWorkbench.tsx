@@ -52,6 +52,7 @@ import {
   type PrerequisiteDraft,
 } from "./AssignmentPanel";
 import { BindingQuickCreateDialog, BotQuickCreateDialog } from "./QuickCreateDrawers";
+import { CopyTaskStructureDrawer } from "./QuickRunDrawer";
 import { TerminalDock } from "./TerminalDock";
 
 export type TaskWorkbenchProps = {
@@ -68,6 +69,10 @@ export type TaskWorkbenchProps = {
    * 工作台 / 分工 / 验收的写入口全收起，只留只读与查看。
    */
   projectArchived?: boolean;
+  /** 工作台写动作或事件刷新之后通知外层（任务页左列据此同步刷新， #98）。 */
+  onChanged?: () => void;
+  /** 外层能把指定任务设为当前任务时（复制任务结构成功后「打开新任务」， #98）。 */
+  onOpenTask?: (taskId: string) => void;
 };
 
 type WorkbenchTab = "assignments" | "acceptance" | "cancel";
@@ -178,7 +183,11 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [cancelled, setCancelled] = useState<TaskCancelView | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
+  const [copyOpen, setCopyOpen] = useState(false);
   const loadRef = useRef(0);
+  // 外层通知（任务页左列同步刷新）：用 ref 传，避免改写 refresh 的依赖把整页反复重载。
+  const onChangedRef = useRef(props.onChanged);
+  onChangedRef.current = props.onChanged;
   const createAssignment = useAction();
   const cancelAction = useAction();
   const editTaskAction = useAction();
@@ -218,6 +227,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       setNodes(nodeList ?? []);
       setAcceptanceReview(reviewView ?? null);
       setOptionsReady(true);
+      // 写动作与事件刷新都在这里收口：顺带通知外层（任务页左列据此同步刷新，#98）。
+      onChangedRef.current?.();
     } catch (err) {
       if (ticket !== loadRef.current) return;
       setLoadError(describeError(err));
@@ -233,6 +244,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
     setBotQuickOpen(false);
     setBindingQuickOpen(false);
     setEditTaskOpen(false);
+    setCopyOpen(false);
     setCreatePrereqs([]);
     setCreatePrereqError(null);
     setNodes([]);
@@ -339,6 +351,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const canArchiveTask =
     typeof client.archiveTask === "function" && !writesClosed && (task.active_run_count ?? 0) === 0;
   const canRestoreTask = typeof client.restoreTask === "function" && archivedTask;
+  // 复制任务结构（#98）：归档（逻辑删除）后不提供；只新建对象，不动模板任务。
+  const canCopyStructure = !writesClosed && typeof client.createTask === "function";
 
   const submitRestoreTask = () => {
     if (restoreTaskAction.busy) return;
@@ -398,6 +412,18 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
               onClick={() => void submitRestoreTask()}
             >
               恢复任务（取消归档）
+            </button>
+          )}
+          {canCopyStructure && (
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={() => {
+                editTaskAction.clear();
+                setCopyOpen(true);
+              }}
+            >
+              复制任务结构
             </button>
           )}
           {props.onOpenDetail && (
@@ -1096,6 +1122,24 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           setForm((prev) => ({ ...prev, bindingId: created.id }));
         }}
       />
+
+      {/* 复制任务结构（#98）：新建一个任务并复制分工结构，不复制验收结论 / 执行记录 / 交付。 */}
+      {canCopyStructure && (
+        <CopyTaskStructureDrawer
+          client={client}
+          open={copyOpen}
+          task={task}
+          onClose={() => setCopyOpen(false)}
+          onOpenTask={
+            props.onOpenTask
+              ? (taskId) => {
+                  setCopyOpen(false);
+                  props.onOpenTask?.(taskId);
+                }
+              : undefined
+          }
+        />
+      )}
 
       <EntityPeekDrawer
         client={client}

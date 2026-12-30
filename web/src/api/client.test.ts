@@ -800,6 +800,60 @@ describe("#97 v0.2.5 运行控制与受管包接口：路径、动词、头、�
   });
 });
 
+describe("首条指令投递（#98）", () => {
+  it("deliverFirstInstruction 走 POST 写约定（CSRF + 幂等键，不带 If-Match），原样带回归执", async () => {
+    const delivery = {
+      run_id: "run-1",
+      claimed: false,
+      already_claimed: false,
+      state: "",
+      verdict: "not_ready",
+      reasons: ["status_not_reported"],
+      refused_by: "",
+      sent: false,
+      work_started_reported: null,
+      target_address: "node-1:pty/3",
+      detail: "会话还没有自报就绪状态",
+      may_redeliver: false,
+    };
+    const { client, calls } = clientWith({ run: { run_id: "run-1", revision: 5 }, instruction_delivery: delivery });
+    const result = await client.deliverFirstInstruction("run-1");
+
+    expect(calls[0]?.url).toBe("/api/v1/runs/run-1/first-instruction-deliveries");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.headers["X-LuWu-CSRF"]).toBe("csrf-1");
+    expect(calls[0]?.init.headers["Idempotency-Key"]).toMatch(/^web-/);
+    expect(calls[0]?.init.headers["If-Match"]).toBeUndefined();
+    // 回执的 verdict / reasons / detail 一字不改地交给页面。
+    expect(result.delivery).toEqual(delivery);
+    expect(result.run).toEqual({ run_id: "run-1", revision: 5 });
+  });
+
+  it("deliverFirstInstruction 对 runId 做路径转义，并把已投递回执原样带回", async () => {
+    const delivery = {
+      run_id: "run/1",
+      claimed: true,
+      already_claimed: false,
+      state: "claimed",
+      verdict: "ready",
+      reasons: ["agent_reported_idle"],
+      refused_by: "",
+      sent: true,
+      work_started_reported: false,
+      target_address: "node-1:pty/1",
+      detail: "",
+      may_redeliver: false,
+    };
+    const { client, calls } = clientWith({ instruction_delivery: delivery });
+    const result = await client.deliverFirstInstruction("run/1");
+
+    expect(calls[0]?.url).toBe("/api/v1/runs/run%2F1/first-instruction-deliveries");
+    expect(result.delivery.claimed).toBe(true);
+    expect(result.delivery.verdict).toBe("ready");
+    expect(result.run).toBeUndefined();
+  });
+});
+
 /** rejectingFetch 模拟服务端错误信封：非 2xx 响应里带 error，客户端应抛出 ApiFailure。 */
 function rejectingFetch(
   status: number,
