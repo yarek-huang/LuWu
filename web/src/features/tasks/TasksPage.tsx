@@ -128,9 +128,16 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   useEffect(() => {
     void (async () => {
       try {
-        const page = await client.listProjects();
-        setProjects(page.projects);
-        setProjectId((current) => current || props.initialProjectId || page.projects[0]?.id || "");
+        // 归档项目 = 逻辑删除（#90）：项目清单必须带上已归档项目（include_archived=1），
+        // 否则真实后端只返回未归档项目，当前项目一旦归档就判定不出来，写入口会留在界面上。
+        const page = await client.listProjects(true);
+        const list = page.projects ?? [];
+        setProjects(list);
+        // 没指定项目时默认选第一个未归档项目：不替人挑一个归档项目来写。
+        setProjectId(
+          (current) =>
+            current || props.initialProjectId || list.find((item) => item.archived_at == null)?.id || "",
+        );
       } catch (err) {
         setLoadError(describeError(err));
       }
@@ -152,9 +159,10 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     if (name === "" || typeof client.createProject !== "function") return;
     void createProject.run(async () => {
       const created = await client.createProject(name);
-      const page = await client.listProjects();
-      const list = page.projects ?? [];
-      setProjects(list.some((item) => item.id === created.id) ? list : [...list, created]);
+      // 与首屏同一条口径：项目清单带上已归档项目，别把归档项目从列表里挤掉（#90）。
+      const page = await client.listProjects(true);
+      const list = (page.projects ?? []).filter((item) => item.id !== created.id);
+      setProjects([...list, created]);
       setProjectId(created.id);
       setNewProjectName("");
       setProjectCreateOpen(false);
@@ -275,7 +283,19 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     }
     return matchesSituation(task);
   });
-  const hasProjects = projects !== null && projects.length > 0;
+  // 项目清单含已归档项目（#90）。下拉只列未归档项目，再把当前这个归档项目补进去
+  // （带「已归档」标注）：既不让归档项目铺满下拉，也不至于在看归档项目时选不中它。
+  const allProjects = projects ?? [];
+  const selectorProjects = allProjects.filter((item) => item.archived_at == null || item.id === projectId);
+  const hasProjects = selectorProjects.length > 0;
+  // 归档项目 = 逻辑删除（#89）：项目归档后，其下既有任务在工作台里也只有只读与查看，
+  // 「新建任务」随之收起；判据只看项目清单里的 archived_at，未归档项目行为不变。
+  const projectArchived = allProjects.some((item) => item.id === projectId && item.archived_at != null);
+
+  // 当前项目归档后就地收起「新建任务」抽屉：切到归档项目时不该继续往它里面写。
+  useEffect(() => {
+    if (projectArchived) setCreateOpen(false);
+  }, [projectArchived]);
 
   return (
     <section aria-label="任务">
@@ -289,20 +309,24 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         {hasProjects && (
           <div className="form-row" style={{ alignItems: "flex-end" }}>
             <Field label="项目">
-              <Select
-                aria-label="任务所属项目"
-                value={projectId}
-                onChange={(ev) => {
-                  setProjectId(ev.target.value);
-                  props.onProjectChange?.(ev.target.value);
-                }}
-              >
-                {projects!.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </Select>
+              <span className="entity-chip-group">
+                <Select
+                  aria-label="任务所属项目"
+                  value={projectId}
+                  onChange={(ev) => {
+                    setProjectId(ev.target.value);
+                    props.onProjectChange?.(ev.target.value);
+                  }}
+                >
+                  {selectorProjects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.archived_at != null ? `${project.name}（已归档）` : project.name}
+                    </option>
+                  ))}
+                </Select>
+                {/* 当前项目已归档就在选择器旁标明：展开下拉才看得到的标注不算看得见。 */}
+                {projectArchived && <span className="badge badge--warning">已归档</span>}
+              </span>
             </Field>
             <Field label="状态筛选">
               <Select
@@ -346,19 +370,36 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             >
               {listCollapsed ? "展开任务列表" : "收起任务列表"}
             </button>
-            <button type="button" className="button button--primary" onClick={openCreate}>
-              新建任务
-            </button>
+            {!projectArchived && (
+              <button type="button" className="button button--primary" onClick={openCreate}>
+                新建任务
+              </button>
+            )}
           </div>
         )}
       </div>
 
+      {projectArchived && (
+        <p className="label section__note" role="note">
+          当前项目已归档（归档即逻辑删除）：任务只读，新建任务与工作台写入口都已收起；恢复项目后才能继续写入。
+        </p>
+      )}
+
       <Alert message={loadError} />
 
-      {projects !== null && projects.length === 0 && (
+      {projects !== null && !hasProjects && (
         <div className="empty">
-          <strong>还没有项目</strong>
-          任务属于项目：{typeof client.createProject === "function" ? "先在这里新建第一个项目，建好就能直接分派任务。" : "先到项目页创建一个项目。"}
+          {allProjects.length > 0 ? (
+            <>
+              <strong>没有进行中的项目</strong>
+              这里的项目都已归档：归档项目在任务页不出现，也不接受新任务。到项目页打开「显示已归档」恢复项目后，它的任务才会重新出现。
+            </>
+          ) : (
+            <>
+              <strong>还没有项目</strong>
+              任务属于项目：{typeof client.createProject === "function" ? "先在这里新建第一个项目，建好就能直接分派任务。" : "先到项目页创建一个项目。"}
+            </>
+          )}
           {typeof client.createProject === "function" && (
             <div className="form-row" style={{ marginTop: 10 }}>
               <button
@@ -370,7 +411,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                   setProjectCreateOpen(true);
                 }}
               >
-                新建第一个项目
+                {allProjects.length > 0 ? "新建项目" : "新建第一个项目"}
               </button>
             </div>
           )}
@@ -389,12 +430,18 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               {tasks !== null && tasks.length === 0 && projectId && (
                 <div className="empty">
                   <strong>这个项目还没有任务</strong>
-                  用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
-                  <div className="form-row" style={{ marginTop: 10 }}>
-                    <button type="button" className="button button--primary" onClick={openCreate}>
-                      新建任务
-                    </button>
-                  </div>
+                  {projectArchived ? (
+                    "项目已归档：这个项目下的任务是只读的，恢复项目后才能新建任务。"
+                  ) : (
+                    <>
+                      用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
+                      <div className="form-row" style={{ marginTop: 10 }}>
+                        <button type="button" className="button button--primary" onClick={openCreate}>
+                          新建任务
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -486,6 +533,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               <TaskWorkbench
                 client={client}
                 taskId={selectedTaskId}
+                projectArchived={projectArchived}
                 onOpenDetail={props.onOpenDetail}
                 onPendingBlocksChanged={props.onPendingBlocksChanged}
               />

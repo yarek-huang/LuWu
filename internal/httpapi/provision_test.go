@@ -86,6 +86,14 @@ func (s *stubSSH) count(program string) int {
 	return n
 }
 
+// setKey changes the host key the stubbed host presents, which is how a test
+// exercises the comparison against a key a person already pinned.
+func (s *stubSSH) setKey(key string) {
+	s.mu.Lock()
+	s.key = key
+	s.mu.Unlock()
+}
+
 func (s *stubSSH) call(a, b int) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1239,4 +1247,379 @@ func TestManagedDistributionPlainHTTPAllowList(t *testing.T) {
 			allowed.auditSummaries(provision.AuditDistRequest))
 	}
 	allowed.settle(fmt.Sprint(job["id"]))
+}
+
+// TestArchivedRepositoryReleasesTrustedRemote pins #85 over HTTP: an archived
+// logical repository keeps its history but no longer occupies its trusted
+// remote, so a new repository of the same project can confirm that remote
+// through all three entries — a distribution naming the source, a repository
+// created with trusted_remote, and the alias endpoint — while two live
+// repositories of one project still conflict.
+func TestArchivedRepositoryReleasesTrustedRemote(t *testing.T) {
+	s := newManagedTestSetup(t)
+	s.pin()
+	oid := strings.Repeat("c", 40)
+	const remote = "git@example.invalid:luwu/backend.git"
+
+	// aliasOwners lists the repositories of the project a remote is recorded
+	// for, straight from the table.
+	aliasOwners := func(trusted string) []string {
+		t.Helper()
+		rows, err := s.h.ctrl.Store().Read().QueryContext(context.Background(),
+			`SELECT repo_id FROM repository_aliases
+			  WHERE project_id = ? AND trusted_remote = ? ORDER BY confirmed_at ASC, id ASC`,
+			s.proj, trusted)
+		if err != nil {
+			t.Fatalf("read alias owners: %v", err)
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var repoID string
+			if err := rows.Scan(&repoID); err != nil {
+				t.Fatalf("scan alias owner: %v", err)
+			}
+			out = append(out, repoID)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("alias owner rows: %v", err)
+		}
+		return out
+	}
+	// archiveRepo gives the repository a distribution history — so DELETE
+	// archives it instead of deleting it for real — and archives it.
+	archiveRepo := func(repoID string) {
+		t.Helper()
+		now := s.h.clock.Now().UTC().UnixMilli()
+		id := "hist-" + uuidKey()
+		if err := s.h.writeRaw(`INSERT INTO provision_jobs
+			   (id, kind, node_id, project_id, repo_id, state, error, path, remote, ref, oid,
+			    credential_ref, packages_json, request_digest, created_at, started_at, finished_at, updated_at)
+			 VALUES (?, 'repo_distribution', ?, ?, ?, 'succeeded', '', ?, ?, 'refs/heads/main', ?, '', '[]', ?, ?, ?, ?, ?)`,
+			id, s.node, s.proj, repoID, "/srv/luwu/history/"+repoID,
+			"git@example.invalid:luwu/history.git", oid, "digest-"+id, now, now, now, now); err != nil {
+			t.Fatalf("insert history for %s: %v", repoID, err)
+		}
+		resp := s.h.lifeWrite(s.csrf, http.MethodDelete,
+			"/api/v1/projects/"+s.proj+"/repositories/"+repoID, nil, "1")
+		if resp.status != http.StatusOK || resp.data()["mode"] != "archived" {
+			t.Fatalf("archive %s: status=%d body=%s", repoID, resp.status, resp.body)
+		}
+	}
+
+	// The first repository owns the remote: a distribution names it as the
+	// source and records the alias with that submission.
+	first := s.distribute(s.repos[0], filepath.Join(s.root, "backend"), remote, oid)
+	if first.status < 200 || first.status >= 300 {
+		t.Fatalf("distribution of the first repository: status=%d body=%s", first.status, first.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(first)["id"]))
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != s.repos[0] {
+		t.Fatalf("alias owners = %v, want [%s]", owners, s.repos[0])
+	}
+	archiveRepo(s.repos[0])
+
+	// 1. 分发信任来源: a new repository of the project names the same remote as
+	// its source and is trusted. The archived owner no longer holds it.
+	fork := s.h.mustCreateRepo(s.csrf, s.proj, "backend-fork")
+	dist := s.distribute(fork, filepath.Join(s.root, "backend-fork"), remote, oid)
+	if dist.status < 200 || dist.status >= 300 {
+		t.Fatalf("distribution with an archived owner's remote: status=%d body=%s", dist.status, dist.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(dist)["id"]))
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != fork {
+		t.Fatalf("alias owners after the distribution = %v, want [%s]", owners, fork)
+	}
+
+	// 2. 创建仓库带 trusted_remote: the next owner of another remote is
+	// archived, and the repository created with that remote is accepted.
+	const frontendRemote = "git@example.invalid:luwu/frontend.git"
+	frontend := s.h.mustCreateRepo(s.csrf, s.proj, "frontend")
+	if r := s.distribute(frontend, filepath.Join(s.root, "frontend"), frontendRemote, oid); r.status < 200 || r.status >= 300 {
+		t.Fatalf("distribution of the frontend repository: status=%d body=%s", r.status, r.body)
+	} else {
+		s.settle(fmt.Sprint(s.managedJobOf(r)["id"]))
+	}
+	archiveRepo(frontend)
+	created := s.h.do(http.MethodPost, "/api/v1/projects/"+s.proj+"/repositories", map[string]any{
+		"logical_key": "frontend-v2", "trusted_remote": frontendRemote,
+	}, s.h.writeHeaders(s.csrf, "repo-"+uuidKey()))
+	if created.status != http.StatusCreated {
+		t.Fatalf("create a repository naming an archived owner's remote: status=%d body=%s",
+			created.status, created.body)
+	}
+	view, _ := created.data()["repository"].(map[string]any)
+	nextFrontend, _ := view["id"].(string)
+	if nextFrontend == "" {
+		t.Fatalf("created repository view = %v: %s", created.data(), created.body)
+	}
+	if owners := aliasOwners(frontendRemote); len(owners) != 1 || owners[0] != nextFrontend {
+		t.Fatalf("alias owners of %s = %v, want [%s]", frontendRemote, owners, nextFrontend)
+	}
+
+	// 3. 确认别名: the alias endpoint accepts the remote of an archived owner
+	// for a live repository.
+	const docsRemote = "git@example.invalid:luwu/docs.git"
+	docs := s.h.mustCreateRepo(s.csrf, s.proj, "docs-old")
+	if r := s.distribute(docs, filepath.Join(s.root, "docs"), docsRemote, oid); r.status < 200 || r.status >= 300 {
+		t.Fatalf("distribution of the docs repository: status=%d body=%s", r.status, r.body)
+	} else {
+		s.settle(fmt.Sprint(s.managedJobOf(r)["id"]))
+	}
+	archiveRepo(docs)
+	liveDocs := s.h.mustCreateRepo(s.csrf, s.proj, "docs")
+	alias := s.h.lifeWrite(s.csrf, http.MethodPost,
+		"/api/v1/projects/"+s.proj+"/repositories/"+liveDocs+"/aliases",
+		map[string]any{"trusted_remote": docsRemote}, "")
+	if alias.status != http.StatusCreated {
+		t.Fatalf("confirm an alias whose owner was archived: status=%d body=%s", alias.status, alias.body)
+	}
+	if owners := aliasOwners(docsRemote); len(owners) != 1 || owners[0] != liveDocs {
+		t.Fatalf("alias owners of %s = %v, want [%s]", docsRemote, owners, liveDocs)
+	}
+
+	// Two live repositories of the project still cannot share one remote.
+	late := s.h.mustCreateRepo(s.csrf, s.proj, "late")
+	conflict := s.h.lifeWrite(s.csrf, http.MethodPost,
+		"/api/v1/projects/"+s.proj+"/repositories/"+late+"/aliases",
+		map[string]any{"trusted_remote": remote}, "")
+	if conflict.status != http.StatusConflict || conflict.errorCode() != "REPOSITORY_ALIAS_CONFLICT" {
+		t.Fatalf("alias of a remote held by a live repository: status=%d body=%s",
+			conflict.status, conflict.body)
+	}
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != fork {
+		t.Fatalf("alias owners after the refused alias = %v, want [%s]", owners, fork)
+	}
+
+	// Releasing a remote an archived repository held leaves an audit record.
+	if got := s.auditSummaries("repository.alias_release"); len(got) == 0 {
+		t.Fatal("no audit record of a released remote alias")
+	}
+}
+
+// nodeRevision reads the revision a lifecycle write has to present in If-Match.
+func (s *managedTestSetup) nodeRevision(nodeID string) string {
+	s.h.t.Helper()
+	resp := s.h.do(http.MethodGet, "/api/v1/nodes/"+nodeID, nil, nil)
+	if resp.status != http.StatusOK {
+		s.h.t.Fatalf("get node %s: status=%d body=%s", nodeID, resp.status, resp.body)
+	}
+	node, _ := resp.data()["node"].(map[string]any)
+	if node == nil {
+		s.h.t.Fatalf("node %s has no view: %s", nodeID, resp.body)
+	}
+	return fmt.Sprint(node["revision"])
+}
+
+// listedNode finds one node in the include_archived listing, which is where an
+// archived node stays readable.
+func (s *managedTestSetup) listedNode(nodeID string) map[string]any {
+	s.h.t.Helper()
+	resp := s.h.do(http.MethodGet, "/api/v1/nodes?include_archived=1", nil, nil)
+	if resp.status != http.StatusOK {
+		s.h.t.Fatalf("list nodes: status=%d body=%s", resp.status, resp.body)
+	}
+	items, _ := resp.data()["nodes"].([]any)
+	for _, item := range items {
+		node, _ := item.(map[string]any)
+		if node != nil && node["id"] == nodeID {
+			return node
+		}
+	}
+	s.h.t.Fatalf("node %s is missing from the include_archived listing: %s", nodeID, resp.body)
+	return nil
+}
+
+// nodeAddresses is the displayed connection references of a node view.
+func nodeAddresses(node map[string]any) []string {
+	endpoints, _ := node["endpoints"].([]any)
+	out := make([]string, 0, len(endpoints))
+	for _, raw := range endpoints {
+		ep, _ := raw.(map[string]any)
+		if ep == nil {
+			continue
+		}
+		ref, _ := ep["connection_ref"].(string)
+		out = append(out, ref)
+	}
+	return out
+}
+
+// TestArchivedManagedNodeReleasesItsAddressAndConnection pins #87 over HTTP: a
+// node that has a managed connection is archived rather than deleted, and its
+// entry point address and its host and port stop being occupied — so a new node
+// registers the same connection reference and is assembled on the same machine,
+// while a live registration still refuses both, and restoring the archived node
+// into what somebody took in the meantime is a conflict.
+func TestArchivedManagedNodeReleasesItsAddressAndConnection(t *testing.T) {
+	s := newManagedTestSetup(t)
+	s.pin()
+
+	// The node has history (its pinned connection and its assembly job), so
+	// DELETE archives it and returns the archived view.
+	archived := s.h.lifeWrite(s.csrf, http.MethodDelete, "/api/v1/nodes/"+s.node,
+		nil, s.nodeRevision(s.node))
+	if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+		t.Fatalf("archive a managed node: status=%d body=%s", archived.status, archived.body)
+	}
+	archView, _ := archived.data()["node"].(map[string]any)
+	if archView == nil || archView["archived_at"] == nil {
+		t.Fatalf("archived node view lacks archived_at: %s", archived.body)
+	}
+	// The archived node still reports the address it was registered with: the
+	// record stays readable, it just no longer holds the address.
+	if got := nodeAddresses(s.listedNode(s.node)); len(got) != 1 || got[0] != managedTestConnRef {
+		t.Fatalf("archived node addresses = %v, want [%s]", got, managedTestConnRef)
+	}
+
+	// A new node registers the connection reference the archived node held.
+	root := filepath.Join(t.TempDir(), "next-root")
+	created := s.h.do(http.MethodPost, "/api/v1/nodes", map[string]any{
+		"display_name": "接手节点", "allowed_root": root, "os": "linux",
+		"connection_ref": managedTestConnRef,
+	}, s.h.writeHeaders(s.csrf, "node-"+uuidKey()))
+	if created.status != http.StatusCreated {
+		t.Fatalf("create a node on an archived node's connection reference: status=%d body=%s",
+			created.status, created.body)
+	}
+	nextView, _ := created.data()["node"].(map[string]any)
+	next, _ := nextView["id"].(string)
+	if next == "" || next == s.node {
+		t.Fatalf("new node id = %q: %s", next, created.body)
+	}
+	// The address is occupied again: a third node cannot take it while the
+	// second one is live.
+	third := s.h.do(http.MethodPost, "/api/v1/nodes", map[string]any{
+		"display_name": "第三个节点", "allowed_root": root, "os": "linux",
+		"connection_ref": managedTestConnRef,
+	}, s.h.writeHeaders(s.csrf, "node-"+uuidKey()))
+	if third.status != http.StatusConflict || third.errorCode() != "ENDPOINT_ALIAS_CONFLICT" {
+		t.Fatalf("register an address a live node holds: status=%d body=%s", third.status, third.body)
+	}
+
+	// The machine is free as well: the new node is assembled on the same host
+	// and port instead of being refused as already registered.
+	prov := s.h.do(http.MethodPost, "/api/v1/nodes/"+next+"/provision",
+		s.provisionBody(managedTestHost, managedTestHostKey, []string{"hc"}),
+		s.h.writeHeaders(s.csrf, "prov-"+uuidKey()))
+	if prov.status != http.StatusAccepted {
+		t.Fatalf("assemble a new node on an archived node's host and port: status=%d body=%s",
+			prov.status, prov.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(prov)["id"]))
+
+	// Restoring the archived node while the new one holds its address and its
+	// machine is refused: the archive keeps the record, not a second claim.
+	blocked := s.h.lifeWrite(s.csrf, http.MethodPost, "/api/v1/nodes/"+s.node+"/restore",
+		nil, s.nodeRevision(s.node))
+	if blocked.status != http.StatusConflict || blocked.errorCode() != "CONFLICT" {
+		t.Fatalf("restore into a taken address: status=%d body=%s", blocked.status, blocked.body)
+	}
+	if node := s.listedNode(s.node); node["archived_at"] == nil {
+		t.Fatalf("a refused restore left the node live: %v", node)
+	}
+
+	// The new node is archived in its turn — which is what releases the address
+	// and the machine again — and the archived node restores, address and all.
+	released := s.h.lifeWrite(s.csrf, http.MethodDelete, "/api/v1/nodes/"+next,
+		nil, s.nodeRevision(next))
+	if released.status != http.StatusOK || released.data()["mode"] != "archived" {
+		t.Fatalf("archive the new node: status=%d body=%s", released.status, released.body)
+	}
+	restored := s.h.lifeWrite(s.csrf, http.MethodPost, "/api/v1/nodes/"+s.node+"/restore",
+		nil, s.nodeRevision(s.node))
+	if restored.status != http.StatusOK {
+		t.Fatalf("restore the archived node: status=%d body=%s", restored.status, restored.body)
+	}
+	nodeView, _ := restored.data()["node"].(map[string]any)
+	if nodeView == nil || nodeView["archived_at"] != nil {
+		t.Fatalf("restored node view = %v: %s", restored.data()["node"], restored.body)
+	}
+	if got := nodeAddresses(nodeView); len(got) != 1 || got[0] != managedTestConnRef {
+		t.Fatalf("restored node addresses = %v, want [%s]", got, managedTestConnRef)
+	}
+	// The address is occupied once more, so nobody else can take it.
+	late := s.h.do(http.MethodPost, "/api/v1/nodes", map[string]any{
+		"display_name": "太晚的节点", "allowed_root": root, "os": "linux",
+		"connection_ref": managedTestConnRef,
+	}, s.h.writeHeaders(s.csrf, "node-"+uuidKey()))
+	if late.status != http.StatusConflict || late.errorCode() != "ENDPOINT_ALIAS_CONFLICT" {
+		t.Fatalf("register the address a restored node holds: status=%d body=%s", late.status, late.body)
+	}
+}
+
+// TestArchivedNodeNoLongerPinsTheScanOfItsMachine pins #87 (3) over HTTP: a scan
+// of a host a live node is pinned to compares what the host presents with the
+// pinned key and refuses another one; after the node was archived the same scan
+// is a candidate again, so the machine the archive released can be registered
+// instead of being refused by a node nobody has any more.
+func TestArchivedNodeNoLongerPinsTheScanOfItsMachine(t *testing.T) {
+	s := newManagedTestSetup(t)
+	s.pin()
+
+	// The scan of a machine a node is pinned to is refused when the host
+	// presents another key, and the refusal names the node whose registration
+	// the key was compared with — whichever of the two guards answered first:
+	// the connector comparing with the registered profile, or the handler
+	// comparing with the pinned record.
+	refusedFor := func(resp response, nodeID string) {
+		t.Helper()
+		if resp.status == http.StatusOK {
+			t.Fatalf("scan of a pinned host presenting another key was accepted: %s", resp.body)
+		}
+		if code := resp.errorCode(); code != "HOST_KEY_MISMATCH" && code != "PROVISION_SCAN_FAILED" {
+			t.Fatalf("scan refusal code = %q, want a host key pin refusal: %s", code, resp.body)
+		}
+		if !strings.Contains(string(resp.body), nodeID) {
+			t.Fatalf("scan refusal does not name the pinned node %s: %s", nodeID, resp.body)
+		}
+	}
+
+	// While the node is live, a host presenting another key is the case the pin
+	// exists for.
+	s.ssh.setKey(managedOtherHostKey)
+	refusedFor(s.scan(managedTestCredRef), s.node)
+
+	// The node is archived: its registration is kept for the record but no
+	// longer pins the machine.
+	archived := s.h.lifeWrite(s.csrf, http.MethodDelete, "/api/v1/nodes/"+s.node,
+		nil, s.nodeRevision(s.node))
+	if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+		t.Fatalf("archive a managed node: status=%d body=%s", archived.status, archived.body)
+	}
+	fresh := s.scan(managedTestCredRef)
+	if fresh.status != http.StatusOK {
+		t.Fatalf("scan of a machine whose only registration was archived: status=%d body=%s",
+			fresh.status, fresh.body)
+	}
+	hostKey, _ := fresh.data()["host_key"].(string)
+	if hostKey != managedOtherHostKey {
+		t.Fatalf("scan host key = %q, want the key the host now presents", hostKey)
+	}
+
+	// And the machine can be registered again: the candidate the scan just
+	// reported is what a new node's assembly pins.
+	root := filepath.Join(t.TempDir(), "next-root")
+	created := s.h.do(http.MethodPost, "/api/v1/nodes", map[string]any{
+		"display_name": "接手节点", "allowed_root": root, "os": "linux",
+		"connection_ref": managedTestConnRef,
+	}, s.h.writeHeaders(s.csrf, "node-"+uuidKey()))
+	if created.status != http.StatusCreated {
+		t.Fatalf("create a node on the archived node's connection reference: status=%d body=%s",
+			created.status, created.body)
+	}
+	nextView, _ := created.data()["node"].(map[string]any)
+	next, _ := nextView["id"].(string)
+	prov := s.h.do(http.MethodPost, "/api/v1/nodes/"+next+"/provision",
+		s.provisionBody(managedTestHost, managedOtherHostKey, []string{"hc"}),
+		s.h.writeHeaders(s.csrf, "prov-"+uuidKey()))
+	if prov.status != http.StatusAccepted {
+		t.Fatalf("assemble a new node on an archived node's host and port: status=%d body=%s",
+			prov.status, prov.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(prov)["id"]))
+	// The new registration is the pin now, and it is measured against the key
+	// the person just verified.
+	s.ssh.setKey(managedTestHostKey)
+	refusedFor(s.scan(managedTestCredRef), next)
 }

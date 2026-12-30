@@ -429,7 +429,7 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
           client={client}
           profiles={managedProfiles}
           jobs={managedJobs}
-          nodes={nodes ?? []}
+          nodes={nodes}
           onOpenDrawer={openManaged}
           onChanged={refreshAll}
         />
@@ -835,8 +835,14 @@ function NodeDetail(props: {
       <div style={{ marginTop: 14 }}>
         {tab === "endpoints" && (
           <>
+            {/* 归档 = 逻辑删除（#88）：端点与检查的写入口全部收起，只留只读的端点清单。 */}
+            {archived && (
+              <p className="label section__note" role="note">
+                节点已归档：端点与检查都只读，恢复节点后才能追加 / 移除端点或发起检查。
+              </p>
+            )}
             <EndpointSection client={client} node={node} onChanged={onChanged} />
-            <CheckSection client={client} node={node} onChecked={onChecked} />
+            {!archived && <CheckSection client={client} node={node} onChecked={onChecked} />}
           </>
         )}
         {tab === "capabilities" && <CapabilitySection capabilities={capabilities} />}
@@ -936,8 +942,11 @@ function EndpointSection(props: {
   const [open, setOpen] = useState(false);
   const [endpointRef, setEndpointRef] = useState("");
   const addEndpoint = useAction();
+  // 归档节点 = 逻辑删除（#88）：端点清单只读，追加 / 移除都不再出现。
+  const archived = node.archived_at != null;
   // 移除端点：只在至少还有一个别的入口、且客户端实现了 deleteNodeEndpoint 时才出现（#83）。
-  const canRemoveEndpoint = hasClientMethod(client, "deleteNodeEndpoint") && node.endpoints.length > 1;
+  const canRemoveEndpoint =
+    !archived && hasClientMethod(client, "deleteNodeEndpoint") && node.endpoints.length > 1;
   const [removingEndpoint, setRemovingEndpoint] = useState<NodeEndpointView | null>(null);
   const removeEndpoint = useAction();
 
@@ -978,10 +987,12 @@ function EndpointSection(props: {
     <section className="section" aria-label="端点">
       <div className="panel__head">
         <h4 className="section__title">端点</h4>
-        <button type="button" className="button button--sm" onClick={openDialog}>
-          <IconPlus size={14} />
-          追加端点
-        </button>
+        {!archived && (
+          <button type="button" className="button button--sm" onClick={openDialog}>
+            <IconPlus size={14} />
+            追加端点
+          </button>
+        )}
       </div>
       <p className="label section__note">
         追加的入口与已有入口共享这个节点的身份、路径保护与资源占用。
@@ -1426,13 +1437,28 @@ function ManagedAccessSection(props: {
   client: LuWuClient;
   profiles: ManagedNodeProfileView[];
   jobs: ProvisionJobView[];
-  nodes: NodeView[];
+  /** 当前可见的节点清单；null 表示还没读到（这时无从判断归档，先不过滤）。 */
+  nodes: NodeView[] | null;
   onOpenDrawer: (target: ManagedOpenTarget) => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
   const { client, profiles, jobs, nodes, onOpenDrawer, onChanged } = props;
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // 节点清单是判定归档的唯一依据：默认视图里归档节点不在清单中，它的画像与任务跟着收起，
+  // 打开「显示已归档」后节点回到清单里，这些行再出现并带「已归档」徽标（#86）。
+  // 清单还没读到（null）时不做判断，免得把「还没读到」当成「全部归档」；
+  // 节点已被彻底删掉时它的画像与任务也不在清单里，一样收起，不留在页面上当空行。
+  const nodesById = useMemo(
+    () => (nodes === null ? null : new Map(nodes.map((node) => [node.id, node]))),
+    [nodes],
+  );
+  const nodeListed = (nodeId: string) => nodesById === null || nodesById.has(nodeId);
+  const visibleProfiles = profiles.filter((profile) => nodeListed(profile.node_id));
+  const visibleJobs = jobs.filter((job) => nodeListed(job.node_id));
+  const archivedNode = (nodeId: string) => nodesById?.get(nodeId)?.archived_at != null;
+  const hiddenCount = profiles.length - visibleProfiles.length + (jobs.length - visibleJobs.length);
   // 取消与重试只在这个客户端真有这两个方法时才给出按钮：缺失时不装作能取消。
   const canCancel = hasClientMethod(client, "cancelProvisionJob");
   const canRetry = hasClientMethod(client, "retryProvisionJob");
@@ -1497,15 +1523,21 @@ function ManagedAccessSection(props: {
         托管接入由中央服务用你填的 SSH 连接信息扫描主机公钥、核对后再装配受管软件。下面的连接画像与任务记录都来自服务端，界面不改写也不补默认值。
       </p>
 
-      {profiles.length === 0 && jobs.length === 0 && (
+      {visibleProfiles.length === 0 && visibleJobs.length === 0 && hiddenCount === 0 && (
         <p className="label">
           还没有托管接入的记录。点右上角「托管接入节点」：先扫描主机公钥，带外核对指纹后再装配。
         </p>
       )}
 
-      {profiles.length > 0 && (
+      {hiddenCount > 0 && (
+        <p className="label">
+          另有 {hiddenCount} 条记录所属的节点已归档，未在此列出；打开「显示已归档」可一并查看。
+        </p>
+      )}
+
+      {visibleProfiles.length > 0 && (
         <ul className="rows" aria-label="托管节点">
-          {profiles.map((profile) => (
+          {visibleProfiles.map((profile) => (
             <li className="row" key={profile.node_id}>
               <div>
                 <div className="row__headline">
@@ -1514,6 +1546,7 @@ function ManagedAccessSection(props: {
                     {profile.host}:{profile.port}
                   </span>
                   <span className="badge">已托管</span>
+                  {archivedNode(profile.node_id) && <span className="badge">已归档</span>}
                 </div>
                 <Facts
                   rows={[
@@ -1526,7 +1559,8 @@ function ManagedAccessSection(props: {
                 />
               </div>
               <div className="row__actions">
-                {canUpdateCredential && (
+                {/* 归档节点的画像只读（#88）：更换凭据与重新装配都是写入口，恢复节点后才出现。 */}
+                {!archivedNode(profile.node_id) && canUpdateCredential && (
                   <button
                     type="button"
                     className="button button--sm"
@@ -1535,35 +1569,38 @@ function ManagedAccessSection(props: {
                     更换凭据
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="button button--sm"
-                  onClick={() =>
-                    onOpenDrawer({
-                      nodeId: profile.node_id,
-                      host: profile.host,
-                      port: profile.port,
-                      user: profile.user,
-                      credentialRef: profile.credential_ref,
-                    })
-                  }
-                >
-                  重新装配
-                </button>
+                {!archivedNode(profile.node_id) && (
+                  <button
+                    type="button"
+                    className="button button--sm"
+                    onClick={() =>
+                      onOpenDrawer({
+                        nodeId: profile.node_id,
+                        host: profile.host,
+                        port: profile.port,
+                        user: profile.user,
+                        credentialRef: profile.credential_ref,
+                      })
+                    }
+                  >
+                    重新装配
+                  </button>
+                )}
               </div>
             </li>
           ))}
         </ul>
       )}
 
-      {jobs.length > 0 && (
+      {visibleJobs.length > 0 && (
         <div className="section" role="region" aria-label="托管任务">
           <h4 className="section__title">任务记录</h4>
-          {jobs.map((job) => (
+          {visibleJobs.map((job) => (
             <ProvisionJobPanel
               key={job.id}
               job={job}
               label={`托管任务 ${job.id}`}
+              archived={archivedNode(job.node_id)}
               busy={busyJobId === job.id}
               cancelLabel="取消装配"
               retryLabel="重试装配"
@@ -2035,11 +2072,14 @@ function ManagedNodeDrawer(props: {
                   onChange={(ev) => setExistingNodeId(ev.target.value)}
                 >
                   <option value="">选择节点</option>
-                  {nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
-                      {node.display_name}
-                    </option>
-                  ))}
+                  {/* 归档节点不能作为装配目标（#88）：它是逻辑删除，要从候选里拿掉。 */}
+                  {nodes
+                    .filter((node) => node.archived_at == null)
+                    .map((node) => (
+                      <option key={node.id} value={node.id}>
+                        {node.display_name}
+                      </option>
+                    ))}
                 </Select>
               </Field>
               {existingNode ? (
@@ -2109,6 +2149,8 @@ function ManagedNodeDrawer(props: {
           <ProvisionJobPanel
             job={job}
             label="装配步骤日志"
+            // 任务所属节点归档时，抽屉里的任务卡同样只留只读路径（#89）。
+            archived={nodes.some((item) => item.id === job.node_id && item.archived_at != null)}
             busy={jobAction.busy}
             cancelLabel="取消装配"
             retryLabel="重试装配"
@@ -2155,7 +2197,7 @@ function FormFieldGroup(props: {
   );
 }
 
-function nodeLabelOf(nodes: NodeView[], nodeId: string): string {
-  const found = nodes.find((node) => node.id === nodeId);
+function nodeLabelOf(nodes: NodeView[] | null, nodeId: string): string {
+  const found = (nodes ?? []).find((node) => node.id === nodeId);
   return found ? found.display_name : nodeId;
 }

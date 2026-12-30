@@ -214,6 +214,12 @@ export type ProvisionJobPanelProps = {
   /** 面板的无障碍名称，例如「装配步骤日志」。 */
   label: string;
   busy?: boolean;
+  /**
+   * 任务所属节点已归档时，标题行带「已归档」徽标（只有打开了「显示已归档」才会看到）。
+   * 归档 = 逻辑删除（#88）：这时取消 / 重试 / 结束未知作业这些写按钮一律不渲染，
+   * 只留步骤日志与「重新核对状态」这条只读路径。
+   */
+  archived?: boolean;
   cancelLabel?: string;
   retryLabel?: string;
   /** resolveLabel 是结束未知作业那一步的按钮文案。 */
@@ -234,6 +240,8 @@ export type ProvisionJobPanelProps = {
 /** ProvisionJobPanel 是一张只读的任务卡：状态、步骤日志与取消 / 重试 / 核对入口。 */
 export function ProvisionJobPanel(props: ProvisionJobPanelProps): JSX.Element {
   const { job, busy } = props;
+  // 归档 = 逻辑删除（#88）：写按钮（取消 / 重试 / 结束未知作业）全收起，只留只读路径。
+  const archivedJob = props.archived === true;
   const active = isProvisionJobActive(job.state);
   const failed = isProvisionJobFailed(job.state);
   const unknown = isProvisionJobUnknown(job.state);
@@ -250,6 +258,7 @@ export function ProvisionJobPanel(props: ProvisionJobPanelProps): JSX.Element {
     <section className="result" aria-label={props.label}>
       <div className="row__headline">
         {jobStateBadge(job.state)}
+        {props.archived && <span className="badge">已归档</span>}
         <span className="label mono">{job.id}</span>
         <CopyButton value={job.id} label="复制任务 ID" />
         {kindText !== "" && (
@@ -274,7 +283,7 @@ export function ProvisionJobPanel(props: ProvisionJobPanelProps): JSX.Element {
               重新核对状态
             </button>
           )}
-          {props.onResolve && (
+          {props.onResolve && !archivedJob && (
             <div style={RESOLVE_BOX} role="group" aria-label="结束未知作业">
               <p className="label" style={{ margin: "0 0 6px" }}>
                 到目标节点上核对过这次任务的实际结果、确认远端状态之后，才可以结束这条未知作业。结束会走取消接口把这条记录结案并释放节点的作业锁，不对节点重放任何写入，也不会自动重试。
@@ -337,7 +346,7 @@ export function ProvisionJobPanel(props: ProvisionJobPanelProps): JSX.Element {
         </ol>
       )}
 
-      {((props.onCancel && active) || (props.onRetry && failed)) && (
+      {!archivedJob && ((props.onCancel && active) || (props.onRetry && failed)) && (
         <div style={ACTIONS}>
           {props.onCancel && active && (
             <button type="button" className="button button--sm" onClick={props.onCancel} disabled={busy}>

@@ -27,7 +27,9 @@ type Node struct {
 }
 
 // NodeEndpoint is one entry point of a node. An address belongs to exactly one
-// node: sharing it between two nodes is refused, never merged.
+// live node: sharing it between two live nodes is refused, never merged. An
+// archived node keeps its endpoint rows and reports the address it was
+// registered with, while the address itself is free for another node.
 type NodeEndpoint struct {
 	ID                  string
 	NodeID              string
@@ -193,11 +195,14 @@ func (s *Store) InsertNodeEndpoint(ctx context.Context, q Querier, e NodeEndpoin
 	return nil
 }
 
-// NodeEndpointByAddress finds the node that owns an entry point address.
+// NodeEndpointByAddress finds the live node that owns an entry point address.
+//
+// It answers about occupation, so it reads the live column: an archived node's
+// entry point carries a placeholder there and its original address already
+// belongs to whoever registered it next.
 func (s *Store) NodeEndpointByAddress(ctx context.Context, q Querier, connectionRef string) (*NodeEndpoint, error) {
 	row := q.QueryRowContext(ctx,
-		`SELECT id, node_id, connection_ref, identity_evidence_ref, state, verified_at, revision, created_at, updated_at
-		   FROM node_endpoints WHERE connection_ref = ?`, connectionRef)
+		endpointSelect+` WHERE connection_ref = ? AND archived_connection_ref IS NULL`, connectionRef)
 	e, err := scanEndpoint(row)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -208,11 +213,12 @@ func (s *Store) NodeEndpointByAddress(ctx context.Context, q Querier, connection
 	return e, nil
 }
 
-// ListNodeEndpoints returns every entry point of one node.
+// ListNodeEndpoints returns every entry point of one node, under the address it
+// was registered with: an archived node's endpoint keeps its original address
+// in archived_connection_ref while the live column carries a placeholder.
 func (s *Store) ListNodeEndpoints(ctx context.Context, q Querier, nodeID string) ([]NodeEndpoint, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, node_id, connection_ref, identity_evidence_ref, state, verified_at, revision, created_at, updated_at
-		   FROM node_endpoints WHERE node_id = ? ORDER BY created_at ASC, connection_ref ASC`, nodeID)
+		endpointSelect+` WHERE node_id = ? ORDER BY created_at ASC, conn_ref ASC`, nodeID)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list node endpoints: %w", err)
 	}
@@ -227,6 +233,13 @@ func (s *Store) ListNodeEndpoints(ctx context.Context, q Querier, nodeID string)
 	}
 	return out, rows.Err()
 }
+
+// endpointSelect projects the display connection reference: an archived node's
+// entry point keeps its original address in archived_connection_ref while the
+// live column carries a placeholder that frees one_node_per_endpoint_address.
+const endpointSelect = `SELECT id, node_id, COALESCE(archived_connection_ref, connection_ref) AS conn_ref,
+	identity_evidence_ref, state, verified_at, revision, created_at, updated_at
+	FROM node_endpoints`
 
 func scanEndpoint(row scanner) (*NodeEndpoint, error) {
 	var (

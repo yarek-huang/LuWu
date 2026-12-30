@@ -381,6 +381,8 @@ function NodePeek(props: {
   const latest = latestCapability(capabilities);
   const availableTools = latest ? latest.tools.filter((tool) => tool.available).length : 0;
   const totalTools = latest ? latest.tools.length : 0;
+  // 归档节点 = 逻辑删除（#88 / #89）：速览里唯一写入口是「发起观测检查」，归档后不出现。
+  const archived = node.archived_at != null;
 
   return (
     <>
@@ -432,17 +434,24 @@ function NodePeek(props: {
         ) : (
           <p className="label">还没有能力观测快照。</p>
         )}
-        <div className="form-row">
-          <button
-            type="button"
-            className="button button--primary"
-            onClick={onProbe}
-            disabled={probeBusy || !probeAvailable}
-          >
-            <IconRefresh size={14} />
-            发起观测检查
-          </button>
-        </div>
+        {/* 归档节点 = 逻辑删除（#88 / #89）：观测检查是写入口，归档后不渲染，只留只读快照。 */}
+        {archived ? (
+          <p className="label section__note" role="note">
+            节点已归档：观测检查已收起，恢复节点后才能再发起。
+          </p>
+        ) : (
+          <div className="form-row">
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={onProbe}
+              disabled={probeBusy || !probeAvailable}
+            >
+              <IconRefresh size={14} />
+              发起观测检查
+            </button>
+          </div>
+        )}
         {probeNote && <p className="label">{probeNote}</p>}
       </section>
     </>

@@ -107,6 +107,9 @@ func (s *Server) handleCreatePreflight(w http.ResponseWriter, r *http.Request) {
 				with("current_revision", assignment.Revision).with("provided_revision", *in.ifMatch)
 		}
 
+		if _, err := s.liveTask(ctx, tx, assignment.TaskID); err != nil {
+			return result{}, err
+		}
 		asm, apiErr := s.assemble(ctx, tx, assignment, assembleOptions{
 			baseline: req.Baseline, botVersionID: req.BotVersionID,
 		})
@@ -547,7 +550,7 @@ func (s *Server) assemble(ctx context.Context, q sqlite.Querier, assignment *sql
 			LogicalKey:    s.logicalKeyOf(ctx, q, binding.ProjectID, binding.RepoID),
 			CanonicalPath: binding.CanonicalPath, PathKey: binding.PathKey, State: binding.State,
 			ObservedHead: derefString(binding.ObservedHead), ObservedDirty: binding.ObservedDirty,
-			ObservedAt: derefInt64(binding.ObservedAt),
+			ObservedAt: derefInt64(binding.ObservedAt), Archived: binding.ArchivedAt != nil,
 		}
 
 		// Every entry point of the node shares the same bound paths: the list
@@ -761,9 +764,12 @@ func (s *Server) resolveMaterials(ctx context.Context, q sqlite.Querier, project
 			MaterialID: material.ID, Name: material.Name, SourceRef: material.SourceRef,
 			Sensitivity: material.Sensitivity, Revision: ver.Revision,
 			ContentDigest: ver.ContentDigest, BlobRef: ver.BlobRef, ByteSize: ver.ByteSize,
-			Required: sel.required, Authorized: authorized, Ordinal: sel.ordinal,
+			Required: sel.required, Authorized: authorized,
+			Archived: material.ArchivedAt != nil, Ordinal: sel.ordinal,
 		}
-		if authorized {
+		// An archived material is a deleted one (#88): its body is not opened
+		// here at all, and the assembly records MATERIAL_ARCHIVED instead.
+		if authorized && material.ArchivedAt == nil {
 			content, err := s.deps.Blobs.GetByRef(ver.BlobRef)
 			if err != nil {
 				input.ContentErr = err.Error()

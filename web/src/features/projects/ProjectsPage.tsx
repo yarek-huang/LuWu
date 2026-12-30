@@ -903,8 +903,11 @@ function ProjectDetail(props: {
     setRunwayOverride(null);
   }, [project.id]);
 
+  // 归档项目 = 逻辑删除（#88）：分发是写入口，归档项目下连入口都不给。
   const canDistribute =
-    hasClientMethod(client, "distributeRepository") && (managedEnabled === null || managedEnabled);
+    !archivedProject &&
+    hasClientMethod(client, "distributeRepository") &&
+    (managedEnabled === null || managedEnabled);
 
   // 四步就绪跑道：只按当前已读到的 nodes / repositories / bindings / bots 计算，绝不编造状态。
   const runwayLoading = repositories === null || bindings === null || bots === null;
@@ -985,9 +988,12 @@ function ProjectDetail(props: {
           {archivedProject && <span className="badge badge--warning">已归档</span>}
         </div>
         <div className="row__actions">
-          <button type="button" className="button button--sm" onClick={() => onRename(project)}>
-            改名
-          </button>
+          {/* 归档项目 = 逻辑删除（#88）：只留恢复与只读查看，改名同样收起。 */}
+          {!archivedProject && (
+            <button type="button" className="button button--sm" onClick={() => onRename(project)}>
+              改名
+            </button>
+          )}
           {canRemoveProject && (
             <button
               type="button"
@@ -1019,6 +1025,11 @@ function ProjectDetail(props: {
         </div>
       </div>
       <Alert message={restoreProject.error} />
+      {archivedProject && (
+        <p className="label section__note" role="note">
+          项目已归档：各页签只读（仓库、绑定、Bot、材料与任务都不能新建或修改），恢复项目后才能继续操作。
+        </p>
+      )}
 
       <Facts
         rows={[
@@ -1117,6 +1128,7 @@ function ProjectDetail(props: {
             nodes={nodes}
             bindings={bindings}
             canDistribute={canDistribute}
+            projectArchived={archivedProject}
             showArchived={showArchivedRepos}
             onToggleArchived={() => setShowArchivedRepos((value) => !value)}
             onChanged={refresh}
@@ -1129,6 +1141,7 @@ function ProjectDetail(props: {
             repositories={repositories ?? []}
             nodes={nodes}
             bindings={bindings}
+            projectArchived={archivedProject}
             showArchived={showArchivedBindings}
             onToggleArchived={() => setShowArchivedBindings((value) => !value)}
             onChanged={refresh}
@@ -1141,6 +1154,7 @@ function ProjectDetail(props: {
             projectId={project.id}
             bots={bots}
             nodes={nodes}
+            projectArchived={archivedProject}
             showArchived={showArchivedBots}
             onToggleArchived={() => setShowArchivedBots((value) => !value)}
             onChanged={refresh}
@@ -1151,6 +1165,7 @@ function ProjectDetail(props: {
             client={client}
             projectId={project.id}
             materials={materials}
+            projectArchived={archivedProject}
             showArchived={showArchivedMaterials}
             onToggleArchived={() => setShowArchivedMaterials((value) => !value)}
             onChanged={refresh}
@@ -1176,6 +1191,8 @@ function RepositorySection(props: {
   bindings: BindingView[] | null;
   /** 分发入口只在托管路径显式启用、且客户端有分发接口时才出现。 */
   canDistribute: boolean;
+  /** 所属项目已归档（逻辑删除）：本页签只读，只留「显示已归档」与只读清单（#88）。 */
+  projectArchived?: boolean;
   /** 是否一并列出已归档仓库（默认 false）。 */
   showArchived: boolean;
   onToggleArchived: () => void;
@@ -1188,6 +1205,7 @@ function RepositorySection(props: {
     nodes,
     bindings,
     canDistribute,
+    projectArchived = false,
     showArchived,
     onToggleArchived,
     onChanged,
@@ -1216,11 +1234,14 @@ function RepositorySection(props: {
   const removeAction = useAction();
   const deleteAliasAction = useAction();
   const restoreAction = useAction();
-  const canAddAlias = hasClientMethod(client, "createRepositoryAlias");
-  const canUpdateRepository = hasClientMethod(client, "updateRepository");
-  const canRemoveRepository = hasClientMethod(client, "removeRepository");
-  const canRestoreRepository = hasClientMethod(client, "restoreRepository");
-  const canDeleteAlias = hasClientMethod(client, "deleteRepositoryAlias");
+  // 归档项目 = 逻辑删除（#88）：写入口一律收起；「显示已归档」这类只读开关只看客户端能力。
+  const canToggleArchived = hasClientMethod(client, "removeRepository");
+  const canCreate = !projectArchived;
+  const canAddAlias = hasClientMethod(client, "createRepositoryAlias") && !projectArchived;
+  const canUpdateRepository = hasClientMethod(client, "updateRepository") && !projectArchived;
+  const canRemoveRepository = hasClientMethod(client, "removeRepository") && !projectArchived;
+  const canRestoreRepository = hasClientMethod(client, "restoreRepository") && !projectArchived;
+  const canDeleteAlias = hasClientMethod(client, "deleteRepositoryAlias") && !projectArchived;
 
   const openDialog = () => {
     action.clear();
@@ -1358,7 +1379,7 @@ function RepositorySection(props: {
       <div className="panel__head">
         <h4 className="section__title">逻辑仓库</h4>
         <div className="row__actions">
-          {canRemoveRepository && (
+          {canToggleArchived && (
             <button
               type="button"
               className={`button button--sm${showArchived ? " button--primary" : ""}`}
@@ -1368,10 +1389,12 @@ function RepositorySection(props: {
               显示已归档
             </button>
           )}
-          <button type="button" className="button button--sm" onClick={openDialog}>
-            <IconPlus size={14} />
-            登记仓库
-          </button>
+          {canCreate && (
+            <button type="button" className="button button--sm" onClick={openDialog}>
+              <IconPlus size={14} />
+              登记仓库
+            </button>
+          )}
         </div>
       </div>
       <p className="label section__note">一个逻辑仓库对应一份源码基线；绑定负责把它落到具体节点上的目录。</p>
@@ -2212,6 +2235,8 @@ function DistributionDrawer(props: {
             <ProvisionJobPanel
               job={job}
               label="分发步骤日志"
+              // 任务所属节点归档时，抽屉里的任务卡同样只留只读路径（#89）。
+              archived={nodes.some((item) => item.id === job.node_id && item.archived_at != null)}
               busy={jobAction.busy}
               cancelLabel="取消分发"
               retryLabel="重试分发"
@@ -2334,14 +2359,26 @@ function BindingSection(props: {
   repositories: RepositoryView[];
   nodes: NodeView[];
   bindings: BindingView[] | null;
+  /** 所属项目已归档（逻辑删除）：本页签只读，只留「显示已归档」与只读清单（#88）。 */
+  projectArchived?: boolean;
   /** 是否一并列出已归档绑定（默认 false）。 */
   showArchived: boolean;
   onToggleArchived: () => void;
   onChanged: () => Promise<void>;
   onPeek: (target: PeekTarget) => void;
 }): JSX.Element {
-  const { client, projectId, repositories, nodes, bindings, showArchived, onToggleArchived, onChanged, onPeek } =
-    props;
+  const {
+    client,
+    projectId,
+    repositories,
+    nodes,
+    bindings,
+    projectArchived = false,
+    showArchived,
+    onToggleArchived,
+    onChanged,
+    onPeek,
+  } = props;
   const [createOpen, setCreateOpen] = useState(false);
   const [repoId, setRepoId] = useState("");
   const [nodeId, setNodeId] = useState("");
@@ -2357,9 +2394,13 @@ function BindingSection(props: {
   const pathAction = useAction();
   const removeAction = useAction();
   const restoreAction = useAction();
-  const canEditPath = hasClientMethod(client, "updateBindingPath");
-  const canRemoveBinding = hasClientMethod(client, "removeBinding");
-  const canRestoreBinding = hasClientMethod(client, "restoreBinding");
+  // 归档项目 = 逻辑删除（#88）：写入口一律收起；「显示已归档」只看客户端能力。
+  const canToggleArchived = hasClientMethod(client, "removeBinding");
+  const canCreateBinding = !projectArchived;
+  const canConfirmBinding = !projectArchived;
+  const canEditPath = hasClientMethod(client, "updateBindingPath") && !projectArchived;
+  const canRemoveBinding = hasClientMethod(client, "removeBinding") && !projectArchived;
+  const canRestoreBinding = hasClientMethod(client, "restoreBinding") && !projectArchived;
 
   const openCreate = () => {
     create.clear();
@@ -2452,7 +2493,7 @@ function BindingSection(props: {
       <div className="panel__head">
         <h4 className="section__title">仓库绑定</h4>
         <div className="row__actions">
-          {canRemoveBinding && (
+          {canToggleArchived && (
             <button
               type="button"
               className={`button button--sm${showArchived ? " button--primary" : ""}`}
@@ -2462,10 +2503,12 @@ function BindingSection(props: {
               显示已归档
             </button>
           )}
-          <button type="button" className="button button--sm" onClick={openCreate}>
-            <IconPlus size={14} />
-            登记绑定
-          </button>
+          {canCreateBinding && (
+            <button type="button" className="button button--sm" onClick={openCreate}>
+              <IconPlus size={14} />
+              登记绑定
+            </button>
+          )}
         </div>
       </div>
       <p className="label section__note">
@@ -2538,7 +2581,7 @@ function BindingSection(props: {
                 />
               </div>
               <div className="row__actions">
-                {!archived && (
+                {!archived && canConfirmBinding && (
                   <button
                     type="button"
                     className="button button--sm"
@@ -2877,12 +2920,22 @@ function MaterialSection(props: {
   client: LuWuClient;
   projectId: string;
   materials: MaterialView[] | null;
+  /** 所属项目已归档（逻辑删除）：本页签只读，只留「显示已归档」与只读清单（#88）。 */
+  projectArchived?: boolean;
   /** 是否一并列出已归档材料（默认 false）。 */
   showArchived: boolean;
   onToggleArchived: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, materials, showArchived, onToggleArchived, onChanged } = props;
+  const {
+    client,
+    projectId,
+    materials,
+    projectArchived = false,
+    showArchived,
+    onToggleArchived,
+    onChanged,
+  } = props;
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
   const [scope, setScope] = useState("project");
@@ -2911,12 +2964,14 @@ function MaterialSection(props: {
   const archiveAction = useAction();
   const restoreAction = useAction();
 
-  const canCreate = hasClientMethod(client, "createMaterial");
-  const canVersion = hasClientMethod(client, "createMaterialVersion");
-  const canAuthorize = hasClientMethod(client, "authorizeMaterialVersion");
-  const canUpdate = hasClientMethod(client, "updateMaterial");
-  const canArchive = hasClientMethod(client, "archiveMaterial");
-  const canRestore = hasClientMethod(client, "restoreMaterial");
+  // 归档项目 = 逻辑删除（#88）：写入口一律收起；「显示已归档」只看客户端能力。
+  const canToggleArchived = hasClientMethod(client, "archiveMaterial");
+  const canCreate = hasClientMethod(client, "createMaterial") && !projectArchived;
+  const canVersion = hasClientMethod(client, "createMaterialVersion") && !projectArchived;
+  const canAuthorize = hasClientMethod(client, "authorizeMaterialVersion") && !projectArchived;
+  const canUpdate = hasClientMethod(client, "updateMaterial") && !projectArchived;
+  const canArchive = hasClientMethod(client, "archiveMaterial") && !projectArchived;
+  const canRestore = hasClientMethod(client, "restoreMaterial") && !projectArchived;
 
   const openCreate = () => {
     create.clear();
@@ -3079,7 +3134,7 @@ function MaterialSection(props: {
       <div className="panel__head">
         <h4 className="section__title">项目材料</h4>
         <div className="row__actions">
-          {canArchive && (
+          {canToggleArchived && (
             <button
               type="button"
               className={`button button--sm${showArchived ? " button--primary" : ""}`}
@@ -3517,12 +3572,23 @@ function BotSection(props: {
   projectId: string;
   bots: BotView[] | null;
   nodes: NodeView[];
+  /** 所属项目已归档（逻辑删除）：本页签只读，只留「显示已归档」与只读清单（#88）。 */
+  projectArchived?: boolean;
   /** 是否一并列出已归档 Bot（默认 false）。 */
   showArchived: boolean;
   onToggleArchived: () => void;
   onChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, projectId, bots, nodes, showArchived, onToggleArchived, onChanged } = props;
+  const {
+    client,
+    projectId,
+    bots,
+    nodes,
+    projectArchived = false,
+    showArchived,
+    onToggleArchived,
+    onChanged,
+  } = props;
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
@@ -3543,9 +3609,13 @@ function BotSection(props: {
   const renameAction = useAction();
   const archiveAction = useAction();
   const restoreAction = useAction();
-  const canUpdateBot = hasClientMethod(client, "updateBot");
-  const canArchiveBot = hasClientMethod(client, "archiveBot");
-  const canRestoreBot = hasClientMethod(client, "restoreBot");
+  // 归档项目 = 逻辑删除（#88）：写入口一律收起；「显示已归档」只看客户端能力。
+  const canToggleArchived = hasClientMethod(client, "archiveBot");
+  const canCreateBot = !projectArchived;
+  const canCreateVersion = !projectArchived;
+  const canUpdateBot = hasClientMethod(client, "updateBot") && !projectArchived;
+  const canArchiveBot = hasClientMethod(client, "archiveBot") && !projectArchived;
+  const canRestoreBot = hasClientMethod(client, "restoreBot") && !projectArchived;
 
   // 只读有可信快照的节点的工具观测；读不到就退回预设，不编造工具名。
   const snapshotKey = nodes
@@ -3729,7 +3799,7 @@ function BotSection(props: {
       <div className="panel__head">
         <h4 className="section__title">Bot 成员</h4>
         <div className="row__actions">
-          {canArchiveBot && (
+          {canToggleArchived && (
             <button
               type="button"
               className={`button button--sm${showArchived ? " button--primary" : ""}`}
@@ -3739,10 +3809,12 @@ function BotSection(props: {
               显示已归档
             </button>
           )}
-          <button type="button" className="button button--sm" onClick={openCreate}>
-            <IconPlus size={14} />
-            创建 Bot
-          </button>
+          {canCreateBot && (
+            <button type="button" className="button button--sm" onClick={openCreate}>
+              <IconPlus size={14} />
+              创建 Bot
+            </button>
+          )}
         </div>
       </div>
       <p className="label section__note">
@@ -3816,7 +3888,7 @@ function BotSection(props: {
                     </button>
                   </>
                 )}
-                {!archived && (
+                {!archived && canCreateVersion && (
                   <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
                     新增版本
                   </button>

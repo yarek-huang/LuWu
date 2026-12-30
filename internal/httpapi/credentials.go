@@ -512,8 +512,10 @@ func (s *Server) handleListDistributionRefs(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, apiErr)
 		return
 	}
-	if _, err := s.deps.Store.Project(r.Context(), s.deps.Store.Read(), projectID); err != nil {
-		writeError(w, r, storeError(err))
+	// The probe is a write entry point for the project: an archived project is
+	// deleted, so it answers 409 before anything is dialled.
+	if _, err := s.liveProject(r.Context(), s.deps.Store.Read(), projectID); err != nil {
+		writeError(w, r, asAPIError(err))
 		return
 	}
 	// The source is validated before anything is dialled or trusted: shape,

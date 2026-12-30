@@ -117,7 +117,7 @@ func (s *Server) handleCreateMaterial(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		if _, err := s.deps.Store.Project(ctx, tx, projectID); err != nil {
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
 			return result{}, err
 		}
 		digest, ref, size, err := s.putContent(req.Content)
@@ -202,7 +202,7 @@ func (s *Server) handleCreateMaterialVersion(w http.ResponseWriter, r *http.Requ
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		material, err := s.deps.Store.Material(ctx, tx, materialID)
+		material, err := s.liveMaterial(ctx, tx, materialID)
 		if err != nil {
 			return result{}, err
 		}
@@ -280,7 +280,7 @@ func (s *Server) handleMaterialAuthorization(w http.ResponseWriter, r *http.Requ
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		material, err := s.deps.Store.Material(ctx, tx, materialID)
+		material, err := s.liveMaterial(ctx, tx, materialID)
 		if err != nil {
 			return result{}, err
 		}
@@ -496,7 +496,7 @@ func (s *Server) handleCreateBot(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		if _, err := s.deps.Store.Project(ctx, tx, projectID); err != nil {
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
 			return result{}, err
 		}
 		configJSON, digest, apiErr := s.validateBotConfig(ctx, tx, projectID, *req.Config)
@@ -581,7 +581,7 @@ func (s *Server) handleCreateBotVersion(w http.ResponseWriter, r *http.Request) 
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		bot, err := s.deps.Store.Bot(ctx, tx, botID)
+		bot, err := s.liveBot(ctx, tx, botID)
 		if err != nil {
 			return result{}, err
 		}
@@ -693,7 +693,7 @@ func (s *Server) handleUpdateBot(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		bot, err := s.deps.Store.Bot(ctx, tx, botID)
+		bot, err := s.liveBot(ctx, tx, botID)
 		if err != nil {
 			return result{}, err
 		}
@@ -982,14 +982,14 @@ func (s *Server) handleCreateBinding(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		if _, err := s.deps.Store.Project(ctx, tx, projectID); err != nil {
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
 			return result{}, err
 		}
-		node, err := s.deps.Store.Node(ctx, tx, req.NodeID)
+		node, err := s.liveNode(ctx, tx, req.NodeID)
 		if err != nil {
 			return result{}, err
 		}
-		repo, err := s.repositoryInProject(ctx, tx, projectID, req.RepoID)
+		repo, err := s.liveRepository(ctx, tx, projectID, req.RepoID)
 		if err != nil {
 			return result{}, err
 		}
@@ -1143,8 +1143,11 @@ func (s *Server) handleConfirmBinding(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		binding, err := s.deps.Store.Binding(ctx, tx, bindingID)
+		binding, err := s.liveBinding(ctx, tx, bindingID)
 		if err != nil {
+			return result{}, err
+		}
+		if _, err := s.liveNode(ctx, tx, binding.NodeID); err != nil {
 			return result{}, err
 		}
 		if in.ifMatch == nil {
@@ -1210,6 +1213,37 @@ type createRepositoryAliasRequest struct {
 	TrustedRemote string `json:"trusted_remote"`
 }
 
+// releaseArchivedAliases drops the alias rows an archived logical repository of
+// the project still held for one trusted remote, and records one audit event
+// per released repository (#85).
+//
+// An archived repository keeps its history but no longer owns a remote. The
+// claim that follows decides whether the remote is free: a live repository of
+// the same project still keeps it, which the unique index refuses.
+//
+// Every path that claims a remote for a repository — creating a repository with
+// a remote, adding an alias, and a distribution naming its source — calls this
+// first, so all three leave the same audit trail. It takes the request id
+// instead of the request so a caller working inside a transaction that has no
+// HTTP request in hand can use it too.
+func (s *Server) releaseArchivedAliases(ctx context.Context, tx *sql.Tx,
+	requestID, projectID, remote, actorID string, now int64) error {
+	released, err := s.deps.Store.ReleaseArchivedRepositoryAliases(ctx, tx, projectID, remote)
+	if err != nil {
+		return err
+	}
+	for _, repoID := range released {
+		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+			RequestID: requestID, ActorID: actorID, ObjectID: repoID,
+			Action: audit.ActionRepoAliasRelease, Result: audit.ResultOK,
+			Summary: "已归档逻辑仓库释放远端别名 " + remote,
+		}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // handleCreateRepositoryAlias records a human confirmed remote for a logical
 // repository. One remote identifies one logical repository inside a project: a
 // fork or a mirror with another remote is never merged into it by name (§3.2
@@ -1238,11 +1272,17 @@ func (s *Server) handleCreateRepositoryAlias(w http.ResponseWriter, r *http.Requ
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		repo, err := s.repositoryInProject(ctx, tx, projectID, repoID)
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
+			return result{}, err
+		}
+		repo, err := s.liveRepository(ctx, tx, projectID, repoID)
 		if err != nil {
 			return result{}, err
 		}
 		now := s.nowMS()
+		if err := s.releaseArchivedAliases(ctx, tx, requestID(r), projectID, remote, sc.actorID, now); err != nil {
+			return result{}, err
+		}
 		aliasID := uuid.NewString()
 		if err := s.deps.Store.InsertRepositoryAlias(ctx, tx, aliasID, repo.ID, projectID, remote, sc.actorID, now); err != nil {
 			if errors.Is(err, sqlite.ErrConflict) {
@@ -1271,17 +1311,3 @@ func (s *Server) handleCreateRepositoryAlias(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// repositoryInProject loads a repository and refuses one of another project.
-func (s *Server) repositoryInProject(ctx context.Context, q sqlite.Querier, projectID, repoID string) (*sqlite.Repository, error) {
-	repos, err := s.deps.Store.ListRepositories(ctx, q, projectID)
-	if err != nil {
-		return nil, err
-	}
-	for i := range repos {
-		if repos[i].ID == repoID {
-			return &repos[i], nil
-		}
-	}
-	return nil, newError(http.StatusNotFound, CodeNotFound, "该项目中没有这个逻辑仓库").
-		with("repo_id", repoID)
-}

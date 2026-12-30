@@ -460,7 +460,8 @@ describe("节点页：托管接入（显式启用）", () => {
             host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample",
           },
         ],
-        jobs: [job({ id: "job-9", state: "failed", error: "远端装配失败", steps: [] })],
+        // 任务挂在当前列出的节点上：托管接入区只列出可见节点的任务（#86）。
+        jobs: [job({ id: "job-9", node_id: "node-1", state: "failed", error: "远端装配失败", steps: [] })],
         packages: ["hc", "git", "codex"],
       })),
     });
@@ -492,7 +493,7 @@ describe("节点页：托管接入（显式启用）", () => {
       getManagedNodes: vi.fn(async () => ({
         enabled: true,
         profiles: [],
-        jobs: [job({ id: "job-7", state: "unknown", steps: [] })],
+        jobs: [job({ id: "job-7", node_id: "node-1", state: "unknown", steps: [] })],
         packages: ["hc", "git", "codex"],
       })),
     });
@@ -732,5 +733,127 @@ describe("节点页：凭据与 Git 主机信任入口（#83）", () => {
     const managed = await screen.findByLabelText("托管接入");
     expect(within(managed).queryByRole("button", { name: "更换凭据" })).toBeNull();
     expect(within(managed).getByRole("button", { name: "重新装配" })).toBeTruthy();
+  });
+});
+
+describe("节点页：托管接入区的行跟随节点归档状态（#86）", () => {
+  const archivedNode = () =>
+    node({
+      id: "node-2",
+      display_name: "归档机",
+      archived_at: 1700000000000,
+      endpoints: [{ id: "ep-2", connection_ref: "tcp://10.0.0.9:7000", state: "verified", revision: 1 }],
+    });
+
+  const profile = (nodeId: string, host: string) => ({
+    node_id: nodeId,
+    host,
+    port: 22,
+    user: "ubuntu",
+    credential_ref: "agent",
+    host_key: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${host}`,
+  });
+
+  /** nodeLabelFact 读画像行里「节点」这一项的值：节点名解析不出来时会退成节点 ID。 */
+  const nodeLabelFact = (row: HTMLElement): string | null =>
+    within(row).getByText("节点").nextElementSibling?.textContent ?? null;
+
+  it("默认不列出已归档节点的画像与任务；点「显示已归档」后出现并带已归档徽标、节点名可解析", async () => {
+    const listNodes = vi.fn(async (includeArchived?: boolean) =>
+      includeArchived ? [node(), archivedNode()] : [node()],
+    );
+    const client = makeClient({
+      listNodes,
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [profile("node-1", "10.0.0.2"), profile("node-2", "10.0.0.9")],
+        jobs: [job({ id: "job-8", node_id: "node-2", state: "succeeded", steps: [] })],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+
+    const managed = await screen.findByLabelText("托管接入");
+    // 默认视图：未归档节点的画像照常列出，归档节点的画像与任务都不列出。
+    await waitFor(() => expect(within(managed).getByText("10.0.0.2:22")).toBeTruthy());
+    expect(within(managed).queryByText("10.0.0.9:22")).toBeNull();
+    expect(within(managed).queryByRole("region", { name: "托管任务 job-8" })).toBeNull();
+    // 收起了多少条要讲清楚，不装作一条记录都没有。
+    expect(managed.textContent).toContain("另有 2 条记录所属的节点已归档");
+
+    fireEvent.click(screen.getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(listNodes).toHaveBeenCalledWith(true));
+
+    const archivedRow = (await within(managed).findByText("10.0.0.9:22")).closest("li");
+    if (!archivedRow) throw new Error("缺少归档节点的托管画像行");
+    expect(archivedRow.textContent).toContain("已托管");
+    expect(archivedRow.textContent).toContain("已归档");
+    // 归档节点回到节点清单后，画像里的节点名解析成显示名而不是节点 ID。
+    expect(nodeLabelFact(archivedRow)).toBe("归档机");
+    // 未归档节点的画像不受影响，也不带「已归档」。
+    expect(within(managed).getByText("10.0.0.2:22").closest("li")?.textContent).not.toContain("已归档");
+
+    const panel = within(managed).getByRole("region", { name: "托管任务 job-8" });
+    expect(panel.textContent).toContain("已归档");
+    expect(managed.textContent).not.toContain("另有 2 条记录所属的节点已归档");
+  });
+
+  it("记录全部属于归档节点时，收起后只说明收起条数，不装作没有记录", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [profile("node-2", "10.0.0.9")],
+        jobs: [],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+
+    const managed = await screen.findByLabelText("托管接入");
+    await waitFor(() => expect(managed.textContent).toContain("另有 1 条记录所属的节点已归档"));
+    // 收起的记录不装作一条都没有：这时不再显示「还没有托管接入的记录」。
+    expect(managed.textContent).not.toContain("还没有托管接入的记录");
+    expect(within(managed).queryByText("10.0.0.9:22")).toBeNull();
+    expect(within(managed).queryByLabelText("托管节点")).toBeNull();
+  });
+
+  it("归档节点恢复后（重新读到清单）画像按未归档样式重新出现，不再带已归档徽标", async () => {
+    // 服务端恢复节点后 archived_at 被清掉，节点回到默认可见清单里。
+    let restored = false;
+    const listNodes = vi.fn(async (includeArchived?: boolean) => {
+      const second = restored
+        ? { ...archivedNode(), archived_at: null, display_name: "修好的机器" }
+        : archivedNode();
+      return includeArchived || restored ? [node(), second] : [node()];
+    });
+    const client = makeClient({
+      listNodes,
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [profile("node-2", "10.0.0.9")],
+        jobs: [],
+        packages: ["hc", "git", "codex"],
+      })),
+    });
+    render(<NodesPage client={client} />);
+
+    const managed = await screen.findByLabelText("托管接入");
+    await waitFor(() => expect(managed.textContent).toContain("另有 1 条记录所属的节点已归档"));
+
+    // 打开「显示已归档」：归档节点的画像出现并带徽标、节点名解析成显示名。
+    fireEvent.click(screen.getByRole("button", { name: "显示已归档" }));
+    const archivedRow = (await within(managed).findByText("10.0.0.9:22")).closest("li");
+    if (!archivedRow) throw new Error("缺少归档节点的托管画像行");
+    expect(archivedRow.textContent).toContain("已归档");
+    expect(nodeLabelFact(archivedRow)).toBe("归档机");
+
+    // 节点恢复后再重读节点清单（收起开关同样会重读）：画像按未归档样式出现，徽标消失。
+    restored = true;
+    fireEvent.click(screen.getByRole("button", { name: "显示已归档" }));
+    await waitFor(() => expect(within(managed).getByText("10.0.0.9:22")).toBeTruthy());
+    const row = within(managed).getByText("10.0.0.9:22").closest("li");
+    if (!row) throw new Error("缺少恢复后的托管画像行");
+    expect(row.textContent).not.toContain("已归档");
+    expect(nodeLabelFact(row)).toBe("修好的机器");
   });
 });

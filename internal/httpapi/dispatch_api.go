@@ -568,6 +568,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
+			if _, err := s.liveTask(ctx, tx, taskID); err != nil {
+				return result{}, err
+			}
 			res, err := svc.CancelTaskIn(ctx, tx, dispatch.CancelInput{
 				ActorID: sc.actorID, TaskID: taskID, Reason: req.Reason,
 				ExpectRevision: in.ifMatch,
@@ -811,7 +814,7 @@ func dispatchError(err error) *apiError {
 		return started(http.StatusUnprocessableEntity, CodePreflightUnusable, refusal.Message)
 	case dispatch.RefusePlanChanged:
 		return started(http.StatusConflict, CodePlanChanged, refusal.Message)
-	case dispatch.RefuseTaskCancelled, dispatch.RefuseTaskArchived:
+	case dispatch.RefuseTaskCancelled, dispatch.RefuseTaskArchived, dispatch.RefuseProjectArchived:
 		return started(http.StatusConflict, CodeConflict, refusal.Message)
 	case dispatch.RefuseBotDisabled, dispatch.RefuseBotConcurrency:
 		return started(http.StatusConflict, CodeConflict, refusal.Message)

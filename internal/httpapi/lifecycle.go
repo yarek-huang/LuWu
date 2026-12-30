@@ -398,7 +398,7 @@ func (s *Server) handleDeleteNodeEndpoint(w http.ResponseWriter, r *http.Request
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			node, err := s.deps.Store.Node(ctx, tx, nodeID)
+			node, err := s.liveNode(ctx, tx, nodeID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
@@ -469,6 +469,9 @@ func (s *Server) handleUpdateNodeManagedProfile(w http.ResponseWriter, r *http.R
 		func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
+			}
+			if _, err := s.liveNode(ctx, tx, nodeID); err != nil {
+				return result{}, lifecycleError(err)
 			}
 			now := s.nowMS()
 			prof, err := s.deps.Store.UpdateProvisionProfileCredential(ctx, tx, nodeID, ref, now)
@@ -917,6 +920,11 @@ func (s *Server) handleUpdateRepository(w http.ResponseWriter, r *http.Request) 
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
+			// The repository hangs off the project in the path: an archived
+			// project closes every row under it, including this edit.
+			if _, err := s.liveProject(ctx, tx, projectID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			repo, err := s.repositoryByIDIn(ctx, tx, projectID, repoID)
 			if err != nil {
 				return result{}, err
@@ -1055,6 +1063,12 @@ func (s *Server) handleRestoreRepository(w http.ResponseWriter, r *http.Request)
 			if err != nil {
 				return result{}, err
 			}
+			// A repository is restored inside its project only: putting a live
+			// repository back under an archived project would revive a child of
+			// a deleted parent, so the project has to be live first.
+			if _, err := s.liveProject(ctx, tx, projectID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			if apiErr := requireIfMatch(in, "恢复逻辑仓库", repo.Revision); apiErr != nil {
 				return result{}, apiErr
 			}
@@ -1108,6 +1122,12 @@ func (s *Server) handleDeleteRepositoryAlias(w http.ResponseWriter, r *http.Requ
 	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
+		}
+		// An alias is only ever written for a live repository of a live
+		// project: archiving the project or the repository closes its aliases
+		// too, so neither may be edited through this call.
+		if _, err := s.liveRepository(ctx, tx, projectID, repoID); err != nil {
+			return result{}, lifecycleError(err)
 		}
 		now := s.nowMS()
 		remote := aliasID
@@ -1175,11 +1195,11 @@ func (s *Server) handleUpdateBindingPath(w http.ResponseWriter, r *http.Request)
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			binding, err := s.deps.Store.Binding(ctx, tx, bindingID)
+			binding, err := s.liveBinding(ctx, tx, bindingID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
-			node, err := s.deps.Store.Node(ctx, tx, binding.NodeID)
+			node, err := s.liveNode(ctx, tx, binding.NodeID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
@@ -1313,6 +1333,15 @@ func (s *Server) handleRestoreBinding(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
+			// The binding itself is archived — that is what is being restored —
+			// so its parents are the ones checked here: a checkout is only
+			// restored onto a live node, in a live repository of a live project.
+			if _, err := s.liveNode(ctx, tx, binding.NodeID); err != nil {
+				return result{}, lifecycleError(err)
+			}
+			if _, err := s.liveRepository(ctx, tx, binding.ProjectID, binding.RepoID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			if apiErr := requireIfMatch(in, "恢复绑定", binding.Revision); apiErr != nil {
 				return result{}, apiErr
 			}
@@ -1423,6 +1452,11 @@ func (s *Server) handleRestoreBot(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
+			// A bot lives in a project: restoring it under an archived project
+			// would put a live bot back into a deleted one.
+			if _, err := s.liveProject(ctx, tx, bot.ProjectID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			if apiErr := requireIfMatch(in, "恢复 Bot", bot.Revision); apiErr != nil {
 				return result{}, apiErr
 			}
@@ -1484,6 +1518,12 @@ func (s *Server) handleUpdateMaterial(w http.ResponseWriter, r *http.Request) {
 		func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
+			}
+			// An archived material is deleted for editing, and so is a material
+			// of an archived project: renaming the row under a deleted parent
+			// would rewrite exactly what the archive hid (#90 review).
+			if _, err := s.liveMaterial(ctx, tx, materialID); err != nil {
+				return result{}, lifecycleError(err)
 			}
 			now := s.nowMS()
 			updated, err := s.deps.Store.UpdateMaterialMeta(ctx, tx, materialID, name, sourceRef, now)
@@ -1571,6 +1611,15 @@ func (s *Server) handleRestoreMaterial(w http.ResponseWriter, r *http.Request) {
 		func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
+			}
+			material, err := s.deps.Store.Material(ctx, tx, materialID)
+			if err != nil {
+				return result{}, lifecycleError(err)
+			}
+			// A material lives in a project: restoring it under an archived
+			// project would put a live material back into a deleted one.
+			if _, err := s.liveProject(ctx, tx, material.ProjectID); err != nil {
+				return result{}, lifecycleError(err)
 			}
 			now := s.nowMS()
 			restored, err := s.deps.Store.RestoreMaterial(ctx, tx, materialID, now)
@@ -1677,6 +1726,11 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
+			// A task lives in a project: restoring it under an archived project
+			// would put a live task back into a deleted one.
+			if _, err := s.liveProject(ctx, tx, task.ProjectID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			if apiErr := requireIfMatch(in, "恢复任务", task.Revision); apiErr != nil {
 				return result{}, apiErr
 			}
@@ -1730,6 +1784,9 @@ func (s *Server) handleRetireAssignment(w http.ResponseWriter, r *http.Request) 
 			}
 			assignment, err := s.deps.Store.Assignment(ctx, tx, assignmentID)
 			if err != nil {
+				return result{}, lifecycleError(err)
+			}
+			if _, err := s.liveTask(ctx, tx, assignment.TaskID); err != nil {
 				return result{}, lifecycleError(err)
 			}
 			if apiErr := requireIfMatch(in, "移除分工", assignment.Revision); apiErr != nil {

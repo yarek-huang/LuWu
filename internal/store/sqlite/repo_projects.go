@@ -176,10 +176,68 @@ func (s *Store) ListRepositoryAliases(ctx context.Context, q Querier, projectID 
 	return out, nil
 }
 
+// ReleaseArchivedRepositoryAliases drops the alias rows one trusted remote
+// still holds for archived logical repositories of a project, and reports the
+// repositories it released the remote from so a caller can leave an audit
+// trace.
+//
+// An archived logical repository keeps its history, its bindings and its
+// distributions, but it no longer owns a remote: the unique index
+// one_repository_per_remote (project_id, trusted_remote) is there to keep two
+// live logical repositories of one project from sharing a remote, not to let an
+// archived one hold that remote forever (#85). Only rows whose owner repository
+// has archived_at set are removed; a live owner is never touched.
+func (s *Store) ReleaseArchivedRepositoryAliases(ctx context.Context, q Querier, projectID, remote string) ([]string, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT ra.repo_id
+		   FROM repository_aliases ra
+		   JOIN repositories r ON r.id = ra.repo_id AND r.project_id = ra.project_id
+		  WHERE ra.project_id = ? AND ra.trusted_remote = ? AND r.archived_at IS NOT NULL
+		  ORDER BY ra.confirmed_at ASC, ra.id ASC`, projectID, remote)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list released repository aliases: %w", err)
+	}
+	released := []string{}
+	for rows.Next() {
+		var repoID string
+		if err := rows.Scan(&repoID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		released = append(released, repoID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(released) == 0 {
+		return released, nil
+	}
+	if _, err := q.ExecContext(ctx,
+		`DELETE FROM repository_aliases
+		  WHERE project_id = ? AND trusted_remote = ?
+		    AND repo_id IN (SELECT id FROM repositories WHERE project_id = ? AND archived_at IS NOT NULL)`,
+		projectID, remote, projectID); err != nil {
+		return nil, fmt.Errorf("sqlite: release archived repository aliases: %w", err)
+	}
+	return released, nil
+}
+
 // InsertRepositoryAlias records a human confirmed remote alias. The composite
 // foreign key (repo_id, project_id) rejects an alias that claims a different
 // project than the one that owns the repository.
+//
+// Alias rows an archived repository of the same project still holds for this
+// remote are released first, in the caller's transaction, so an archived
+// logical repository cannot keep a remote occupied: the unique index
+// one_repository_per_remote refuses two live repositories of one project that
+// claim the same remote, and that refusal is unchanged (fork never merges by
+// name or by remote, §3.2).
 func (s *Store) InsertRepositoryAlias(ctx context.Context, q Querier, id, repoID, projectID, remote, confirmedBy string, now int64) error {
+	if _, err := s.ReleaseArchivedRepositoryAliases(ctx, q, projectID, remote); err != nil {
+		return err
+	}
 	_, err := q.ExecContext(ctx,
 		`INSERT INTO repository_aliases (id, repo_id, project_id, trusted_remote, confirmed_by, confirmed_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`, id, repoID, projectID, remote, confirmedBy, now)
