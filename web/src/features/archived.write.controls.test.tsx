@@ -454,3 +454,159 @@ describe("归档任务 = 逻辑删除（#88）：任务页的写操作收起", (
     expect(within(panel).getByLabelText("取消原因")).toBeTruthy();
   });
 });
+
+// ------------------------------------------------------------------ #89：审查补丁
+
+const blockedReview = (taskState: string) => ({
+  review: {
+    task_id: "task-1",
+    task_revision: 3,
+    scope_revision: 1,
+    candidate_set_revision: 1,
+    items: [],
+    blockers: [
+      { code: "EVIDENCE_CONFLICT", message: "存在未决证据冲突" },
+      { code: "ASSIGNMENT_DELIVERY_NOT_CONFIRMED", message: "必需分工尚未复核通过" },
+    ],
+    acceptable: false,
+    stale_evidence_ids: [],
+    changed_inputs: [],
+    review_token: "tok-1",
+    sections: {},
+  },
+  review_token: "tok-1",
+  task_revision: 3,
+  task_state: taskState,
+  snapshots: { count: 0, ids: [] },
+  decisions: [],
+});
+
+/** openAcceptanceTab 打开工作台的人工验收页签，返回验收区域。 */
+async function openAcceptanceTab(panel: HTMLElement): Promise<HTMLElement> {
+  fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
+  return (await within(panel).findByRole("region", { name: "验收视图" })) as HTMLElement;
+}
+
+describe("归档项目下的既有任务 = 逻辑删除（#89）：写入口跟着项目收起", () => {
+  const archivedProject = () =>
+    vi.fn(async () => ({ projects: [project({ archived_at: ARCHIVED_AT })], workspaceId: "ws-1" }));
+
+  it("工作台、分工与验收都只读，「新建任务」不出现（任务本身并未归档）", async () => {
+    const client = makeClient({ listProjects: archivedProject() });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    expect(screen.getByText(/当前项目已归档/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "新建任务" })).toBeNull();
+
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+
+    expect(within(panel).queryByRole("button", { name: /新建分工/ })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "编辑任务" })).toBeNull();
+    expect(within(panel).getByText(/项目已归档：这个任务的分工与验收都是只读/)).toBeTruthy();
+    // 任务本身没归档：不出现「恢复任务」，只读入口还在。
+    expect(within(panel).queryByRole("button", { name: "恢复任务（取消归档）" })).toBeNull();
+
+    const region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+    await within(region).findByText("实现工作台");
+    expect(within(region).queryByRole("button", { name: "编辑分工" })).toBeNull();
+    expect(within(region).queryByRole("button", { name: "移除分工" })).toBeNull();
+    expect(within(region).queryByRole("button", { name: "生成预检" })).toBeNull();
+    expect(within(region).queryByRole("button", { name: "确认派发" })).toBeNull();
+    expect(within(region).queryByRole("button", { name: "登记交付" })).toBeNull();
+    expect(within(region).getByRole("button", { name: "查看就绪" })).toBeTruthy();
+
+    // 风险操作页签：归档任务与取消任务都收起。
+    fireEvent.click(within(panel).getByRole("button", { name: "任务风险操作（取消任务）" }));
+    expect(within(panel).queryByLabelText("取消原因")).toBeNull();
+
+    // 人工验收页签：通过 / 打回收起，只读重读仍在。
+    fireEvent.click(within(panel).getByRole("button", { name: "人工验收" }));
+    expect(within(panel).queryByRole("button", { name: "验收通过" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "打回" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "重新读取验收视图" })).toBeTruthy();
+  });
+
+  it("归档项目下验收阻塞不给「去裁决冲突」「去复核交付」", async () => {
+    const client = makeClient({
+      listProjects: archivedProject(),
+      acceptanceReview: vi.fn(async () => blockedReview("draft")),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const view = await openAcceptanceTab(panel);
+
+    expect(within(view).getByText("EVIDENCE_CONFLICT")).toBeTruthy();
+    expect(within(view).queryByRole("button", { name: "去裁决冲突" })).toBeNull();
+    expect(within(view).queryByRole("button", { name: "去复核交付" })).toBeNull();
+  });
+
+  it("未归档项目的既有任务照旧有「新建任务」与工作台写入口", async () => {
+    const client = makeClient({
+      updateTask: vi.fn(async () => task()),
+      updateAssignment: vi.fn(async () => ({ id: "asg-1" })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+
+    expect(screen.queryByText(/当前项目已归档/)).toBeNull();
+    expect(screen.getByRole("button", { name: "新建任务" })).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    expect(within(panel).getByRole("button", { name: "编辑任务" })).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: /新建分工/ })).toBeTruthy();
+
+    const region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+    await within(region).findByText("实现工作台");
+    // 「编辑分工」在分工行头部，不在面板 region 里。
+    expect(within(panel).getByRole("button", { name: "编辑分工" })).toBeTruthy();
+    expect(within(region).getByRole("button", { name: "生成预检" })).toBeTruthy();
+  });
+});
+
+describe("统一归档判据（#89）：archived_at 也算归档，子组件用同一个布尔", () => {
+  it("只有 archived_at、状态仍是 draft 的任务也按归档收起，验收阻塞不给修复入口", async () => {
+    const client = makeClient({
+      listTasks: vi.fn(async () => [task({ archived_at: ARCHIVED_AT, revision: 7 })]),
+      getTask: vi.fn(async () => task({ archived_at: ARCHIVED_AT, revision: 7 })),
+      restoreTask: vi.fn(async () => task({ state: "draft", revision: 8 })),
+      acceptanceReview: vi.fn(async () => blockedReview("draft")),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+
+    expect(within(panel).queryByRole("button", { name: /新建分工/ })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "编辑任务" })).toBeNull();
+    expect(within(panel).getByRole("button", { name: "恢复任务（取消归档）" })).toBeTruthy();
+
+    const region = await within(panel).findByRole("region", { name: "分工 asg-1" });
+    await within(region).findByText("实现工作台");
+    expect(within(region).queryByRole("button", { name: "生成预检" })).toBeNull();
+
+    const view = await openAcceptanceTab(panel);
+    expect(within(view).getByText("EVIDENCE_CONFLICT")).toBeTruthy();
+    expect(within(view).queryByRole("button", { name: "去裁决冲突" })).toBeNull();
+    expect(within(view).queryByRole("button", { name: "去复核交付" })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "验收通过" })).toBeNull();
+  });
+
+  it("未归档任务（状态 draft、无 archived_at）的验收阻塞照旧有「去裁决冲突」「去复核交付」", async () => {
+    const client = makeClient({
+      acceptanceReview: vi.fn(async () => blockedReview("draft")),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    const view = await openAcceptanceTab(panel);
+
+    expect(within(view).getByRole("button", { name: "去裁决冲突" })).toBeTruthy();
+    expect(within(view).getByRole("button", { name: "去复核交付" })).toBeTruthy();
+  });
+});

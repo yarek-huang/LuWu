@@ -2235,6 +2235,8 @@ function DistributionDrawer(props: {
             <ProvisionJobPanel
               job={job}
               label="分发步骤日志"
+              // 任务所属节点归档时，抽屉里的任务卡同样只留只读路径（#89）。
+              archived={nodes.some((item) => item.id === job.node_id && item.archived_at != null)}
               busy={jobAction.busy}
               cancelLabel="取消分发"
               retryLabel="重试分发"

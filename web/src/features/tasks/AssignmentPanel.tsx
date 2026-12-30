@@ -61,6 +61,13 @@ export type AssignmentPanelProps = {
   siblingAssignments?: { id: string; goal?: string; required?: boolean }[];
   /** 所属任务的状态：已归档的任务不允许再移除分工（#83）。 */
   taskState?: string;
+  /**
+   * 所属任务是否已归档（统一判据：state === "archived" || archived_at != null，#89）。
+   * 传了就以它为准，没传时退回 taskState === "archived"。
+   */
+  taskArchived?: boolean;
+  /** 所属项目是否已归档：归档项目下的既有任务同样只读（#89）。 */
+  projectArchived?: boolean;
   /** 写动作成功后通知外层刷新任务（修订会变）。 */
   onChanged: () => Promise<void>;
   /** 点击 Bot / 绑定 / 节点芯片时就地滑出速览抽屉。 */
@@ -349,6 +356,7 @@ function mergeDeliveries(
 
 export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const { client, assignmentId, bots, repositories, bindings, siblingAssignments, taskState, onChanged, onPeek } = props;
+  const { taskArchived: archivedTaskProp, projectArchived: projectArchivedProp } = props;
   const [assignment, setAssignment] = useState<AssignmentView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<ReadinessView | null>(null);
@@ -450,13 +458,18 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const runs: AssignmentRunSummaryView[] = Array.isArray(assignment?.runs) ? assignment?.runs ?? [] : [];
   // 归档任务 = 逻辑删除（#88）：分工的写入口（编辑 / 预检 / 派发 / 隔离 / 重试 / 交付 / 复核）全部收起，
   // 只留只读查看与「查看就绪」「读取运行」「核对」这几条读路径。
-  const taskArchived = taskState === "archived";
-  const canEditAssignment = typeof client.updateAssignment === "function" && !taskArchived;
+  // 归档判据统一用父组件传下来的布尔（state === "archived" || archived_at != null，#89），
+  // 没传时才退回 taskState；归档项目下的既有任务同样只读。
+  const taskArchived = archivedTaskProp ?? taskState === "archived";
+  const projectArchived = projectArchivedProp === true;
+  /** writesClosed：任务或它的项目已归档时，分工只留只读与查看。 */
+  const writesClosed = taskArchived || projectArchived;
+  const canEditAssignment = typeof client.updateAssignment === "function" && !writesClosed;
   // 移除分工：任务未归档、分工没有活跃运行、且客户端实现了 retireAssignment 时才给入口（#83）。
   const hasActiveRun = runs.some((item) => item.active) || run?.active === true;
   const canRetireAssignment =
     typeof client.retireAssignment === "function" &&
-    taskState !== "archived" &&
+    !writesClosed &&
     assignment !== null &&
     !hasActiveRun;
   const canReleaseBotSlot = typeof client.releaseBotSlot === "function";
@@ -569,8 +582,9 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
    */
   const blockerActions = useCallback(
     (blocker: BlockerView): BlockerAction[] => {
-      // 归档任务 = 逻辑删除（#88）：阻塞项旁的「一键修复」都是写入口，归档后一个都不给。
-      if (taskArchived) return [];
+      // 归档任务 = 逻辑删除（#88）：阻塞项旁的「一键修复」都是写入口，归档后一个都不给；
+      // 归档项目下的既有任务同样不给（#89），所以统一用 writesClosed。
+      if (writesClosed) return [];
       switch (blocker.code) {
         case "NODE_IDENTITY_UNVERIFIED": {
           const nodeId = nodeIdFor(blocker);
@@ -608,7 +622,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           return [];
       }
     },
-    [assignment, bots, canEditAssignment, client, enableBot, generatePreflight, nodeIdFor, openEditAssignment, probeNode, taskArchived],
+    [assignment, bots, canEditAssignment, client, enableBot, generatePreflight, nodeIdFor, openEditAssignment, probeNode, writesClosed],
   );
 
   // 远端修订：编辑抽屉开着时不覆盖草稿，只在顶部亮提示；运行 / 分工事件到达且
@@ -796,9 +810,11 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             就绪预演只回答「现在预检会说什么」，不记录任何东西，也不会启动执行。预检把这一次装配的全部输入
             固定下来并给出确认凭据；它本身不派发，也不会自动开始。
           </p>
-          {taskArchived && (
+          {writesClosed && (
             <p className="label section__note" role="note">
-              任务已归档：分工只读，恢复任务后才能生成预检、派发、重试或登记交付。
+              {taskArchived
+                ? "任务已归档：分工只读，恢复任务后才能生成预检、派发、重试或登记交付。"
+                : "项目已归档：分工只读，恢复项目后才能生成预检、派发、重试或登记交付。"}
             </p>
           )}
           <div className="form-row">
@@ -814,7 +830,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             >
               查看就绪
             </button>
-            {!taskArchived && (
+            {!writesClosed && (
               <button
                 type="button"
                 className="button button--primary"
@@ -872,7 +888,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               {(preflight.stale || preflight.expired) && (
                 <div className="form-row" style={{ alignItems: "center" }}>
                   <span className="label">现场已变化或预检失效：重新生成一份预检后才能按最新计划派发。</span>
-                  {!taskArchived && (
+                  {!writesClosed && (
                     <button
                       type="button"
                       className="button button--sm"
@@ -910,7 +926,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               )}
             </div>
           )}
-          {!taskArchived && (
+          {!writesClosed && (
             <div className="form-row">
               <CheckField
                 label="我已核对这份计划，确认派发"
@@ -1045,7 +1061,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
 
           {/* 高危操作独立收进底部危险区：隔离与带预检重试都会影响计费/现场。
               归档任务 = 逻辑删除（#88）：整块高危处置在归档后都不出现。 */}
-          {!taskArchived && (
+          {!writesClosed && (
             <div className="danger-zone" role="region" style={{ marginTop: 14 }} aria-label="异常与风险处置">
               <h5 className="danger-zone__title">异常与风险处置（高危）</h5>
               <p className="label section__note">
@@ -1225,12 +1241,14 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <p className="label section__note">
             服务不会替你提交或推送：你自己发布版本，然后在这里登记提交号，再由人复核。
           </p>
-          {taskArchived && (
+          {writesClosed && (
             <p className="label section__note" role="note">
-              任务已归档：交付登记与复核都收起，既有交付仍然可以只读查看。
+              {taskArchived
+                ? "任务已归档：交付登记与复核都收起，既有交付仍然可以只读查看。"
+                : "项目已归档：交付登记与复核都收起，既有交付仍然可以只读查看。"}
             </p>
           )}
-          {!taskArchived && (
+          {!writesClosed && (
             <form
               className="form-row"
               aria-label="交付登记"
@@ -1437,7 +1455,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                     <Alert message={reviewForm?.deliveryId === delivery.id ? reviewAction.error : null} />
                   </div>
                   <div className="row__actions">
-                    {!taskArchived && (
+                    {!writesClosed && (
                       <button
                         type="button"
                         className="button"
@@ -1538,7 +1556,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </div>
           )}
 
-          {!taskArchived && (
+          {!writesClosed && (
             <details style={{ marginTop: 12 }}>
               <summary className="label">按交付 ID 复核（兜底入口）</summary>
               <form
