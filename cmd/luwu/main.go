@@ -285,6 +285,11 @@ func serve(args []string, stdout, stderr io.Writer) int {
 	if wiring != nil {
 		ctrlCfg.NodeProbe = wiring.probe
 		ctrlCfg.TerminalSource = wiring.source
+		// The stop port routes StopRun's terminate/interrupt to the node a run
+		// was started on, through the same pooled connection the probe and the
+		// dispatch ports use. With no pool it stays nil and StopRun reports
+		// that the runtime is not wired instead of pretending to stop anything.
+		ctrlCfg.DispatchStop = newNodeStopPort(wiring.pool)
 		// Dispatch needs the control service's own store and blobs, which exist
 		// only once it has opened; the factory is called then, and the service
 		// is registered against that one store instance.

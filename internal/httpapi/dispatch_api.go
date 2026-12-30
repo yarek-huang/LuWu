@@ -826,6 +826,12 @@ func dispatchError(err error) *apiError {
 		return started(http.StatusConflict, CodeConflict, refusal.Message)
 	case dispatch.RefuseNotActive, dispatch.RefuseRunIsolated:
 		return started(http.StatusConflict, CodeConflict, refusal.Message)
+	case dispatch.RefuseRunStillActive, dispatch.RefuseStopPending,
+		dispatch.RefuseWorktreeDirty, dispatch.RefuseWorktreeUnverified:
+		return started(http.StatusConflict, CodeConflict, refusal.Message)
+	case dispatch.RefuseInvalidAction:
+		// 停止动作只能是 interrupt 或 terminate：请求本身不合法。
+		return started(http.StatusUnprocessableEntity, CodeInvalidAction, refusal.Message)
 	case dispatch.RefuseRevisionMismatch:
 		return started(http.StatusPreconditionFailed, CodeRevisionMismatch, refusal.Message)
 	case dispatch.RefuseReleaseProofNeeded:

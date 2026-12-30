@@ -263,6 +263,9 @@ func (s *Server) handleReadBlock(w http.ResponseWriter, r *http.Request) {
 		operation: sessionScopedOperation("terminal.block_read|"+sessionID+"|"+blockID, sc.session.ID),
 		target:    blockID,
 	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
+			return result{}, apiErr
+		}
 		block, err := s.deps.Store.TerminalBlockByID(ctx, tx, blockID)
 		if err != nil {
 			if errors.Is(err, sqlite.ErrNotFound) {
@@ -343,6 +346,9 @@ func (s *Server) handleResolveBlock(w http.ResponseWriter, r *http.Request) {
 		operation: sessionScopedOperation("terminal.block_resolve|"+sessionID+"|"+blockID, sc.session.ID),
 		target:    blockID,
 	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
+		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
+			return result{}, apiErr
+		}
 		block, err := s.deps.Store.TerminalBlockByID(ctx, tx, blockID)
 		if err != nil {
 			if errors.Is(err, sqlite.ErrNotFound) {

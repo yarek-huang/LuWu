@@ -720,9 +720,10 @@ func TestDependencyCycleIsRefusedOnSaveAndBlocksAStoredCycle(t *testing.T) {
 		if prereqs, _ := assignment["prerequisites"].([]any); len(prereqs) != 0 {
 			t.Fatalf("prerequisites = %v, want none", prereqs)
 		}
-		// Restore `first` to a prerequisite free revision.
+		// Restore `first` to a prerequisite free revision. Clearing is explicit:
+		// omitting the field would keep the previous revision's prerequisites.
 		restore := h.do(http.MethodPatch, "/api/v1/assignments/"+first, map[string]any{
-			"goal": "实现后端登录接口", "reason": "撤销依赖",
+			"goal": "实现后端登录接口", "reason": "撤销依赖", "prerequisites": []map[string]any{},
 		}, h.withIfMatch(h.writeHeaders(csrf, "asg-"+uuidKey()), 2))
 		if restore.status != http.StatusOK {
 			t.Fatalf("restore: status=%d body=%s", restore.status, restore.body)

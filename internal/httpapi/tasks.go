@@ -779,17 +779,21 @@ func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) 
 }
 
 type updateAssignmentRequest struct {
-	BotID            string                `json:"bot_id"`
-	BindingID        string                `json:"binding_id"`
-	Required         *bool                 `json:"required"`
-	Goal             string                `json:"goal"`
-	ExpectedDelivery string                `json:"expected_delivery"`
-	Prerequisites    []prerequisiteRequest `json:"prerequisites"`
-	Reason           string                `json:"reason"`
+	BotID            string `json:"bot_id"`
+	BindingID        string `json:"binding_id"`
+	Required         *bool  `json:"required"`
+	Goal             string `json:"goal"`
+	ExpectedDelivery string `json:"expected_delivery"`
+	// Prerequisites 为 nil 表示请求体没有这个字段：保留既有前置条件，不静默
+	// 清空。只有显式传 [] 才是“清空前置条件”。
+	Prerequisites *[]prerequisiteRequest `json:"prerequisites"`
+	Reason        string                 `json:"reason"`
 }
 
-// handleUpdateAssignment edits an assignment and, when given, replaces its start
-// requirements for the new revision.
+// handleUpdateAssignment edits an assignment and, when the request names
+// prerequisites, replaces its start requirements for the new revision.
+// Omitting the field keeps the previous revision's prerequisites: a PATCH that
+// only changes the goal must not quietly drop the dependencies.
 func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) {
 	r, sc, ok := s.guard(w, r)
 	if !ok {
@@ -802,10 +806,14 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, apiErr)
 		return
 	}
-	prereqs, apiErr := validatePrerequisites(req.Prerequisites)
-	if apiErr != nil {
-		writeError(w, r, apiErr)
-		return
+	var prereqs []prerequisiteRequest
+	prereqsGiven := req.Prerequisites != nil
+	if prereqsGiven {
+		prereqs, apiErr = validatePrerequisites(*req.Prerequisites)
+		if apiErr != nil {
+			writeError(w, r, apiErr)
+			return
+		}
 	}
 
 	s.runIdempotent(w, r, sc, idemRequest{operation: "assignment.update", target: assignmentID}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
@@ -880,8 +888,18 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			return result{}, err
 		}
-		if len(prereqs) > 0 {
-			if _, apiErr := s.storePrerequisites(ctx, tx, *current, prereqs, now); apiErr != nil {
+		// 省略 prerequisites 字段时保留上一条修订的前置条件（复制到新修订
+		// 名下）；显式给出（含 []）时按本次给出的内容写入，[] 即清空。
+		toStore := prereqs
+		if !prereqsGiven {
+			previous, perr := s.deps.Store.Prerequisites(ctx, tx, assignment.ID, assignment.Revision)
+			if perr != nil {
+				return result{}, perr
+			}
+			toStore = prerequisiteRequestsOf(previous)
+		}
+		if len(toStore) > 0 {
+			if _, apiErr := s.storePrerequisites(ctx, tx, *current, toStore, now); apiErr != nil {
 				return result{}, apiErr
 			}
 		}
@@ -1034,6 +1052,30 @@ func (s *Server) storePrerequisites(ctx context.Context, tx *sql.Tx, assignment 
 		})
 	}
 	return out, nil
+}
+
+// prerequisiteRequestsOf converts stored prerequisites of an earlier revision
+// back into the request shape, so an update that does not name prerequisites
+// can carry them over to its new revision unchanged.
+func prerequisiteRequestsOf(rows []sqlite.Prerequisite) []prerequisiteRequest {
+	out := make([]prerequisiteRequest, 0, len(rows))
+	for _, p := range rows {
+		req := prerequisiteRequest{Kind: p.Kind, Note: p.Note}
+		if p.UpstreamAssignmentID != nil {
+			req.UpstreamAssignmentID = *p.UpstreamAssignmentID
+		}
+		if p.DeliveryID != nil {
+			req.DeliveryID = *p.DeliveryID
+		}
+		if p.RequiredOID != nil {
+			req.RequiredOID = *p.RequiredOID
+		}
+		if p.TargetNodeID != nil {
+			req.TargetNodeID = *p.TargetNodeID
+		}
+		out = append(out, req)
+	}
+	return out
 }
 
 func validatePrerequisites(reqs []prerequisiteRequest) ([]prerequisiteRequest, *apiError) {
@@ -1413,12 +1455,7 @@ func (s *Server) handleAvailabilityCheck(w http.ResponseWriter, r *http.Request)
 		}
 		return result{
 			status: http.StatusCreated,
-			data: map[string]any{"availability_check": map[string]any{
-				"id": check.ID, "delivery_id": delivery.ID, "target_node_id": req.TargetNodeID,
-				"commit_algorithm": oid.Algorithm, "commit_oid": oid.Value, "method": method,
-				"result": checkResult, "source": source, "checked_at": now,
-				"proves_availability": source == sqlite.SourceNodeObserved && checkResult == sqlite.AvailabilityAvailable,
-			}},
+			data:   map[string]any{"availability_check": viewOfAvailabilityCheck(check)},
 		}, nil
 	})
 }

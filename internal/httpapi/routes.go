@@ -131,6 +131,11 @@ func (s *Server) routes(rt *router) {
 	rt.handle("POST /api/v1/runs/{id}/first-instruction-deliveries", s.handleDeliverInstruction)
 	rt.handle("POST /api/v1/runs/{id}/isolations", s.handleIsolate)
 	rt.handle("POST /api/v1/runs/{id}/bot-slot-releases", s.handleBotSlotRelease)
+	// 运行停止与工作树控制（#96）：停止先持久化意图，只有可信结束事实才释放；
+	// 工作树检查是只读观测（恢复只读下也允许），清理要求执行已结束、现场干净。
+	rt.handle("POST /api/v1/runs/{id}/stop", s.handleStopRun)
+	rt.handle("POST /api/v1/runs/{id}/worktree-inspect", s.handleInspectWorktree)
+	rt.handle("POST /api/v1/runs/{id}/worktree-cleanup", s.handleCleanupWorktree)
 	rt.handle("POST /api/v1/tasks/{id}/cancel", s.handleCancelTask)
 
 	// Event stream and its single use WebSocket ticket.
@@ -166,6 +171,8 @@ func (s *Server) routes(rt *router) {
 	// finished job never confirms one.
 	rt.handle("GET /api/v1/managed-nodes", s.handleManagedNodes)
 	rt.handle("POST /api/v1/managed-nodes/scan", s.handleManagedNodeScan)
+	// 受管包的在线拉取（#96）：按 HTTPS 地址下载、核对 SHA-256 后写进受管包目录。
+	rt.handle("POST /api/v1/managed-nodes/packages/fetch", s.handleFetchManagedPackage)
 	rt.handle("POST /api/v1/nodes/{id}/provision", s.handleNodeProvision)
 	rt.handle("POST /api/v1/projects/{id}/distributions", s.handleProjectDistribution)
 	rt.handle("GET /api/v1/provision-jobs/{id}", s.handleGetProvisionJob)
