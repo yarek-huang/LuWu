@@ -7,6 +7,10 @@ package httpapi_test
 // archived node, an archived binding and an archived material, and the audit
 // record the distribution path writes when it releases an archived repository's
 // remote.
+//
+// The tail of the file covers the second review (#90): the material rename that
+// slipped past the parent check, and the restore calls that would put a live
+// child back under an archived node, repository or project.
 
 import (
 	"context"
@@ -336,4 +340,272 @@ func TestDistributionTrustAuditsReleasedArchivedAlias(t *testing.T) {
 	if !strings.Contains(summaries[0], remote) {
 		t.Fatalf("alias release audit = %q, want the released remote named", summaries[0])
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Second review (#90): the writes that still reached an archived parent
+// ---------------------------------------------------------------------------
+
+// itemOf reads one object of a listing that includes archived rows, so a test
+// can see the row as it is stored — archived_at and all — after a refusal.
+func itemOf(t *testing.T, h *harness, path, key, id string) map[string]any {
+	t.Helper()
+	resp := h.do(http.MethodGet, path, nil, nil)
+	if resp.status != http.StatusOK {
+		t.Fatalf("GET %s: status=%d body=%s", path, resp.status, resp.body)
+	}
+	for _, raw := range resp.data()[key].([]any) {
+		item, _ := raw.(map[string]any)
+		if item != nil && item["id"] == id {
+			return item
+		}
+	}
+	t.Fatalf("%s is not listed by %s: %s", id, path, resp.body)
+	return nil
+}
+
+// mustStayArchived asserts a refusal changed nothing: the object the call tried
+// to touch is still only archived.
+func mustStayArchived(t *testing.T, h *harness, path, key, id, what string) {
+	t.Helper()
+	if item := itemOf(t, h, path, key, id); item["archived_at"] == nil {
+		t.Fatalf("%s: the object is no longer archived: %v", what, item)
+	}
+}
+
+// mustBeHiddenFromLive asserts a refused call left the object archived as the
+// live listing sees it: the row is still there for the archive view and still
+// absent from the default one, which a restore would have turned around. It is
+// the check a repository needs, because its view carries no archive mark.
+func mustBeHiddenFromLive(t *testing.T, h *harness, livePath, archivedPath, key, id, what string) {
+	t.Helper()
+	if live := h.do(http.MethodGet, livePath, nil, nil); listHasID(t, live, key, id) {
+		t.Fatalf("%s: the object is live again: %s", what, live.body)
+	}
+	if archived := h.do(http.MethodGet, archivedPath, nil, nil); !listHasID(t, archived, key, id) {
+		t.Fatalf("%s: the object left the archive listing: %s", what, archived.body)
+	}
+}
+
+// mustNameArchived asserts the refusal is the unified archived conflict and its
+// message names the object that is archived (the parent, not the child).
+func mustNameArchived(t *testing.T, resp response, object, what string) {
+	t.Helper()
+	mustRefuseArchived(t, resp, what)
+	if !strings.Contains(string(resp.body), object+"已归档") {
+		t.Fatalf("%s: the refusal must name the archived %s: %s", what, object, resp.body)
+	}
+}
+
+// archiveProjectForTest logically deletes a project that still owns children,
+// so the delete archives the row instead of dropping it.
+func archiveProjectForTest(t *testing.T, h *harness, csrf, project, what string) {
+	t.Helper()
+	archived := h.lifeWrite(csrf, http.MethodDelete, "/api/v1/projects/"+project, nil,
+		revisionOf(t, h, "/api/v1/projects/"+project))
+	if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+		t.Fatalf("%s: archive project: status=%d body=%s", what, archived.status, archived.body)
+	}
+}
+
+// archiveBindingForTest archives one binding of the ready fixture (its
+// assignment keeps the row, so the delete archives instead of dropping it) and
+// returns the revision the archived row now carries.
+func archiveBindingForTest(t *testing.T, f *readyFixture, what string) string {
+	t.Helper()
+	archived := f.h.lifeWrite(f.csrf, http.MethodDelete, "/api/v1/bindings/"+f.binding, nil,
+		bindingRevOf(t, f.h, f.project, f.binding))
+	if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+		t.Fatalf("%s: archive binding: status=%d body=%s", what, archived.status, archived.body)
+	}
+	return fmt.Sprintf("%d", int64(archived.data()["binding"].(map[string]any)["revision"].(float64)))
+}
+
+// TestArchivedProjectRefusesMaterialRename covers the second review's first
+// finding: a material keeps its own row when its project is archived, so the
+// rename call has to check the parent too, not just the material itself.
+func TestArchivedProjectRefusesMaterialRename(t *testing.T) {
+	h := newHarness(t, nil)
+	csrf := h.mustBootstrap()
+	project := projectID(t, h.createProject(csrf, "arch-mat-"+uuidKey(), "归档材料改名项目"))
+	material, _ := h.mustCreateMaterial(csrf, project, "约定", "normal", "材料正文-"+uuidKey())
+	matURL := "/api/v1/materials/" + material
+
+	// A live project accepts the rename: the refusal below comes from the
+	// archive mark alone.
+	renamed := h.lifeWrite(csrf, http.MethodPatch, matURL, map[string]any{"name": "约定-未归档"}, "")
+	if renamed.status != http.StatusOK {
+		t.Fatalf("rename a material of a live project: status=%d body=%s", renamed.status, renamed.body)
+	}
+
+	archiveProjectForTest(t, h, csrf, project, "material rename")
+	mustRefuseArchived(t, h.lifeWrite(csrf, http.MethodPatch, matURL,
+		map[string]any{"name": "约定-已归档"}, ""),
+		"rename a material of an archived project")
+
+	// Whatever object the refusal named, the rename did not land.
+	view := itemOf(t, h, "/api/v1/projects/"+project+"/materials?include_archived=1", "materials", material)
+	if view["name"] != "约定-未归档" {
+		t.Fatalf("a refused rename changed the material: %v", view)
+	}
+}
+
+// TestRestoreBindingRequiresLiveParents covers the second finding's first half:
+// a binding is archived for its own sake, so the restore call checks the node,
+// the repository and the project it would go back onto.
+func TestRestoreBindingRequiresLiveParents(t *testing.T) {
+	t.Run("an archived node", func(t *testing.T) {
+		f := newReadyFixture(t)
+		h, csrf := f.h, f.csrf
+		archivedRev := archiveBindingForTest(t, f, "archived node")
+		// The binding is archived first, so the node has no live binding left
+		// and the delete archives it (the archived binding still names it).
+		nodeArchive := h.lifeWrite(csrf, http.MethodDelete, "/api/v1/nodes/"+f.node, nil,
+			revisionOf(t, h, "/api/v1/nodes/"+f.node))
+		if nodeArchive.status != http.StatusOK || nodeArchive.data()["mode"] != "archived" {
+			t.Fatalf("archive node: status=%d body=%s", nodeArchive.status, nodeArchive.body)
+		}
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost,
+			"/api/v1/bindings/"+f.binding+"/restore", nil, archivedRev),
+			"节点", "restore a binding onto an archived node")
+		mustStayArchived(t, h, "/api/v1/projects/"+f.project+"/bindings?include_archived=1",
+			"bindings", f.binding, "restore a binding onto an archived node")
+	})
+
+	t.Run("an archived repository", func(t *testing.T) {
+		f := newReadyFixture(t)
+		h, csrf := f.h, f.csrf
+		archivedRev := archiveBindingForTest(t, f, "archived repository")
+		// History makes the repository archive instead of dropping it.
+		insertFinishedJob(t, h, f.node, f.project, f.repo)
+		repoArchive := h.lifeWrite(csrf, http.MethodDelete,
+			"/api/v1/projects/"+f.project+"/repositories/"+f.repo, nil,
+			repoRevOf(t, h, f.project, f.repo))
+		if repoArchive.status != http.StatusOK || repoArchive.data()["mode"] != "archived" {
+			t.Fatalf("archive repository: status=%d body=%s", repoArchive.status, repoArchive.body)
+		}
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost,
+			"/api/v1/bindings/"+f.binding+"/restore", nil, archivedRev),
+			"逻辑仓库", "restore a binding into an archived repository")
+		mustStayArchived(t, h, "/api/v1/projects/"+f.project+"/bindings?include_archived=1",
+			"bindings", f.binding, "restore a binding into an archived repository")
+	})
+
+	t.Run("an archived project", func(t *testing.T) {
+		f := newReadyFixture(t)
+		h, csrf := f.h, f.csrf
+		archivedRev := archiveBindingForTest(t, f, "archived project")
+		archiveProjectForTest(t, h, csrf, f.project, "restore binding")
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost,
+			"/api/v1/bindings/"+f.binding+"/restore", nil, archivedRev),
+			"项目", "restore a binding of an archived project")
+		mustStayArchived(t, h, "/api/v1/projects/"+f.project+"/bindings?include_archived=1",
+			"bindings", f.binding, "restore a binding of an archived project")
+	})
+
+	t.Run("live parents restore it", func(t *testing.T) {
+		f := newReadyFixture(t)
+		h, csrf := f.h, f.csrf
+		archivedRev := archiveBindingForTest(t, f, "live parents")
+		restored := h.lifeWrite(csrf, http.MethodPost, "/api/v1/bindings/"+f.binding+"/restore",
+			nil, archivedRev)
+		if restored.status != http.StatusOK {
+			t.Fatalf("restore a binding under live parents: status=%d body=%s",
+				restored.status, restored.body)
+		}
+		if view := itemOf(t, h, "/api/v1/projects/"+f.project+"/bindings?include_archived=1",
+			"bindings", f.binding); view["archived_at"] != nil {
+			t.Fatalf("the restored binding is still archived: %v", view)
+		}
+	})
+}
+
+// TestArchivedProjectRefusesChildRestores covers the rest of the second
+// finding: restoring a repository, bot, material or task of an archived project
+// would put a live child back under a deleted parent, so each answers 409 and
+// the child stays archived.
+func TestArchivedProjectRefusesChildRestores(t *testing.T) {
+	t.Run("a repository", func(t *testing.T) {
+		h := newHarness(t, nil)
+		csrf := h.mustBootstrap()
+		node := h.mustCreateNode(csrf, "历史节点", t.TempDir(), "ssh:hist-"+uuidKey())
+		project := projectID(t, h.createProject(csrf, "arch-restore-repo-"+uuidKey(), "恢复仓库项目"))
+		repo := h.mustCreateRepo(csrf, project, "backend")
+		repoURL := "/api/v1/projects/" + project + "/repositories/" + repo
+		insertFinishedJob(t, h, node, project, repo)
+		archived := h.lifeWrite(csrf, http.MethodDelete, repoURL, nil, "1")
+		if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+			t.Fatalf("archive repository: status=%d body=%s", archived.status, archived.body)
+		}
+		archiveProjectForTest(t, h, csrf, project, "restore repository")
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost, repoURL+"/restore", nil,
+			repoRevOf(t, h, project, repo)), "项目", "restore a repository of an archived project")
+		mustBeHiddenFromLive(t, h,
+			"/api/v1/projects/"+project+"/repositories",
+			"/api/v1/projects/"+project+"/repositories?include_archived=1",
+			"repositories", repo, "restore a repository of an archived project")
+	})
+
+	t.Run("a bot", func(t *testing.T) {
+		h := newHarness(t, nil)
+		csrf := h.mustBootstrap()
+		project := projectID(t, h.createProject(csrf, "arch-restore-bot-"+uuidKey(), "恢复 Bot 项目"))
+		bot := h.mustCreateBot(csrf, project, "恢复 Bot", botConfig(map[string]bool{}, 4096))
+		botURL := "/api/v1/bots/" + bot
+		archived := h.lifeWrite(csrf, http.MethodDelete, botURL, nil, revisionOf(t, h, botURL))
+		if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+			t.Fatalf("archive bot: status=%d body=%s", archived.status, archived.body)
+		}
+		archRev := fmt.Sprintf("%d",
+			int64(archived.data()["bot"].(map[string]any)["revision"].(float64)))
+		archiveProjectForTest(t, h, csrf, project, "restore bot")
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost, botURL+"/restore", nil, archRev),
+			"项目", "restore a bot of an archived project")
+		mustStayArchived(t, h, "/api/v1/projects/"+project+"/bots?include_archived=1",
+			"bots", bot, "restore a bot of an archived project")
+	})
+
+	t.Run("a material", func(t *testing.T) {
+		h := newHarness(t, nil)
+		csrf := h.mustBootstrap()
+		project := projectID(t, h.createProject(csrf, "arch-restore-mat-"+uuidKey(), "恢复材料项目"))
+		material, _ := h.mustCreateMaterial(csrf, project, "约定", "normal", "材料正文-"+uuidKey())
+		matURL := "/api/v1/materials/" + material
+		archived := h.lifeWrite(csrf, http.MethodDelete, matURL, nil, "")
+		if archived.status != http.StatusOK || archived.data()["mode"] != "archived" {
+			t.Fatalf("archive material: status=%d body=%s", archived.status, archived.body)
+		}
+		archiveProjectForTest(t, h, csrf, project, "restore material")
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost, matURL+"/restore", nil, ""),
+			"项目", "restore a material of an archived project")
+		mustStayArchived(t, h, "/api/v1/projects/"+project+"/materials?include_archived=1",
+			"materials", material, "restore a material of an archived project")
+	})
+
+	t.Run("a task", func(t *testing.T) {
+		h := newHarness(t, nil)
+		csrf := h.mustBootstrap()
+		project := projectID(t, h.createProject(csrf, "arch-restore-task-"+uuidKey(), "恢复任务项目"))
+		task := h.mustCreateTask(csrf, project, "恢复任务", []map[string]any{
+			{"stable_key": "test", "text": "接口测试通过", "verification_method": "automated_test", "input_kind": "code"},
+		})
+		taskURL := "/api/v1/tasks/" + task
+		archived := h.lifeWrite(csrf, http.MethodPost, taskURL+"/archive", map[string]any{},
+			revisionOf(t, h, taskURL))
+		if archived.status != http.StatusOK {
+			t.Fatalf("archive task: status=%d body=%s", archived.status, archived.body)
+		}
+		archRev := fmt.Sprintf("%d",
+			int64(archived.data()["task"].(map[string]any)["revision"].(float64)))
+		archiveProjectForTest(t, h, csrf, project, "restore task")
+		mustNameArchived(t, h.lifeWrite(csrf, http.MethodPost, taskURL+"/restore",
+			map[string]any{}, archRev), "项目", "restore a task of an archived project")
+		stored := h.do(http.MethodGet, taskURL, nil, nil)
+		if stored.status != http.StatusOK {
+			t.Fatalf("get task: status=%d body=%s", stored.status, stored.body)
+		}
+		if stored.data()["task"].(map[string]any)["state"] != "archived" {
+			t.Fatalf("the restored task is no longer archived: %s", stored.body)
+		}
+	})
 }
