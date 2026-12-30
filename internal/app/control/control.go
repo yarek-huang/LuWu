@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -117,6 +118,13 @@ type Config struct {
 	// is not wired to any node runtime, so it cannot dispatch.
 	Dispatch DispatchFactory
 
+	// DispatchStop is the node runtime port StopRun uses to ask a node to
+	// terminate the process a run started. Left nil, the dispatch service falls
+	// back to a node runtime that itself offers StopAndInspect/Interrupt; with
+	// neither, StopRun records the stop intent and reports that the runtime is
+	// not wired — it never fabricates a stop fact.
+	DispatchStop dispatch.StopPort
+
 	// ManagedNodes is the managed connection layer: the SSH registry of the
 	// directory an operator opened with --managed-nodes-dir. Left nil (the
 	// default) no managed node is reachable at all — GET /managed-nodes answers
@@ -173,6 +181,16 @@ type Control struct {
 	// freshTokenFirstSession records that the credential printed at startup
 	// stays valid until the first session exists rather than for BootstrapTTL.
 	freshTokenFirstSession bool
+
+	// Startup maintenance of the dispatch service runs in the background: it
+	// reconciles the active runs a previous process left behind and rebuilds
+	// the first-instruction readiness retry for the runs still waiting for it.
+	// It never blocks Open; Close cancels it and waits for it to finish.
+	bgMu     sync.Mutex
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	scanDone chan struct{}
 }
 
 // Open locks the data directory, migrates the database, resolves the install
@@ -262,6 +280,9 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 	// a factory nothing is registered and the dispatch endpoints answer 503.
 	if cfg.Dispatch != nil {
 		if svc := cfg.Dispatch(store, blobs); svc != nil {
+			if cfg.DispatchStop != nil {
+				svc.SetStopPort(cfg.DispatchStop)
+			}
 			httpapi.RegisterDispatch(store, svc)
 			c.dispatch = svc
 		}
@@ -272,10 +293,7 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 	// hands the registrations a person already recorded to the connector, so
 	// the first request reads a service that is really wired.
 	if err := c.openProvision(ctx); err != nil {
-		if c.dispatch != nil {
-			httpapi.UnregisterDispatch(store)
-			c.dispatch = nil
-		}
+		c.stopDispatch()
 		_ = store.Close()
 		_ = lock.Release()
 		return nil, err
@@ -319,12 +337,9 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 		},
 	})
 	if err != nil {
-		if c.dispatch != nil {
-			// The registration is keyed by this store instance; a start that
-			// fails must not leave it behind.
-			httpapi.UnregisterDispatch(store)
-			c.dispatch = nil
-		}
+		// The registration is keyed by this store instance; a start that fails
+		// must not leave it (or the service's goroutines) behind.
+		c.stopDispatch()
 		// The provisioning workers write to the store this start is unwinding,
 		// so they stop before it is closed.
 		c.closeProvision()
@@ -338,10 +353,7 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 	// has logged into yet) it stays valid until the first session exists, so
 	// setting the machine up cannot be raced by the 30 minute window.
 	if err := c.issueStartupCredential(ctx); err != nil {
-		if c.dispatch != nil {
-			httpapi.UnregisterDispatch(store)
-			c.dispatch = nil
-		}
+		c.stopDispatch()
 		c.closeProvision()
 		_ = store.Close()
 		_ = lock.Release()
@@ -358,6 +370,11 @@ func Open(ctx context.Context, cfg Config) (*Control, error) {
 				"一次性引导凭据（有效期 %s，请粘贴到浏览器）：%s\n", cfg.BootstrapTTL, c.freshToken)
 		}
 	}
+	// A previous process may have left active runs behind (a crashed sender, a
+	// CLI that never reported idle, a stop that was never confirmed): reconcile
+	// them and rebuild the first-instruction readiness retry in the background.
+	// It never delays this return and Close waits for it.
+	c.startDispatchMaintenance()
 	return c, nil
 }
 
@@ -487,13 +504,12 @@ func (c *Control) Close() error {
 	// running would write to the store this close is about to release, and it
 	// is released only once every worker has stopped.
 	c.closeProvision()
-	if c.dispatch != nil && c.store != nil {
-		// The dispatch service is registered against this store instance, so it
-		// goes away with it: a later instance of the same data directory must
-		// not find a service pointing at a closed store.
-		httpapi.UnregisterDispatch(c.store)
-		c.dispatch = nil
-	}
+	// The dispatch service is registered against this store instance and runs
+	// background goroutines against it (startup reconcile, first-instruction
+	// readiness retry): they are cancelled and waited for before the store is
+	// released, so a later instance of the same data directory never finds a
+	// service pointing at a closed store.
+	c.stopDispatch()
 	if c.store != nil {
 		if err := c.store.Close(); err != nil {
 			first = err
@@ -505,6 +521,99 @@ func (c *Control) Close() error {
 		}
 	}
 	return first
+}
+
+// startDispatchMaintenance launches the one background pass a restarted control
+// service does for dispatch: reconcile every active run (read-only observation
+// plus the same conservative rules as a manual check), then rebuild the
+// first-instruction readiness retry for the runs still waiting for it.
+//
+// It returns immediately and does nothing without a dispatch service or in a
+// read-only recovery copy. DispatchScanDone reports when the pass finished.
+func (c *Control) startDispatchMaintenance() {
+	if c.dispatch == nil || c.installation.Mode != sqlite.ModeActive {
+		return
+	}
+	c.bgMu.Lock()
+	if c.bgCancel != nil {
+		c.bgMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.bgCtx, c.bgCancel, c.scanDone = ctx, cancel, done
+	c.bgMu.Unlock()
+
+	svc := c.dispatch
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer close(done)
+		// Observed facts only: a run whose node cannot be reached, whose
+		// record cannot be bound or whose residual writes were not checked
+		// stays active; only a proven conclusion releases it.
+		results, err := svc.ReconcileActiveOnce(ctx)
+		if err != nil && ctx.Err() == nil {
+			c.cfg.Logger.Warn("dispatch_startup_reconcile_failed", "reason", err.Error())
+		}
+		if len(results) > 0 {
+			released := 0
+			for _, r := range results {
+				if r.Released {
+					released++
+				}
+			}
+			c.cfg.Logger.Info("dispatch_startup_reconciled",
+				"checked", len(results), "released", released)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		scheduled, rerr := svc.ResumeFirstInstructionRetries(ctx)
+		if rerr != nil && ctx.Err() == nil {
+			c.cfg.Logger.Warn("dispatch_startup_retry_failed", "reason", rerr.Error())
+		}
+		if scheduled > 0 {
+			c.cfg.Logger.Info("dispatch_startup_instruction_retries", "runs", scheduled)
+		}
+	}()
+}
+
+// DispatchScanDone returns a channel closed once the startup dispatch pass has
+// finished (nil when no dispatch service or background pass was started). A
+// test waits on it instead of polling.
+func (c *Control) DispatchScanDone() <-chan struct{} {
+	c.bgMu.Lock()
+	defer c.bgMu.Unlock()
+	if c.scanDone == nil {
+		return nil
+	}
+	return c.scanDone
+}
+
+// stopDispatch cancels the background pass and the dispatch service's own
+// goroutines, waits for both, unregisters the service from the HTTP entry and
+// forgets it. Safe before the pass was started and safe to call twice.
+func (c *Control) stopDispatch() {
+	c.bgMu.Lock()
+	cancel := c.bgCancel
+	c.bgCancel = nil
+	c.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.bgWG.Wait()
+	svc := c.dispatch
+	c.dispatch = nil
+	if svc == nil {
+		return
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelWait()
+	_ = svc.Close(waitCtx)
+	if c.store != nil {
+		httpapi.UnregisterDispatch(c.store)
+	}
 }
 
 // openProvision builds the managed node provisioning service when this build

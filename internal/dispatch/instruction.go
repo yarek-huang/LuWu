@@ -65,6 +65,33 @@ type InstructionOutcome struct {
 	Detail         string
 }
 
+// NeedsRetry 报告这次投递尝试之后是否值得在后台继续等就绪。
+//
+// 只有“还没有 claim、也没到不必再试”的观测才值得等：会话尚未就绪、节点暂时
+// 不可达、还没有绑定会话都属于这一类。已经写下 claim、模板已经带走首条消息，
+// 或本地已经明确拒绝（执行结束、被隔离、任务取消、有待处理的停止意图），都
+// 不再重试——那几种情况下再试只会重复同一条拒绝记录，绝不会多投递一次。
+func (o InstructionOutcome) NeedsRetry() bool {
+	if o.Claimed || o.AlreadyClaimed {
+		return false
+	}
+	if o.Verdict == string(runtime.ReadinessAlreadyDelivered) {
+		return false
+	}
+	return !terminalInstructionRefusal(o.Refused)
+}
+
+// terminalInstructionRefusal 报告一个本地拒绝原因是否表示“永远不必再试”。
+func terminalInstructionRefusal(refused string) bool {
+	switch refused {
+	case InstructionRefuseNotActive, InstructionRefuseIsolated,
+		InstructionRefuseTaskCancelled, InstructionRefuseStopIntent,
+		InstructionRefuseAlreadyClaimed:
+		return true
+	}
+	return false
+}
+
 // DeliverFirstInstruction 在能验证目标会话就绪时自动投递一次首条任务指令。
 //
 // 它可以在同一次执行上被反复调用：一旦投递 claim 写下，之后的每一次调用都只是
