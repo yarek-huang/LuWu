@@ -1240,3 +1240,151 @@ func TestManagedDistributionPlainHTTPAllowList(t *testing.T) {
 	}
 	allowed.settle(fmt.Sprint(job["id"]))
 }
+
+// TestArchivedRepositoryReleasesTrustedRemote pins #85 over HTTP: an archived
+// logical repository keeps its history but no longer occupies its trusted
+// remote, so a new repository of the same project can confirm that remote
+// through all three entries — a distribution naming the source, a repository
+// created with trusted_remote, and the alias endpoint — while two live
+// repositories of one project still conflict.
+func TestArchivedRepositoryReleasesTrustedRemote(t *testing.T) {
+	s := newManagedTestSetup(t)
+	s.pin()
+	oid := strings.Repeat("c", 40)
+	const remote = "git@example.invalid:luwu/backend.git"
+
+	// aliasOwners lists the repositories of the project a remote is recorded
+	// for, straight from the table.
+	aliasOwners := func(trusted string) []string {
+		t.Helper()
+		rows, err := s.h.ctrl.Store().Read().QueryContext(context.Background(),
+			`SELECT repo_id FROM repository_aliases
+			  WHERE project_id = ? AND trusted_remote = ? ORDER BY confirmed_at ASC, id ASC`,
+			s.proj, trusted)
+		if err != nil {
+			t.Fatalf("read alias owners: %v", err)
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var repoID string
+			if err := rows.Scan(&repoID); err != nil {
+				t.Fatalf("scan alias owner: %v", err)
+			}
+			out = append(out, repoID)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("alias owner rows: %v", err)
+		}
+		return out
+	}
+	// archiveRepo gives the repository a distribution history — so DELETE
+	// archives it instead of deleting it for real — and archives it.
+	archiveRepo := func(repoID string) {
+		t.Helper()
+		now := s.h.clock.Now().UTC().UnixMilli()
+		id := "hist-" + uuidKey()
+		if err := s.h.writeRaw(`INSERT INTO provision_jobs
+			   (id, kind, node_id, project_id, repo_id, state, error, path, remote, ref, oid,
+			    credential_ref, packages_json, request_digest, created_at, started_at, finished_at, updated_at)
+			 VALUES (?, 'repo_distribution', ?, ?, ?, 'succeeded', '', ?, ?, 'refs/heads/main', ?, '', '[]', ?, ?, ?, ?, ?)`,
+			id, s.node, s.proj, repoID, "/srv/luwu/history/"+repoID,
+			"git@example.invalid:luwu/history.git", oid, "digest-"+id, now, now, now, now); err != nil {
+			t.Fatalf("insert history for %s: %v", repoID, err)
+		}
+		resp := s.h.lifeWrite(s.csrf, http.MethodDelete,
+			"/api/v1/projects/"+s.proj+"/repositories/"+repoID, nil, "1")
+		if resp.status != http.StatusOK || resp.data()["mode"] != "archived" {
+			t.Fatalf("archive %s: status=%d body=%s", repoID, resp.status, resp.body)
+		}
+	}
+
+	// The first repository owns the remote: a distribution names it as the
+	// source and records the alias with that submission.
+	first := s.distribute(s.repos[0], filepath.Join(s.root, "backend"), remote, oid)
+	if first.status < 200 || first.status >= 300 {
+		t.Fatalf("distribution of the first repository: status=%d body=%s", first.status, first.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(first)["id"]))
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != s.repos[0] {
+		t.Fatalf("alias owners = %v, want [%s]", owners, s.repos[0])
+	}
+	archiveRepo(s.repos[0])
+
+	// 1. 分发信任来源: a new repository of the project names the same remote as
+	// its source and is trusted. The archived owner no longer holds it.
+	fork := s.h.mustCreateRepo(s.csrf, s.proj, "backend-fork")
+	dist := s.distribute(fork, filepath.Join(s.root, "backend-fork"), remote, oid)
+	if dist.status < 200 || dist.status >= 300 {
+		t.Fatalf("distribution with an archived owner's remote: status=%d body=%s", dist.status, dist.body)
+	}
+	s.settle(fmt.Sprint(s.managedJobOf(dist)["id"]))
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != fork {
+		t.Fatalf("alias owners after the distribution = %v, want [%s]", owners, fork)
+	}
+
+	// 2. 创建仓库带 trusted_remote: the next owner of another remote is
+	// archived, and the repository created with that remote is accepted.
+	const frontendRemote = "git@example.invalid:luwu/frontend.git"
+	frontend := s.h.mustCreateRepo(s.csrf, s.proj, "frontend")
+	if r := s.distribute(frontend, filepath.Join(s.root, "frontend"), frontendRemote, oid); r.status < 200 || r.status >= 300 {
+		t.Fatalf("distribution of the frontend repository: status=%d body=%s", r.status, r.body)
+	} else {
+		s.settle(fmt.Sprint(s.managedJobOf(r)["id"]))
+	}
+	archiveRepo(frontend)
+	created := s.h.do(http.MethodPost, "/api/v1/projects/"+s.proj+"/repositories", map[string]any{
+		"logical_key": "frontend-v2", "trusted_remote": frontendRemote,
+	}, s.h.writeHeaders(s.csrf, "repo-"+uuidKey()))
+	if created.status != http.StatusCreated {
+		t.Fatalf("create a repository naming an archived owner's remote: status=%d body=%s",
+			created.status, created.body)
+	}
+	view, _ := created.data()["repository"].(map[string]any)
+	nextFrontend, _ := view["id"].(string)
+	if nextFrontend == "" {
+		t.Fatalf("created repository view = %v: %s", created.data(), created.body)
+	}
+	if owners := aliasOwners(frontendRemote); len(owners) != 1 || owners[0] != nextFrontend {
+		t.Fatalf("alias owners of %s = %v, want [%s]", frontendRemote, owners, nextFrontend)
+	}
+
+	// 3. 确认别名: the alias endpoint accepts the remote of an archived owner
+	// for a live repository.
+	const docsRemote = "git@example.invalid:luwu/docs.git"
+	docs := s.h.mustCreateRepo(s.csrf, s.proj, "docs-old")
+	if r := s.distribute(docs, filepath.Join(s.root, "docs"), docsRemote, oid); r.status < 200 || r.status >= 300 {
+		t.Fatalf("distribution of the docs repository: status=%d body=%s", r.status, r.body)
+	} else {
+		s.settle(fmt.Sprint(s.managedJobOf(r)["id"]))
+	}
+	archiveRepo(docs)
+	liveDocs := s.h.mustCreateRepo(s.csrf, s.proj, "docs")
+	alias := s.h.lifeWrite(s.csrf, http.MethodPost,
+		"/api/v1/projects/"+s.proj+"/repositories/"+liveDocs+"/aliases",
+		map[string]any{"trusted_remote": docsRemote}, "")
+	if alias.status != http.StatusCreated {
+		t.Fatalf("confirm an alias whose owner was archived: status=%d body=%s", alias.status, alias.body)
+	}
+	if owners := aliasOwners(docsRemote); len(owners) != 1 || owners[0] != liveDocs {
+		t.Fatalf("alias owners of %s = %v, want [%s]", docsRemote, owners, liveDocs)
+	}
+
+	// Two live repositories of the project still cannot share one remote.
+	late := s.h.mustCreateRepo(s.csrf, s.proj, "late")
+	conflict := s.h.lifeWrite(s.csrf, http.MethodPost,
+		"/api/v1/projects/"+s.proj+"/repositories/"+late+"/aliases",
+		map[string]any{"trusted_remote": remote}, "")
+	if conflict.status != http.StatusConflict || conflict.errorCode() != "REPOSITORY_ALIAS_CONFLICT" {
+		t.Fatalf("alias of a remote held by a live repository: status=%d body=%s",
+			conflict.status, conflict.body)
+	}
+	if owners := aliasOwners(remote); len(owners) != 1 || owners[0] != fork {
+		t.Fatalf("alias owners after the refused alias = %v, want [%s]", owners, fork)
+	}
+
+	// Releasing a remote an archived repository held leaves an audit record.
+	if got := s.auditSummaries("repository.alias_release"); len(got) == 0 {
+		t.Fatal("no audit record of a released remote alias")
+	}
+}

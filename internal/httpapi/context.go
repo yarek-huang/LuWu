@@ -1210,6 +1210,31 @@ type createRepositoryAliasRequest struct {
 	TrustedRemote string `json:"trusted_remote"`
 }
 
+// releaseArchivedAliases drops the alias rows an archived logical repository of
+// the project still held for one trusted remote, and records one audit event
+// per released repository (#85).
+//
+// An archived repository keeps its history but no longer owns a remote. The
+// claim that follows decides whether the remote is free: a live repository of
+// the same project still keeps it, which the unique index refuses.
+func (s *Server) releaseArchivedAliases(ctx context.Context, tx *sql.Tx, r *http.Request,
+	projectID, remote, actorID string, now int64) error {
+	released, err := s.deps.Store.ReleaseArchivedRepositoryAliases(ctx, tx, projectID, remote)
+	if err != nil {
+		return err
+	}
+	for _, repoID := range released {
+		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
+			RequestID: requestID(r), ActorID: actorID, ObjectID: repoID,
+			Action: audit.ActionRepoAliasRelease, Result: audit.ResultOK,
+			Summary: "已归档逻辑仓库释放远端别名 " + remote,
+		}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // handleCreateRepositoryAlias records a human confirmed remote for a logical
 // repository. One remote identifies one logical repository inside a project: a
 // fork or a mirror with another remote is never merged into it by name (§3.2
@@ -1243,6 +1268,9 @@ func (s *Server) handleCreateRepositoryAlias(w http.ResponseWriter, r *http.Requ
 			return result{}, err
 		}
 		now := s.nowMS()
+		if err := s.releaseArchivedAliases(ctx, tx, r, projectID, remote, sc.actorID, now); err != nil {
+			return result{}, err
+		}
 		aliasID := uuid.NewString()
 		if err := s.deps.Store.InsertRepositoryAlias(ctx, tx, aliasID, repo.ID, projectID, remote, sc.actorID, now); err != nil {
 			if errors.Is(err, sqlite.ErrConflict) {
