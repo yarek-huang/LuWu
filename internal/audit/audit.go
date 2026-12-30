@@ -51,7 +51,11 @@ const (
 	ActionProjectUpdate   = "project.update"
 	ActionRepoCreate      = "repository.create"
 	ActionRepoAliasCreate = "repository.alias_create"
-	ActionTicketIssue     = "stream.ticket_issue"
+	// ActionRepoAliasRelease records that a remote alias row of an archived
+	// logical repository was released so a live repository of the project can
+	// claim that remote (#85).
+	ActionRepoAliasRelease = "repository.alias_release"
+	ActionTicketIssue      = "stream.ticket_issue"
 
 	// Manual configuration of nodes, bindings, materials, bots and work.
 	ActionNodeCreate        = "node.create"

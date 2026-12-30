@@ -1526,3 +1526,138 @@ func TestLifecycleArchiveFreeDirectoryAndDisplayNames(t *testing.T) {
 		t.Fatalf("display path key = %q", b.PathKey)
 	}
 }
+
+// TestArchivedRepositoryReleasesTrustedRemote pins the rule of #85: an archived
+// logical repository keeps its history but no longer owns a trusted remote, so
+// the next repository of the project can confirm that remote. Two live
+// repositories of one project still cannot share a remote.
+func TestArchivedRepositoryReleasesTrustedRemote(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, nil)
+	migrate(t, st)
+	now := int64(1_800_000_000_000)
+	identity := newLifecycleIdentity(t, st, now)
+
+	const (
+		project = "lc-ar-p"
+		remote  = "git@example.com:team/backend.git"
+		oldRepo = "lc-ar-r1"
+		newRepo = "lc-ar-r2"
+		other   = "lc-ar-r3"
+	)
+	// aliasOwners lists the repositories of the project the remote is recorded
+	// for, in confirmation order.
+	aliasOwners := func() []string {
+		t.Helper()
+		rows, err := st.Read().QueryContext(ctx,
+			`SELECT repo_id FROM repository_aliases
+			  WHERE project_id = ? AND trusted_remote = ? ORDER BY confirmed_at ASC, id ASC`,
+			project, remote)
+		if err != nil {
+			t.Fatalf("read alias owners: %v", err)
+		}
+		defer rows.Close()
+		out := []string{}
+		for rows.Next() {
+			var repoID string
+			if err := rows.Scan(&repoID); err != nil {
+				t.Fatalf("scan alias owner: %v", err)
+			}
+			out = append(out, repoID)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("alias owner rows: %v", err)
+		}
+		return out
+	}
+
+	mustWrite(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		if err := st.InsertProject(ctx, tx, Project{
+			ID: project, WorkspaceID: identity.Workspace.ID, OwnerActorID: identity.Actor.ID,
+			Name: "别名释放项目", Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		if err := st.InsertRepository(ctx, tx, Repository{
+			ID: oldRepo, ProjectID: project, LogicalKey: "backend",
+			Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		if err := st.InsertNode(ctx, tx, Node{
+			ID: "lc-ar-node", WorkspaceID: identity.Workspace.ID, OwnerActorID: identity.Actor.ID,
+			DisplayName: "装配机", IdentityState: "confirmed", OS: "linux",
+			AllowedRoot: "/srv/luwu", Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return st.InsertRepositoryAlias(ctx, tx, "lc-ar-a1", oldRepo, project, remote, identity.Actor.ID, now)
+	})
+	// A finished distribution is history: it makes the repository archive
+	// instead of being deleted for real.
+	finished, jobProject, jobRepo := now+1, project, oldRepo
+	insertJobOf(t, st, ProvisionJob{
+		ID: "lc-ar-job", Kind: ProvKindRepoDistribution, NodeID: "lc-ar-node",
+		ProjectID: &jobProject, RepoID: &jobRepo, State: ProvSucceeded,
+		Path: "/srv/luwu/backend", Remote: remote, Ref: "refs/heads/main",
+		PackagesJSON: `[]`, RequestDigest: "digest-lc-ar-job",
+		CreatedAt: finished, FinishedAt: &finished, UpdatedAt: finished,
+	})
+
+	// Archiving the first repository is the situation of the bug: the alias row
+	// stays behind and still holds the unique index one_repository_per_remote.
+	mustWrite(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		mode, archived, err := st.RemoveOrArchiveRepository(ctx, tx, project, oldRepo, 1, now+2)
+		if err != nil {
+			return err
+		}
+		if mode != "archived" || archived == nil || archived.ArchivedAt == nil {
+			t.Fatalf("repository removal = (%q, %+v), want archived", mode, archived)
+		}
+		return nil
+	})
+	if owners := aliasOwners(); len(owners) != 1 || owners[0] != oldRepo {
+		t.Fatalf("alias owners after archiving = %v, want [%s]", owners, oldRepo)
+	}
+
+	// The next logical repository of the same project confirms the remote: the
+	// archived repository's row is released in the same write, and the alias
+	// ends up recorded for the new repository alone.
+	mustWrite(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		if err := st.InsertRepository(ctx, tx, Repository{
+			ID: newRepo, ProjectID: project, LogicalKey: "backend",
+			Revision: 1, CreatedAt: now + 3, UpdatedAt: now + 3,
+		}); err != nil {
+			return err
+		}
+		return st.InsertRepositoryAlias(ctx, tx, "lc-ar-a2", newRepo, project, remote, identity.Actor.ID, now+3)
+	})
+	if owners := aliasOwners(); len(owners) != 1 || owners[0] != newRepo {
+		t.Fatalf("alias owners after the claim = %v, want [%s]", owners, newRepo)
+	}
+	// Releasing twice is a no-op now that the only owner is live.
+	mustWrite(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		released, err := st.ReleaseArchivedRepositoryAliases(ctx, tx, project, remote)
+		if err != nil {
+			return err
+		}
+		if len(released) != 0 {
+			t.Fatalf("released %v, want nothing: the remaining owner is live", released)
+		}
+		return nil
+	})
+
+	// A second live repository of the project still cannot take the remote.
+	mustWrite(t, st, func(ctx context.Context, tx *sql.Tx) error {
+		return st.InsertRepository(ctx, tx, Repository{
+			ID: other, ProjectID: project, LogicalKey: "frontend",
+			Revision: 1, CreatedAt: now + 4, UpdatedAt: now + 4,
+		})
+	})
+	mustConflict(t, st, "", func(ctx context.Context, tx *sql.Tx) error {
+		return st.InsertRepositoryAlias(ctx, tx, "lc-ar-a3", other, project, remote, identity.Actor.ID, now+4)
+	})
+	if owners := aliasOwners(); len(owners) != 1 || owners[0] != newRepo {
+		t.Fatalf("alias owners after the refused claim = %v, want [%s]", owners, newRepo)
+	}
+}

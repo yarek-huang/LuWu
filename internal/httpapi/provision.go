@@ -1100,13 +1100,20 @@ func (s *Server) trustDistributionSource(ctx context.Context, tx *sql.Tx,
 // repositoryAliasOwner reports which logical repository of a project a remote
 // is already recorded for. One remote names one repository.
 //
+// Only a live repository owns a remote: an archived repository keeps its
+// history but no longer holds the alias, so its rows are ignored here and the
+// remote is free for the repository that claims it now (#85).
+//
 // It reads the table directly: repository_aliases is a small, append only set
 // and this is the one question the API asks about it that the store layer has
 // no accessor for.
 func repositoryAliasOwner(ctx context.Context, q sqlite.Querier, projectID, remote string) (string, error) {
 	var repoID string
 	err := q.QueryRowContext(ctx,
-		`SELECT repo_id FROM repository_aliases WHERE project_id = ? AND trusted_remote = ?`,
+		`SELECT ra.repo_id
+		   FROM repository_aliases ra
+		   JOIN repositories r ON r.id = ra.repo_id AND r.project_id = ra.project_id
+		  WHERE ra.project_id = ? AND ra.trusted_remote = ? AND r.archived_at IS NULL`,
 		projectID, remote).Scan(&repoID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
