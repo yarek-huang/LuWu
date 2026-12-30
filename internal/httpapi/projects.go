@@ -360,7 +360,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		}
 		aliases := []repositoryAliasView{}
 		if remote := strings.TrimSpace(req.TrustedRemote); remote != "" {
-			if err := s.releaseArchivedAliases(ctx, tx, r, projectID, remote, sc.actorID, now); err != nil {
+			if err := s.releaseArchivedAliases(ctx, tx, requestID(r), projectID, remote, sc.actorID, now); err != nil {
 				return result{}, err
 			}
 			aliasID := uuid.NewString()

@@ -43,6 +43,9 @@ const (
 	RefusePlanChanged        Refusal = "PLAN_CHANGED"
 	RefuseTaskCancelled      Refusal = "TASK_CANCELLED"
 	RefuseTaskArchived       Refusal = "TASK_ARCHIVED"
+	// RefuseProjectArchived 是任务所属项目已归档：归档即逻辑删除，这个项目下的
+	// 既有任务即使自己没被归档，也不能再派发新的执行。
+	RefuseProjectArchived Refusal = "PROJECT_ARCHIVED"
 	RefuseBotDisabled        Refusal = "BOT_DISABLED"
 	RefuseBotConcurrency     Refusal = "BOT_CONCURRENCY_LIMIT"
 	RefuseActiveRun          Refusal = "ACTIVE_RUN_UNRESOLVED"
@@ -259,6 +262,9 @@ func (s *Service) ReserveIn(ctx context.Context, tx *sql.Tx, in DispatchInput) (
 	}
 	if refusal := taskStartable(task); refusal != nil {
 		return out, refusal
+	}
+	if refusal, rerr := s.projectArchived(ctx, tx, task.ProjectID); rerr != nil || refusal != nil {
+		return out, firstErr(rerr, refusal)
 	}
 	bot, err := s.deps.Store.Bot(ctx, tx, assignment.BotID)
 	if err != nil {
@@ -584,6 +590,23 @@ func taskStartable(task *sqlite.Task) *Error {
 			With("task_id", task.ID).With("archived_at", *task.ArchivedAt)
 	}
 	return nil
+}
+
+// projectArchived 报告任务所属的项目是否已归档，归档时给出拒绝。
+//
+// 归档即逻辑删除（#88）：项目归档后，它下面的既有任务、分工、绑定都还在表里，
+// 但它们属于一个已删除的父级，不能再派发新的执行。这道检查放在 ReserveIn 里，
+// RetryIn 复用同一条路径，所以重试也一并被拦住。
+func (s *Service) projectArchived(ctx context.Context, q sqlite.Querier, projectID string) (*Error, error) {
+	project, err := s.deps.Store.Project(ctx, q, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if project.ArchivedAt != nil {
+		return refuse(RefuseProjectArchived, "项目已归档，不能派发").
+			With("project_id", project.ID).With("archived_at", *project.ArchivedAt), nil
+	}
+	return nil, nil
 }
 
 // Outcome 是 Drive 一次的结果：控制服务知道的进度，以及回执给出的事实。

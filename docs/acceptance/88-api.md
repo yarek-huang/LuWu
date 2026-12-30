@@ -21,7 +21,7 @@
 - `lifecycle.go`：`handleDeleteNodeEndpoint`、`handleUpdateNodeManagedProfile`、`handleUpdateBindingPath`（绑定+节点）
 - `tasks.go`：`handleCreateTask`（项目）、`handleUpdateTask`、`handleCreateAssignment`（任务+节点/绑定链路）、`handleUpdateAssignment`、`handleCreateDelivery`（任务+仓库）、`handleDeliveryReview`、`handleRetireAssignment`、`handleCancelTask`
 - `acceptance.go`：`handleCreateCandidateSet`（任务+仓库）、`handleCreateEvidence`（任务+仓库，替换原 REQUIRE_REOPEN 文本为统一「任务已归档…」）、`handleConflictReview`、`handleAcceptance`、`handleReopen`、`handleAvailabilityCheck`、`handleCandidateAvailabilityCheck`
-- `preflight_api.go`：`handleCreatePreflight`；`dispatch_api.go`：`handleDispatch` 补任务守卫（其余既有归档拒绝不动，`dispatch.go` 仍是最后一道）
+- `preflight_api.go`：`handleCreatePreflight`；`dispatch_api.go`：`handleCancelTask` 补 `liveTask`（`handleDispatch` / `handleRetry` 走 `dispatch.go` 既有 `TASK_ARCHIVED` 拒绝，`dispatch.go` 仍是最后一道）
 
 ### 不拦（设计如此）
 restore、归档/删除本身（幂等）、`GET` 只读详情、`include_archived=1` 列表、`handleCancelProvisionJob`、`handleDeleteManagedSSHKey` 现有语义、store 已自带拒绝的 `UpdateRepository` / `UpdateBotMeta` / `UpdateMaterialMeta`。

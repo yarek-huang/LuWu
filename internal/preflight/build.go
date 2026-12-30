@@ -120,6 +120,11 @@ type BotVersionInput struct {
 // MaterialInput is a material revision with the content the caller read from
 // the local blob store. A sensitive material whose content the caller did not
 // read keeps `Content` empty and is reported as unauthorised.
+//
+// `Archived` is the logical deletion of #88: an archived material is read as a
+// name, a revision and a digest only. The caller does not open its body, and
+// the assembly drops any that arrived, so a deleted material can neither be
+// rendered nor silently reused by a new distribution.
 type MaterialInput struct {
 	MaterialID    string
 	Name          string
@@ -133,6 +138,7 @@ type MaterialInput struct {
 	ContentErr    string
 	Required      bool
 	Authorized    bool
+	Archived      bool
 	Ordinal       int
 }
 
@@ -162,7 +168,9 @@ type NodeInput struct {
 	SelfReport    *CapabilitySection
 }
 
-// BindingInput is the checkout the assignment would write into.
+// BindingInput is the checkout the assignment would write into. `Archived` is
+// the logical deletion of #88: an archived checkout is a deleted one, so it
+// cannot be the worktree base of a new distribution.
 type BindingInput struct {
 	ID            string
 	Revision      int64
@@ -174,6 +182,7 @@ type BindingInput struct {
 	ObservedHead  string
 	ObservedDirty *bool
 	ObservedAt    int64
+	Archived      bool
 }
 
 // Build assembles the plan and the immutable snapshot behind it.
@@ -298,6 +307,19 @@ func Build(in Input) (Plan, Snapshot) {
 	plan.Node = buildNode(in.Node)
 	plan.Binding = buildBinding(in.Binding, in.Node)
 	plan.Worktree = buildWorktree(in)
+
+	// Archived node and archived binding are logical deletions (#88): the rows
+	// stay readable for the archive detail and the restore call, and nothing
+	// else. Their other checks below still run, so the plan shows every
+	// condition rather than only the first one.
+	if in.Node != nil && in.Node.Archived {
+		plan.addBlocker(BlockerNodeArchived, "节点已归档，不能用于新的分发",
+			map[string]any{"node_id": in.Node.ID})
+	}
+	if in.Binding != nil && in.Binding.Archived {
+		plan.addBlocker(BlockerBindingArchived, "绑定已归档，不能用于新的分发",
+			map[string]any{"binding_id": in.Binding.ID, "repo_id": in.Binding.RepoID})
+	}
 	if plan.Worktree != nil {
 		// The target worktree has to be inside the allowed root and outside the
 		// main copy. Both are refusals rather than repairs: a worktree inside
@@ -651,6 +673,30 @@ func assembleMaterials(in Input, plan *Plan, cfg BudgetConfig) (
 			if shortfall := size - (budget.AvailableInputBytes - used); shortfall > budget.OverByBytes {
 				budget.OverByBytes = shortfall
 			}
+		}
+		if m.Archived {
+			// An archived material is a deleted one (#88). Its body is never
+			// rendered, whatever the caller handed in: bytes that arrived for
+			// a deleted material are dropped here, so the document cannot
+			// carry them and the next distribution cannot be derived from it.
+			m.Content = nil
+			m.ContentErr = ""
+			sec.OmissionReason = OmitArchived
+			omissions = append(omissions, Omission{
+				MaterialID: m.MaterialID, Name: m.Name, Revision: m.Revision,
+				Required: m.Required, Reason: OmitArchived, ByteSize: m.ByteSize,
+				Impact: "材料已归档，内容未读入上下文",
+			})
+			plan.addBlocker(BlockerMaterialArchived, "材料已归档，不能用于新的分发",
+				map[string]any{
+					"material_id": m.MaterialID, "revision": m.Revision,
+					"name": m.Name, "required": m.Required,
+				})
+			materials = append(materials, sec)
+			if m.Sensitivity == "sensitive" {
+				sensitive = append(sensitive, sec)
+			}
+			continue
 		}
 		if !m.Authorized {
 			// Authorisation is the gate, and it is structural: the flag is

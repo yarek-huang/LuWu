@@ -920,6 +920,11 @@ func (s *Server) handleUpdateRepository(w http.ResponseWriter, r *http.Request) 
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
+			// The repository hangs off the project in the path: an archived
+			// project closes every row under it, including this edit.
+			if _, err := s.liveProject(ctx, tx, projectID); err != nil {
+				return result{}, lifecycleError(err)
+			}
 			repo, err := s.repositoryByIDIn(ctx, tx, projectID, repoID)
 			if err != nil {
 				return result{}, err
@@ -1111,6 +1116,12 @@ func (s *Server) handleDeleteRepositoryAlias(w http.ResponseWriter, r *http.Requ
 	}, body, func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
+		}
+		// An alias is only ever written for a live repository of a live
+		// project: archiving the project or the repository closes its aliases
+		// too, so neither may be edited through this call.
+		if _, err := s.liveRepository(ctx, tx, projectID, repoID); err != nil {
+			return result{}, lifecycleError(err)
 		}
 		now := s.nowMS()
 		remote := aliasID
