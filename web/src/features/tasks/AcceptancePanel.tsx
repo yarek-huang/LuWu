@@ -52,6 +52,13 @@ export type AcceptancePanelProps = {
   taskId: string;
   taskRevision: number;
   taskState: string;
+  /**
+   * 所属任务是否已归档（统一判据：state === "archived" || archived_at != null，#89）。
+   * 传了就以它为准，没传时退回验收视图里的任务状态。
+   */
+  taskArchived?: boolean;
+  /** 所属项目是否已归档：归档项目下的既有任务同样只读（#89）。 */
+  projectArchived?: boolean;
   /** 写动作之后刷新任务（修订与状态会变）。 */
   onChanged: () => Promise<void>;
   /** 可选上下文：未传时组件按能力守卫静默读取，失败一律降级为空。 */
@@ -319,18 +326,23 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const evidenceList = view?.evidence ?? [];
   const openConflicts = view?.open_conflicts ?? [];
   // 归档任务 = 逻辑删除（#88）：验收视图只读，通过 / 打回 / 证据 / 候选版本 / 冲突裁决都收起。
+  // 归档判据统一用父组件传下来的布尔（state === "archived" || archived_at != null，#89），
+  // 没传时才退回验收视图里的任务状态；归档项目下的既有任务同样只读。
+  const archivedTask = props.taskArchived ?? effectiveState === "archived";
+  const projectArchived = props.projectArchived === true;
+  /** writesClosed：任务或它的项目已归档时，验收只留只读与查看。 */
+  const writesClosed = archivedTask || projectArchived;
   const canAssembleCandidates =
     typeof client.createCandidateSet === "function" &&
     effectiveState !== "accepted" &&
-    effectiveState !== "archived";
-  const canCreateEvidence =
-    typeof client.createEvidence === "function" && effectiveState !== "archived";
+    !writesClosed;
+  const canCreateEvidence = typeof client.createEvidence === "function" && !writesClosed;
   const canCheckAvailability =
-    typeof client.checkCandidateAvailability === "function" && effectiveState !== "archived";
+    typeof client.checkCandidateAvailability === "function" && !writesClosed;
   const canReviewConflict =
-    typeof client.reviewEvidenceConflict === "function" && effectiveState !== "archived";
+    typeof client.reviewEvidenceConflict === "function" && !writesClosed;
   /** canDecideAcceptance：验收通过与打回都是写入口，归档任务下不出现（#88）。 */
-  const canDecideAcceptance = effectiveState !== "archived";
+  const canDecideAcceptance = !writesClosed;
   const currentRevision = view?.task_revision ?? taskRevision;
 
   // 未决冲突区的锚点：「去裁决冲突」把焦点落到冲突区的第一个可操作控件上。
@@ -358,6 +370,9 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
    */
   const acceptanceActions = useCallback(
     (blocker: BlockerView): BlockerAction[] => {
+      // 归档 = 逻辑删除（#88 / #89）：阻塞项旁的入口（含「去裁决冲突」「去复核交付」）都是写入口，
+      // 任务或它的项目归档后一个都不给，与 AssignmentPanel 的 blockerActions 口径一致。
+      if (writesClosed) return [];
       switch (blocker.code) {
         case "MISSING_REPO_CANDIDATE":
           return canAssembleCandidates
@@ -378,7 +393,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           return [];
       }
     },
-    [canAssembleCandidates, canCreateEvidence, focusConflicts, onGoAssignments],
+    [canAssembleCandidates, canCreateEvidence, focusConflicts, onGoAssignments, writesClosed],
   );
 
   return (
@@ -668,7 +683,9 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
 
       {!canDecideAcceptance && (
         <p className="label section__note" role="note">
-          任务已归档：验收视图只读，恢复任务后才能验收通过、打回或追加证据。
+          {archivedTask
+            ? "任务已归档：验收视图只读，恢复任务后才能验收通过、打回或追加证据。"
+            : "项目已归档：验收视图只读，恢复项目后才能验收通过、打回或追加证据。"}
         </p>
       )}
       {canDecideAcceptance && (

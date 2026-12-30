@@ -276,6 +276,14 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     return matchesSituation(task);
   });
   const hasProjects = projects !== null && projects.length > 0;
+  // 归档项目 = 逻辑删除（#89）：项目归档后，其下既有任务在工作台里也只有只读与查看，
+  // 「新建任务」随之收起；判据只看项目清单里的 archived_at，未归档项目行为不变。
+  const projectArchived = (projects ?? []).some((item) => item.id === projectId && item.archived_at != null);
+
+  // 当前项目归档后就地收起「新建任务」抽屉：切到归档项目时不该继续往它里面写。
+  useEffect(() => {
+    if (projectArchived) setCreateOpen(false);
+  }, [projectArchived]);
 
   return (
     <section aria-label="任务">
@@ -346,12 +354,20 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             >
               {listCollapsed ? "展开任务列表" : "收起任务列表"}
             </button>
-            <button type="button" className="button button--primary" onClick={openCreate}>
-              新建任务
-            </button>
+            {!projectArchived && (
+              <button type="button" className="button button--primary" onClick={openCreate}>
+                新建任务
+              </button>
+            )}
           </div>
         )}
       </div>
+
+      {projectArchived && (
+        <p className="label section__note" role="note">
+          当前项目已归档（归档即逻辑删除）：任务只读，新建任务与工作台写入口都已收起；恢复项目后才能继续写入。
+        </p>
+      )}
 
       <Alert message={loadError} />
 
@@ -389,12 +405,18 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               {tasks !== null && tasks.length === 0 && projectId && (
                 <div className="empty">
                   <strong>这个项目还没有任务</strong>
-                  用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
-                  <div className="form-row" style={{ marginTop: 10 }}>
-                    <button type="button" className="button button--primary" onClick={openCreate}>
-                      新建任务
-                    </button>
-                  </div>
+                  {projectArchived ? (
+                    "项目已归档：这个项目下的任务是只读的，恢复项目后才能新建任务。"
+                  ) : (
+                    <>
+                      用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
+                      <div className="form-row" style={{ marginTop: 10 }}>
+                        <button type="button" className="button button--primary" onClick={openCreate}>
+                          新建任务
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -486,6 +508,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               <TaskWorkbench
                 client={client}
                 taskId={selectedTaskId}
+                projectArchived={projectArchived}
                 onOpenDetail={props.onOpenDetail}
                 onPendingBlocksChanged={props.onPendingBlocksChanged}
               />

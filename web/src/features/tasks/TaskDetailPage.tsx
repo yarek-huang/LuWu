@@ -40,6 +40,8 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
   const [review, setReview] = useState<AcceptanceReviewView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<DetailView>("overview");
+  // 所属项目已归档（#89）：嵌在详情页里的工作台也收起写入口。
+  const [projectArchived, setProjectArchived] = useState(false);
   // 每次读取带一个序号：换了任务之后，晚到的旧响应不许再写回来。
   const loadRef = useRef(0);
 
@@ -48,10 +50,23 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
     setTask(null);
     setReview(null);
     setError(null);
+    setProjectArchived(false);
     try {
       const loaded = await client.getTask(taskId);
       if (ticket !== loadRef.current) return;
       setTask(loaded);
+      // 归档项目下的既有任务同样只读（#89）：读不到项目清单就按未归档处理，不误伤写入口。
+      if (typeof client.listProjects === "function") {
+        try {
+          const page = await client.listProjects();
+          if (ticket !== loadRef.current) return;
+          const owner = (page?.projects ?? []).find((item) => item.id === loaded.project_id);
+          setProjectArchived(owner?.archived_at != null);
+        } catch {
+          if (ticket !== loadRef.current) return;
+          setProjectArchived(false);
+        }
+      }
       // 验收项概览胶囊：验收视图读不到就只显示必需项数，不猜结论。
       if (typeof client.acceptanceReview === "function") {
         try {
@@ -133,7 +148,9 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
           )}
 
           {/* 工作台自己不再挂停靠栏：终端停靠栏在页面上方这一层保持常驻，切页签不断连。 */}
-          {view === "workbench" && <TaskWorkbench client={client} taskId={taskId} hideTerminalDock />}
+          {view === "workbench" && (
+            <TaskWorkbench client={client} taskId={taskId} hideTerminalDock projectArchived={projectArchived} />
+          )}
         </>
       )}
     </TerminalDock>

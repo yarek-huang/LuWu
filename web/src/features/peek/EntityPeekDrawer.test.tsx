@@ -174,6 +174,26 @@ describe("EntityPeekDrawer", () => {
     expect(probe.disabled).toBe(true);
   });
 
+  it("归档节点的速览不渲染「发起观测检查」，只留只读快照与说明（#89）", async () => {
+    const archivedNode: NodeView = { ...node, archived_at: Date.UTC(2026, 2, 2, 12, 0, 0) };
+    const nodeCheck = vi.fn();
+    const client = {
+      listNodes: vi.fn(async () => [archivedNode]),
+      listNodeCapabilities: vi.fn(async () => [capability("cap-old", 100, "degraded")]),
+      nodeCheck,
+    } as unknown as LuWuClient;
+    render(<EntityPeekDrawer client={client} target={{ kind: "node", nodeId: "node-1" }} onClose={vi.fn()} />);
+    const dialog = await screen.findByRole("dialog", { name: "节点速览" });
+    await waitFor(() => expect(within(dialog).getByText("本机节点")).toBeTruthy());
+
+    expect(within(dialog).getByText("已归档")).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "发起观测检查" })).toBeNull();
+    expect(within(dialog).getByText(/节点已归档：观测检查已收起/)).toBeTruthy();
+    // 只读快照还在。
+    expect(within(dialog).getByText("cap-old")).toBeTruthy();
+    expect(nodeCheck).not.toHaveBeenCalled();
+  });
+
   it("节点不存在时给出交代而不是空白", async () => {
     const client = { listNodes: vi.fn(async () => []) } as unknown as LuWuClient;
     render(

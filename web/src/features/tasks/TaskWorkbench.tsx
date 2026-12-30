@@ -63,6 +63,11 @@ export type TaskWorkbenchProps = {
   hideTerminalDock?: boolean;
   /** 待处理阻塞变化时通知外壳刷新角标。 */
   onPendingBlocksChanged?: () => void;
+  /**
+   * 任务所属项目是否已归档（#89）：归档项目下的既有任务同样按逻辑删除对待，
+   * 工作台 / 分工 / 验收的写入口全收起，只留只读与查看。
+   */
+  projectArchived?: boolean;
 };
 
 type WorkbenchTab = "assignments" | "acceptance" | "cancel";
@@ -319,11 +324,20 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
   const canCreateBinding = typeof client.createBinding === "function";
   // 归档任务 = 逻辑删除（#88）：状态为 archived 或带归档时间都按已删除对待，写入口全收起。
   const archivedTask = task.state === "archived" || task.archived_at != null;
+  // 归档项目下的既有任务同样不可写（#89）：父级项目归档即逻辑删除，写入口一并收起。
+  const projectArchived = props.projectArchived === true;
+  /** writesClosed：任务或它的项目已归档时，工作台只留只读与查看。 */
+  const writesClosed = archivedTask || projectArchived;
+  const readOnlyNote = archivedTask
+    ? "任务已归档：分工与验收都是只读，恢复任务后才能新建分工、派发、预检或验收。"
+    : projectArchived
+      ? "项目已归档：这个任务的分工与验收都是只读，恢复项目后才能新建分工、派发、预检或验收。"
+      : null;
   const canEditTask =
-    typeof client.updateTask === "function" && task.state !== "accepted" && !archivedTask;
+    typeof client.updateTask === "function" && task.state !== "accepted" && !writesClosed;
   // 归档任务：只在客户端实现了 archiveTask、任务尚未归档、且没有活跃执行时给出入口（#83）。
   const canArchiveTask =
-    typeof client.archiveTask === "function" && !archivedTask && (task.active_run_count ?? 0) === 0;
+    typeof client.archiveTask === "function" && !writesClosed && (task.active_run_count ?? 0) === 0;
   const canRestoreTask = typeof client.restoreTask === "function" && archivedTask;
 
   const submitRestoreTask = () => {
@@ -420,19 +434,19 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           <div className="panel__head">
             <h4 className="section__title">分工</h4>
             {/* 归档任务 = 逻辑删除（#88）：不再给「新建分工」入口，只留既有分工的只读查看。 */}
-            {!archivedTask && (
+            {!writesClosed && (
               <button type="button" className="button button--primary" onClick={openCreate}>
                 <IconPlus size={14} />
                 新建分工
               </button>
             )}
           </div>
-          {archivedTask && (
+          {readOnlyNote && (
             <p className="label section__note" role="note">
-              任务已归档：分工与验收都是只读，恢复任务后才能新建分工、派发、预检或验收。
+              {readOnlyNote}
             </p>
           )}
-          {!archivedTask && optionsReady && bots.length === 0 && (
+          {!writesClosed && optionsReady && bots.length === 0 && (
             <p className="label">这个项目还没有 Bot：点「新建分工」里的「就地新建 Bot」直接建一个。</p>
           )}
 
@@ -458,6 +472,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                       bindings={bindings}
                       siblingAssignments={task.assignments}
                       taskState={task.state}
+                      taskArchived={archivedTask}
+                      projectArchived={projectArchived}
                       onChanged={refresh}
                       onPeek={setPeekTarget}
                     />
@@ -642,6 +658,8 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           taskId={task.id}
           taskRevision={task.revision}
           taskState={task.state}
+          taskArchived={archivedTask}
+          projectArchived={projectArchived}
           onChanged={refresh}
           task={task}
           repositories={repositories}
@@ -653,7 +671,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
       {/* ------------------------------------------------------ 风险操作 */}
       {tab === "cancel" && (
         <section className="section" aria-label="取消任务">
-          {typeof client.archiveTask === "function" && !archivedTask && (
+          {typeof client.archiveTask === "function" && !writesClosed && (
             <section className="section" aria-label="归档任务">
               <h4 className="section__title">归档任务（从列表收起，历史保留）</h4>
               <p className="label section__note">
@@ -686,6 +704,12 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             </p>
           )}
 
+          {projectArchived && !archivedTask && (
+            <p className="label section__note" role="note">
+              项目已归档：归档任务与取消任务都已收起，这个任务只读；恢复项目后才能继续写入。
+            </p>
+          )}
+
           <ConfirmDialog
             open={confirmArchive}
             title="归档任务"
@@ -704,7 +728,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
           </ConfirmDialog>
 
           {/* 归档任务 = 逻辑删除（#88）：取消任务是写入口，归档后连表单一起收起。 */}
-          {!archivedTask && (
+          {!writesClosed && (
             <div className="danger-zone">
               <h4 className="danger-zone__title">取消任务（不会释放或清理现场）</h4>
               <p className="label section__note">
