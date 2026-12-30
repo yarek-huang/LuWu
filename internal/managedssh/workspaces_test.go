@@ -339,3 +339,174 @@ func TestSentinelForCodeIsNotGuessed(t *testing.T) {
 	}
 	var _ = runtime.NodeID("")
 }
+
+// TestWorkspacesCleanupRoutesToTheNode: cleaning a worktree is the node's own
+// cleanup; the receipt names the directory and branch this request asked for,
+// and that is what is returned.
+func TestWorkspacesCleanupRoutesToTheNode(t *testing.T) {
+	m, fake, _ := testManager(t)
+	p := testProfile("node-a", "managed:node-a", "box.example.invalid")
+	if err := m.Register(p); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	baseline := strings.Repeat("a", 40)
+	proc := newScriptProc(`{"cleaned":{"canonical_path":"/srv/luwu/.luwu/runs/run-1",`+
+		`"branch":"attempt/1","head_oid":"`+baseline+`","removed":true,"branch_deleted":true},`+
+		`"evidence":["worktree_removed=true"]}`, nil)
+	fake.handler = func(argv []string) (Process, error) { return proc, nil }
+
+	ws := NewWorkspaces(WorkspacesOptions{Manager: m})
+	req := gitops.CleanupRequest{
+		NodeOS: "linux", AllowedRoot: p.Root, MainPath: "/srv/luwu/repos/app",
+		WorktreePath: "/srv/luwu/.luwu/runs/run-1", Branch: "attempt/1",
+		BaselineOID: baseline, BaselineAlgorithm: "sha1",
+	}
+	cleaned, evidence, err := ws.Cleanup(context.Background(), "node-a", req)
+	if err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if !cleaned.Removed || !cleaned.BranchDeleted || cleaned.CanonicalPath != "/srv/luwu/.luwu/runs/run-1" ||
+		cleaned.Branch != "attempt/1" || cleaned.HeadOID != baseline {
+		t.Fatalf("cleaned = %+v", cleaned)
+	}
+	if len(evidence) != 1 {
+		t.Fatalf("evidence = %v", evidence)
+	}
+	in := proc.input()
+	for _, want := range []string{`"action":"cleanup"`, `"root":"` + p.Root + `"`,
+		`"worktree_path":"/srv/luwu/.luwu/runs/run-1"`, `"branch":"attempt/1"`} {
+		if !strings.Contains(in, want) {
+			t.Errorf("the request does not carry %s: %q", want, in)
+		}
+	}
+	if got := fake.last()[len(fake.last())-1]; got != cmdNodeAgent {
+		t.Fatalf("remote command = %q", got)
+	}
+}
+
+// TestWorkspacesCleanupRefusesAReceiptThatIsNotTheRequest: a cleanup receipt is
+// a claim. Not removed, no directory, a directory outside the node's root, a
+// path with dot segments or another branch is a refusal — never a cleanup.
+func TestWorkspacesCleanupRefusesAReceiptThatIsNotTheRequest(t *testing.T) {
+	m, fake, _ := testManager(t)
+	p := testProfile("node-a", "managed:node-a", "box.example.invalid")
+	if err := m.Register(p); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	req := gitops.CleanupRequest{
+		NodeOS: "linux", AllowedRoot: p.Root, MainPath: "/srv/luwu/repos/app",
+		WorktreePath: "/srv/luwu/.luwu/runs/run-1", Branch: "attempt/1",
+		BaselineOID: strings.Repeat("a", 40), BaselineAlgorithm: "sha1",
+	}
+	cases := []struct {
+		name    string
+		cleaned string
+	}{
+		{"回执是空的", `{}`},
+		{"没有移除", `{"canonical_path":"/srv/luwu/.luwu/runs/run-1","branch":"attempt/1","removed":false}`},
+		{"没有路径", `{"branch":"attempt/1","removed":true}`},
+		{"路径在节点根之外", `{"canonical_path":"/etc/wt","branch":"attempt/1","removed":true}`},
+		{"路径带点段", `{"canonical_path":"/srv/luwu/x/../.luwu/run-1","branch":"attempt/1","removed":true}`},
+		{"分支不是请求的分支", `{"canonical_path":"/srv/luwu/.luwu/runs/run-1","branch":"attempt/2","removed":true}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake.handler = func(argv []string) (Process, error) {
+				return newScriptProc(`{"cleaned":`+c.cleaned+`}`, nil), nil
+			}
+			ws := NewWorkspaces(WorkspacesOptions{Manager: m})
+			got, _, err := ws.Cleanup(context.Background(), "node-a", req)
+			if !errors.Is(err, ErrBadReceipt) {
+				t.Fatalf("error = %v, want a bad receipt", err)
+			}
+			if got.Removed || got.CanonicalPath != "" || got.Branch != "" {
+				t.Fatalf("a refused receipt came back as a conclusion: %+v", got)
+			}
+		})
+	}
+}
+
+// TestWorkspacesCleanupMapsARefusalBackToGitops: the node runs the same gitops
+// code, so the reason code it reports is turned back into the sentinel the
+// dispatcher classifies by.
+func TestWorkspacesCleanupMapsARefusalBackToGitops(t *testing.T) {
+	m, fake, _ := testManager(t)
+	p := testProfile("node-a", "managed:node-a", "box.example.invalid")
+	if err := m.Register(p); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	cases := []struct {
+		code   string
+		target error
+	}{
+		{"worktree-dirty", gitops.ErrWorktreeDirty},
+		{"ownership-mismatch", gitops.ErrVerificationFailed},
+		{"not-in-worktree-container", gitops.ErrPathRefused},
+		{"worktree-is-symlink", gitops.ErrPathRefused},
+		{"outside-allowed-root", gitops.ErrPathRefused},
+		{"git-unavailable", gitops.ErrGitUnavailable},
+	}
+	for _, c := range cases {
+		t.Run(c.code, func(t *testing.T) {
+			fake.handler = func(argv []string) (Process, error) {
+				return newScriptProc(`{"code":"`+c.code+`","error":"`+c.code+`: refused"}`, nil), nil
+			}
+			ws := NewWorkspaces(WorkspacesOptions{Manager: m})
+			_, _, err := ws.Cleanup(context.Background(), "node-a", gitops.CleanupRequest{})
+			if err == nil {
+				t.Fatal("a refusal came back as success")
+			}
+			if !errors.Is(err, c.target) {
+				t.Fatalf("error = %v, want it to classify as %v", err, c.target)
+			}
+		})
+	}
+}
+
+// TestWorkspacesCleanupRefusesARemoteNodeWithNoAgent: a node with neither a
+// local workspace nor a managed connection is refused, never cleaned here.
+func TestWorkspacesCleanupRefusesARemoteNodeWithNoAgent(t *testing.T) {
+	m, fake, _ := testManager(t)
+	m.Register(testProfile("managed-a", "managed:managed-a", "a.example.invalid"))
+	ws := NewWorkspaces(WorkspacesOptions{Manager: m, Local: []string{"local-a"}})
+
+	if _, _, err := ws.Cleanup(context.Background(), "static-remote", gitops.CleanupRequest{}); !errors.Is(err, ErrNoWorkspaceRoute) {
+		t.Fatalf("cleanup error = %v, want a refusal", err)
+	}
+	if len(fake.calls()) != 0 {
+		t.Fatalf("a process was started for a node with no agent: %v", fake.remotes())
+	}
+}
+
+// TestWorkspacesCleanupReusesGitopsForALocalNode: a local node runs gitops here,
+// with no ssh process at all.
+func TestWorkspacesCleanupReusesGitopsForALocalNode(t *testing.T) {
+	m, fake, _ := testManager(t)
+	git := &fakeGit{}
+	ws := NewWorkspaces(WorkspacesOptions{Manager: m, Local: []string{"local-a"}, Git: git})
+
+	req := gitops.CleanupRequest{
+		NodeOS: "linux", AllowedRoot: "/srv/luwu", MainPath: "/srv/luwu/repos/app",
+		WorktreePath: "/srv/luwu/.luwu/run-1", Branch: "attempt/1",
+	}
+	if _, _, err := ws.Cleanup(context.Background(), "local-a", req); err == nil {
+		t.Fatal("a cleanup against a failing git came back as success")
+	}
+	if len(git.calls) == 0 {
+		t.Fatal("the local path did not go through gitops")
+	}
+	if len(fake.calls()) != 0 {
+		t.Fatalf("a local node went through ssh: %v", fake.remotes())
+	}
+}
+
+// TestCleanupActionIsWhitelisted: cleanup is one of the actions this package is
+// willing to send; anything else is still refused before a process exists.
+func TestCleanupActionIsWhitelisted(t *testing.T) {
+	if err := validAction(ActionCleanup); err != nil {
+		t.Fatalf("cleanup action refused: %v", err)
+	}
+	if err := validAction("shell"); err == nil {
+		t.Fatal("an unknown action was accepted")
+	}
+}

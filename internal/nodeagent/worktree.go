@@ -285,3 +285,116 @@ func (n *Node) residual(ctx context.Context, req Request, resp *Response) {
 		"residual_entries="+fmt.Sprint(len(status.Entries)),
 		"observed_at="+status.ObservedAt.UTC().Format(time.RFC3339))
 }
+
+// cleanup 清理一次尝试的工作树：在删除任何东西之前，先用与 prepare 同一套边界规则
+// 看清这次请求说的是哪个根、哪个主副本，再交给 gitops.CleanupWorktree 判定。
+//
+// 这里回答的是"请求本身是不是这台机器上被授权的那一处"：allowed_root 的写法与
+// 真实位置、req.Root 与它的允许根是否同一个、主副本（连同它的 .git 元数据）在不在
+// 允许根里。目录该不该删、干净不干净、属于哪个仓库、在不在 .luwu 工作树容器里，
+// 都由 gitops 一起给出结论：这里不重做它的判断，也不用更宽松的条件替它收下。
+func (n *Node) cleanup(ctx context.Context, req Request, resp *Response) {
+	evidence := make([]string, 0, 8)
+	defer func() { resp.Evidence = evidence }()
+
+	plan := req.Cleanup
+	// 允许根：写法合法，而且真的在这台机器上（它不存在就没有"授权范围"可言）。
+	if _, err := checkAbsPath("allowed_root", plan.AllowedRoot); err != nil {
+		fail(resp, CodeBadRequest, "%v", err)
+		return
+	}
+	root, rootLink, err := checkDir("allowed_root", plan.AllowedRoot)
+	if err != nil {
+		fail(resp, CodeBadRequest, "%v", err)
+		return
+	}
+	// 请求上的根：与 prepare 一样，给了就必须与计划里的允许根是同一个。
+	if req.Root != "" {
+		if _, err := checkAbsPath("root", req.Root); err != nil {
+			fail(resp, CodeBadRequest, "%v", err)
+			return
+		}
+		if req.Root != plan.AllowedRoot {
+			fail(resp, CodeBadRequest, "请求的根目录 %q 与 cleanup 的允许根 %q 不是同一个",
+				req.Root, plan.AllowedRoot)
+			return
+		}
+		evidence = append(evidence, "request_root="+req.Root)
+	}
+	// 主副本：写法合法，真的是一个目录，解析链接之后的真实路径仍在允许根里。
+	if _, err := checkAbsPath("main_path", plan.MainPath); err != nil {
+		fail(resp, CodeBadRequest, "%v", err)
+		return
+	}
+	main, mainLink, err := checkDir("main_path", plan.MainPath)
+	if err != nil {
+		fail(resp, CodeBadRequest, "%v", err)
+		return
+	}
+	if _, _, perr := gitops.AllowedDirPath(nodeOS(), root, main); perr != nil {
+		evidence = append(evidence, "main_path_refused="+main)
+		fail(resp, CodePathCode(perr, CodePathRefused),
+			"主副本 %q 的真实路径 %q 不在允许根 %q 之内：%v", plan.MainPath, main, root, perr)
+		return
+	}
+	// 主副本的 git 元数据也要在允许根里：.git 可能是指到别处的链接或 gitdir 文件。
+	meta, gerr := mainGitMetadata(main)
+	if gerr != nil {
+		if errors.Is(gerr, gitops.ErrNotARepository) {
+			evidence = append(evidence, "main_git_metadata=absent")
+			fail(resp, CodePathCode(gerr, "not-a-repository"), "主副本 %q 上面没有 .git", plan.MainPath)
+			return
+		}
+		fail(resp, CodePathRefused, "%v", gerr)
+		return
+	}
+	if _, _, perr := gitops.AllowedDirPath(nodeOS(), root, meta); perr != nil {
+		evidence = append(evidence, "main_git_metadata="+meta)
+		fail(resp, CodePathCode(perr, CodePathRefused),
+			"主副本 %q 的 git 元数据 %q 不在允许根 %q 之内", plan.MainPath, meta, root)
+		return
+	}
+	// 工作树目录：写法合法（它现在不必存在，不存在是幂等的"已经不在"）。
+	if _, err := checkAbsPath("worktree_path", plan.WorktreePath); err != nil {
+		fail(resp, CodeBadRequest, "%v", err)
+		return
+	}
+	evidence = append(evidence, "allowed_root="+root, "main_path="+main,
+		"worktree_path="+plan.WorktreePath,
+		"allowed_root_is_symlink="+boolText(rootLink),
+		"main_path_is_symlink="+boolText(mainLink),
+		"main_git_metadata="+meta)
+
+	// 节点自己的 OS 决定路径大小写规则；中央没写就用这台机器的真实值。
+	if plan.NodeOS == "" {
+		plan.NodeOS = nodeOS()
+		evidence = append(evidence, "node_os="+plan.NodeOS)
+	}
+	if plan.NodeOS != nodeOS() {
+		evidence = append(evidence, "node_os_disagrees="+nodeOS())
+	}
+
+	cleaned, gitEvidence, cerr := gitops.CleanupWorktree(ctx, n.runner(worktreeTimeout), plan)
+	resp.Cleaned = cleaned
+	evidence = append(evidence, gitEvidence...)
+	if cerr != nil {
+		code := CodePathCode(cerr, CodeAgentFailed)
+		switch {
+		case errors.Is(cerr, gitops.ErrWorktreeDirty):
+			code = CodeWorktreeDirty
+		case errors.Is(cerr, gitops.ErrVerificationFailed):
+			code = CodeOwnership
+		case errors.Is(cerr, gitops.ErrPathRefused):
+			code = CodePathCode(cerr, CodePathRefused)
+		case errors.Is(cerr, gitops.ErrNotARepository):
+			code = CodePathCode(cerr, "not-a-repository")
+		case errors.Is(cerr, gitops.ErrGitUnavailable):
+			code = CodeGitUnavailable
+		}
+		fail(resp, code, "%v", cerr)
+		return
+	}
+	resp.Head = cleaned.HeadOID
+	resp.Branch = cleaned.Branch
+	evidence = append(evidence, "cleaned_path="+cleaned.CanonicalPath)
+}

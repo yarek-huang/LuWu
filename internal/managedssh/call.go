@@ -18,6 +18,7 @@ const (
 	ActionDistribute = nodeagent.ActionDistribute
 	ActionPrepare    = nodeagent.ActionPrepare
 	ActionResidual   = nodeagent.ActionResidual
+	ActionCleanup    = nodeagent.ActionCleanup
 )
 
 // maxResponseBytes bounds one answer from a node agent. It is the agent's own
@@ -27,7 +28,7 @@ const maxResponseBytes = nodeagent.MaxResponseSize
 // validAction says whether this package is willing to send one request at all.
 func validAction(action string) error {
 	switch action {
-	case ActionInventory, ActionInstall, ActionDistribute, ActionPrepare, ActionResidual:
+	case ActionInventory, ActionInstall, ActionDistribute, ActionPrepare, ActionResidual, ActionCleanup:
 		return nil
 	case "":
 		return fmt.Errorf("managedssh: 请求没有指明动作")

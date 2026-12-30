@@ -177,6 +177,82 @@ func (w *Workspaces) Residual(ctx context.Context, nodeID, path string, at time.
 	return resp.Status, nil
 }
 
+// Cleanup removes one attempt's worktree after the attempt is over. A local
+// node runs gitops here; a managed node runs the agent's own cleanup and the
+// receipt is checked before it is handed back (see checkCleaned). A node with
+// neither route is refused with ErrNoWorkspaceRoute, never cleaned here.
+//
+// A refusal the node reported goes back in the shape the dispatcher
+// classifies: a dirty worktree is gitops.ErrWorktreeDirty, a scene that did
+// not verify is gitops.ErrVerificationFailed.
+func (w *Workspaces) Cleanup(ctx context.Context, nodeID string, req gitops.CleanupRequest) (gitops.CleanupResult, []string, error) {
+	var cleaned gitops.CleanupResult
+	if w == nil {
+		return cleaned, nil, ErrNoWorkspaceRoute
+	}
+	if nodeID == "" {
+		return cleaned, nil, errors.New("managedssh: 清理工作树必须指明节点")
+	}
+	if w.local[nodeID] {
+		return gitops.CleanupWorktree(ctx, w.git(), req)
+	}
+	prof, ok := w.managedProfile(nodeID)
+	if !ok {
+		return cleaned, nil, fmt.Errorf("%w: 节点 %q", ErrNoWorkspaceRoute, nodeID)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, w.opt.Timeout)
+	defer cancel()
+	resp, err := w.opt.Manager.Call(callCtx, prof, nodeagent.Request{
+		Action:  ActionCleanup,
+		Root:    prof.Root,
+		Cleanup: req,
+	}, nil)
+	if err != nil {
+		if resp.Code != "" || resp.Error != "" {
+			return resp.Cleaned, resp.Evidence, nodeFailureOf(resp)
+		}
+		return resp.Cleaned, resp.Evidence, err
+	}
+	if verr := checkCleaned(req, prof, resp.Cleaned); verr != nil {
+		// A receipt that does not describe a removed worktree inside the
+		// registered root is not handed back as a conclusion.
+		return gitops.CleanupResult{}, resp.Evidence, verr
+	}
+	return resp.Cleaned, resp.Evidence, nil
+}
+
+// checkCleaned compares the cleanup receipt a node sent with the request it
+// answered. A receipt is a claim: it has to say the worktree was removed (or
+// already absent), and the directory it names has to be a canonical path
+// inside the node's registered root. A branch the receipt names, if any, has
+// to be the branch the request named.
+func checkCleaned(req gitops.CleanupRequest, prof Profile, got gitops.CleanupResult) error {
+	if !got.Removed {
+		return fmt.Errorf("%w: 节点没有报告工作树已移除", ErrBadReceipt)
+	}
+	if strings.TrimSpace(got.CanonicalPath) == "" {
+		return fmt.Errorf("%w: 节点没有报告清理的目录", ErrBadReceipt)
+	}
+	landed, err := preflight.Canonical(got.CanonicalPath)
+	if err != nil {
+		return fmt.Errorf("%w: 节点报告的清理路径 %q 不是规范路径: %v",
+			ErrBadReceipt, got.CanonicalPath, err)
+	}
+	root, err := preflight.Canonical(prof.Root)
+	if err != nil {
+		return fmt.Errorf("%w: 节点登记的根 %q 不是规范路径: %v", ErrBadReceipt, prof.Root, err)
+	}
+	if !preflight.Within(root, landed, req.NodeOS) {
+		return fmt.Errorf("%w: 节点报告的清理路径 %q 不在节点根 %q 之内",
+			ErrBadReceipt, got.CanonicalPath, root)
+	}
+	if got.Branch != "" && req.Branch != "" && got.Branch != req.Branch {
+		return fmt.Errorf("%w: 节点报告的分支 %q 不是请求的 %q",
+			ErrBadReceipt, got.Branch, req.Branch)
+	}
+	return nil
+}
+
 // checkPrepared compares the receipt a node sent with the plan it answered.
 //
 // A receipt is a claim, not a promise: the fields travel as decoded JSON, so a

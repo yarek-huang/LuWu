@@ -41,8 +41,8 @@ func TestInventoryReportsEveryToolAndCheckEvenWhenAbsent(t *testing.T) {
 	if resp.AgentVersion != AgentVersion {
 		t.Fatalf("代理版本 = %q，期望 %q", resp.AgentVersion, AgentVersion)
 	}
-	// 顺序固定：hc、git、codex、luwu-node。
-	wantTools := []string{PackageHC, PackageGit, PackageCodex, PackageLuwuNode}
+	// 顺序固定：hc、git、codex、claude、pi、luwu-node。
+	wantTools := []string{PackageHC, PackageGit, PackageCodex, ToolClaude, ToolPi, PackageLuwuNode}
 	if len(resp.Tools) != len(wantTools) {
 		t.Fatalf("工具条数 = %d，期望 %d", len(resp.Tools), len(wantTools))
 	}
@@ -54,12 +54,16 @@ func TestInventoryReportsEveryToolAndCheckEvenWhenAbsent(t *testing.T) {
 			t.Fatalf("沙盒里什么都没装，%s 却被报成可用: %+v", name, resp.Tools[i])
 		}
 	}
-	// 认证检查固定两条：codex-login 与 codex-auth。这台机器上没有凭据，两条都在。
-	if len(resp.Auth) != 2 {
-		t.Fatalf("认证检查条数 = %d，期望 2: %+v", len(resp.Auth), resp.Auth)
+	// 认证检查固定四条：codex-login、codex-auth、claude-auth、pi-auth。这台机器上
+	// 没有凭据，四条都在。
+	if len(resp.Auth) != 4 {
+		t.Fatalf("认证检查条数 = %d，期望 4: %+v", len(resp.Auth), resp.Auth)
 	}
-	if resp.Auth[0].Name != "codex-login" || resp.Auth[1].Name != "codex-auth" {
-		t.Fatalf("认证检查的顺序 = %q, %q", resp.Auth[0].Name, resp.Auth[1].Name)
+	wantAuth := []string{"codex-login", "codex-auth", "claude-auth", "pi-auth"}
+	for i, name := range wantAuth {
+		if resp.Auth[i].Name != name {
+			t.Fatalf("认证检查第 %d 条 = %q，期望 %q", i, resp.Auth[i].Name, name)
+		}
 	}
 	for _, check := range resp.Auth {
 		if check.Present {
@@ -77,7 +81,7 @@ func TestInventoryReportsEveryToolAndCheckEvenWhenAbsent(t *testing.T) {
 	mustWriteFile(t, filepath.Join(f.home, ".ssh", "id_ed25519"), "PRIVATE-KEY-NEVER-READ\n", 0o600)
 	again := f.handle(n, Request{Action: ActionInventory}, nil)
 	requireOK(t, again)
-	if len(again.Auth) != 2 {
+	if len(again.Auth) != 4 {
 		t.Fatalf("放了 ~/.ssh 之后认证检查变了: %+v", again.Auth)
 	}
 	if got := authNamed(again.Auth, "git-ssh-key"); got != nil {
@@ -292,4 +296,150 @@ func TestInventoryReportsCredentialFilesWithoutReadingThem(t *testing.T) {
 			t.Fatalf("凭据链接没有在说明里说清: %q", check.Detail)
 		}
 	})
+}
+
+// TestInventoryProbesClaudeAndPi：claude 与 pi 只在节点上观测，不进受管包清单；
+// 找到可执行文件并且 --version 起得来才算可用，起不来就照实报不可用并说明原因。
+func TestInventoryProbesClaudeAndPi(t *testing.T) {
+	cases := []struct {
+		name      string
+		tool      string
+		version   string
+		script    string
+		available bool
+		detail    string
+		wantVer   string
+	}{
+		{
+			name: "claude 版本可问", tool: ToolClaude, script: script(`case "$1" in
+--version) echo "2.1.7 (Claude Code)"; exit 0;;
+esac
+exit 0`),
+			available: true, wantVer: "2.1.7",
+		},
+		{
+			name: "pi 版本可问", tool: ToolPi, script: script(`case "$1" in
+--version) echo "pi 0.42.0"; exit 0;;
+esac
+exit 0`),
+			available: true, wantVer: "0.42.0",
+		},
+		{
+			name: "claude 起不来", tool: ToolClaude, script: script(`case "$1" in
+--version) exit 1;;
+esac
+exit 0`),
+			available: false, detail: "runnable=false",
+		},
+		{
+			name: "pi 起不来", tool: ToolPi, script: script(`exit 127`),
+			available: false, detail: "runnable=false",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			n := f.node()
+			mustWriteFile(t, filepath.Join(BinDir(f.home), tc.tool), tc.script, 0o755)
+
+			resp := f.handle(n, Request{Action: ActionInventory}, nil)
+			requireOK(t, resp)
+			tool := toolNamed(resp.Tools, tc.tool)
+			if tool == nil {
+				t.Fatalf("没有 %s 这一条: %+v", tc.tool, resp.Tools)
+			}
+			if tool.Available != tc.available {
+				t.Fatalf("%s 可用 = %v，期望 %v（说明 %q）", tc.tool, tool.Available, tc.available, tool.Detail)
+			}
+			if tc.wantVer != "" && tool.Version != tc.wantVer {
+				t.Fatalf("%s 版本 = %q，期望 %q", tc.tool, tool.Version, tc.wantVer)
+			}
+			if tc.detail != "" && !strings.Contains(tool.Detail, tc.detail) {
+				t.Fatalf("%s 的说明里没有 %q: %q", tc.tool, tc.detail, tool.Detail)
+			}
+			if !strings.Contains(tool.Detail, "source=install") {
+				t.Fatalf("%s 没有报告来源: %q", tc.tool, tool.Detail)
+			}
+		})
+	}
+}
+
+// TestInventoryProbesClaudeAndPiFromPath：受管入口里没有时，PATH 上的同名可执行
+// 文件也算找到；受管入口优先。没有可执行文件时报 path=none。
+func TestInventoryProbesClaudeAndPiFromPath(t *testing.T) {
+	f := newFixture(t)
+	n := f.node()
+	// 夹具把 PATH 收成沙盒里的一条（见 newFixture）。
+	mustWriteFile(t, filepath.Join(f.root, "sandbox-bin", ToolClaude), script(`echo "1.0.0"`), 0o755)
+
+	resp := f.handle(n, Request{Action: ActionInventory}, nil)
+	requireOK(t, resp)
+	tool := toolNamed(resp.Tools, ToolClaude)
+	if tool == nil || !tool.Available {
+		t.Fatalf("PATH 上的 claude 没有被探到: %+v", tool)
+	}
+	if !strings.Contains(tool.Detail, "source=path") || tool.Version != "1.0.0" {
+		t.Fatalf("PATH 上的 claude 说明不对: %+v", tool)
+	}
+	if pi := toolNamed(resp.Tools, ToolPi); pi == nil || pi.Available || !strings.Contains(pi.Detail, "path=none") {
+		t.Fatalf("没有 pi 时应当报不可用: %+v", pi)
+	}
+}
+
+// TestInventoryReportsClaudeAndPiCredentials：claude 与 pi 的凭据文件只按存在性与
+// 权限位观测，不读内容，也不影响工具是否可用。
+func TestInventoryReportsClaudeAndPiCredentials(t *testing.T) {
+	f := newFixture(t)
+	n := f.node()
+	mustWriteFile(t, claudeAuthPath(f.home), "CLAUDE-SECRET-NEVER-READ\n", 0o600)
+	if err := os.Chmod(claudeAuthPath(f.home), 0o600); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	mustWriteFile(t, piAuthPath(f.home), "PI-SECRET-NEVER-READ\n", 0o644)
+	if err := os.Chmod(piAuthPath(f.home), 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	resp := f.handle(n, Request{Action: ActionInventory}, nil)
+	requireOK(t, resp)
+	claude := authNamed(resp.Auth, "claude-auth")
+	if claude == nil || !claude.Present {
+		t.Fatalf("claude-auth 没有被报成有凭据: %+v", claude)
+	}
+	if !strings.Contains(claude.Detail, "mode=0600") {
+		t.Fatalf("claude-auth 的说明 = %q", claude.Detail)
+	}
+	pi := authNamed(resp.Auth, "pi-auth")
+	if pi == nil || !pi.Present {
+		t.Fatalf("pi-auth 没有被报成有凭据: %+v", pi)
+	}
+	if !strings.Contains(pi.Detail, "mode=0644") || !strings.Contains(pi.Detail, "group_or_world_accessible=true") {
+		t.Fatalf("pi-auth 的说明 = %q", pi.Detail)
+	}
+	// 凭据文件在，不代表工具可用：没有可执行文件时 claude/pi 仍然不可用。
+	if tool := toolNamed(resp.Tools, ToolClaude); tool == nil || tool.Available {
+		t.Fatalf("只有凭据文件没有可执行文件，claude 不该被报成可用: %+v", tool)
+	}
+	for _, line := range responseText(t, resp) {
+		if strings.Contains(line, "SECRET-NEVER-READ") {
+			t.Fatalf("凭据内容漏进了响应: %q", line)
+		}
+	}
+}
+
+// TestClaudeAndPiAreNotInstallable：探测用的 claude/pi 不进受管包清单，install 仍然
+// 只认原来那几个包名。
+func TestClaudeAndPiAreNotInstallable(t *testing.T) {
+	for _, name := range []string{ToolClaude, ToolPi} {
+		if _, ok := managedPackages[name]; ok {
+			t.Fatalf("%s 不应该在 managedPackages 里", name)
+		}
+	}
+	f := newFixture(t)
+	n := f.node()
+	body := []byte("whatever")
+	resp := f.handle(n, Request{
+		Action: ActionInstall, Package: ToolClaude, Version: "1.0.0", SHA256: sha256Hex(body),
+	}, body)
+	requireCode(t, resp, CodeUnknownPackage)
 }

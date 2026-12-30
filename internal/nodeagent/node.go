@@ -53,9 +53,11 @@ func (n *Node) Handle(ctx context.Context, req Request, payload io.Reader) Respo
 		n.prepare(ctx, req, &resp)
 	case ActionResidual:
 		n.residual(ctx, req, &resp)
+	case ActionCleanup:
+		n.cleanup(ctx, req, &resp)
 	default:
 		fail(&resp, CodeUnknownAction,
-			"不认识的 action %q；只有 inventory / install / distribute / prepare / residual", req.Action)
+			"不认识的 action %q；只有 inventory / install / distribute / prepare / residual / cleanup", req.Action)
 	}
 	return resp
 }
