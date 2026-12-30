@@ -640,7 +640,7 @@ func (s *Server) handleCreateCandidateSet(w http.ResponseWriter, r *http.Request
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -681,7 +681,7 @@ func (s *Server) handleCreateCandidateSet(w http.ResponseWriter, r *http.Request
 					"同一仓库只能有一个候选条目").with("repo_id", repoID)
 			}
 			seenRepos[repoID] = true
-			repo, err := s.repositoryInProject(ctx, tx, task.ProjectID, repoID)
+			repo, err := s.liveRepository(ctx, tx, task.ProjectID, repoID)
 			if err != nil {
 				return result{}, err
 			}
@@ -1034,7 +1034,7 @@ func (s *Server) handleCandidateAvailabilityCheck(w http.ResponseWriter, r *http
 		if err != nil {
 			return result{}, err
 		}
-		if _, err := s.deps.Store.Node(ctx, tx, req.TargetNodeID); err != nil {
+		if _, err := s.liveNode(ctx, tx, req.TargetNodeID); err != nil {
 			return result{}, err
 		}
 		// The checked object is the candidate's version: a check about another
@@ -1181,13 +1181,9 @@ func (s *Server) handleCreateEvidence(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
-		}
-		if task.State == "archived" {
-			return result{}, newError(http.StatusConflict, CodeRequireReopen,
-				"任务已归档，不能再追加证据").with("state", task.State)
 		}
 		now := s.nowMS()
 
@@ -1250,7 +1246,7 @@ func (s *Server) handleCreateEvidence(w http.ResponseWriter, r *http.Request) {
 					"note", "首版单仓单版本")
 			}
 			seenRepos[repoID] = true
-			repo, err := s.repositoryInProject(ctx, tx, task.ProjectID, repoID)
+			repo, err := s.liveRepository(ctx, tx, task.ProjectID, repoID)
 			if err != nil {
 				return result{}, err
 			}
@@ -1972,7 +1968,7 @@ func (s *Server) handleConflictReview(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -2228,7 +2224,7 @@ func (s *Server) handleAcceptance(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -2452,7 +2448,7 @@ func (s *Server) handleReopen(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}

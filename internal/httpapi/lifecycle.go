@@ -398,7 +398,7 @@ func (s *Server) handleDeleteNodeEndpoint(w http.ResponseWriter, r *http.Request
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			node, err := s.deps.Store.Node(ctx, tx, nodeID)
+			node, err := s.liveNode(ctx, tx, nodeID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
@@ -469,6 +469,9 @@ func (s *Server) handleUpdateNodeManagedProfile(w http.ResponseWriter, r *http.R
 		func(ctx context.Context, tx *sql.Tx, in idemInput) (result, error) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
+			}
+			if _, err := s.liveNode(ctx, tx, nodeID); err != nil {
+				return result{}, lifecycleError(err)
 			}
 			now := s.nowMS()
 			prof, err := s.deps.Store.UpdateProvisionProfileCredential(ctx, tx, nodeID, ref, now)
@@ -1175,11 +1178,11 @@ func (s *Server) handleUpdateBindingPath(w http.ResponseWriter, r *http.Request)
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			binding, err := s.deps.Store.Binding(ctx, tx, bindingID)
+			binding, err := s.liveBinding(ctx, tx, bindingID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
-			node, err := s.deps.Store.Node(ctx, tx, binding.NodeID)
+			node, err := s.liveNode(ctx, tx, binding.NodeID)
 			if err != nil {
 				return result{}, lifecycleError(err)
 			}
@@ -1730,6 +1733,9 @@ func (s *Server) handleRetireAssignment(w http.ResponseWriter, r *http.Request) 
 			}
 			assignment, err := s.deps.Store.Assignment(ctx, tx, assignmentID)
 			if err != nil {
+				return result{}, lifecycleError(err)
+			}
+			if _, err := s.liveTask(ctx, tx, assignment.TaskID); err != nil {
 				return result{}, lifecycleError(err)
 			}
 			if apiErr := requireIfMatch(in, "移除分工", assignment.Revision); apiErr != nil {
