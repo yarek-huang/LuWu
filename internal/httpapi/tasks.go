@@ -189,7 +189,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		if _, err := s.deps.Store.Project(ctx, tx, projectID); err != nil {
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
 			return result{}, err
 		}
 		now := s.nowMS()
@@ -261,7 +261,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -697,11 +697,11 @@ func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) 
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		task, err := s.deps.Store.Task(ctx, tx, taskID)
+		task, err := s.liveTask(ctx, tx, taskID)
 		if err != nil {
 			return result{}, err
 		}
-		bot, err := s.deps.Store.Bot(ctx, tx, req.BotID)
+		bot, err := s.liveBot(ctx, tx, req.BotID)
 		if err != nil {
 			return result{}, err
 		}
@@ -711,7 +711,7 @@ func (s *Server) handleCreateAssignment(w http.ResponseWriter, r *http.Request) 
 		}
 		var bindingID *string
 		if strings.TrimSpace(req.BindingID) != "" {
-			binding, err := s.deps.Store.Binding(ctx, tx, strings.TrimSpace(req.BindingID))
+			binding, err := s.liveBinding(ctx, tx, strings.TrimSpace(req.BindingID))
 			if err != nil {
 				return result{}, err
 			}
@@ -825,7 +825,7 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 				"分工修订已变化，请重新读取后重试").
 				with("current_revision", assignment.Revision).with("provided_revision", *in.ifMatch)
 		}
-		task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
+		task, err := s.liveTask(ctx, tx, assignment.TaskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -834,7 +834,7 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 		}
 		updated := *assignment
 		if strings.TrimSpace(req.BotID) != "" {
-			bot, err := s.deps.Store.Bot(ctx, tx, strings.TrimSpace(req.BotID))
+			bot, err := s.liveBot(ctx, tx, strings.TrimSpace(req.BotID))
 			if err != nil {
 				return result{}, err
 			}
@@ -845,7 +845,7 @@ func (s *Server) handleUpdateAssignment(w http.ResponseWriter, r *http.Request) 
 			updated.BotID = bot.ID
 		}
 		if strings.TrimSpace(req.BindingID) != "" {
-			binding, err := s.deps.Store.Binding(ctx, tx, strings.TrimSpace(req.BindingID))
+			binding, err := s.liveBinding(ctx, tx, strings.TrimSpace(req.BindingID))
 			if err != nil {
 				return result{}, err
 			}
@@ -1150,11 +1150,11 @@ func (s *Server) handleCreateDelivery(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return result{}, err
 		}
-		repo, err := s.repositoryInProject(ctx, tx, assignment.ProjectID, req.RepoID)
+		repo, err := s.liveRepository(ctx, tx, assignment.ProjectID, req.RepoID)
 		if err != nil {
 			return result{}, err
 		}
-		task, err := s.deps.Store.Task(ctx, tx, assignment.TaskID)
+		task, err := s.liveTask(ctx, tx, assignment.TaskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -1256,7 +1256,7 @@ func (s *Server) handleDeliveryReview(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return result{}, err
 		}
-		task, err := s.deps.Store.Task(ctx, tx, delivery.TaskID)
+		task, err := s.liveTask(ctx, tx, delivery.TaskID)
 		if err != nil {
 			return result{}, err
 		}
@@ -1386,7 +1386,7 @@ func (s *Server) handleAvailabilityCheck(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return result{}, err
 		}
-		if _, err := s.deps.Store.Node(ctx, tx, req.TargetNodeID); err != nil {
+		if _, err := s.liveNode(ctx, tx, req.TargetNodeID); err != nil {
 			return result{}, err
 		}
 		now := s.nowMS()

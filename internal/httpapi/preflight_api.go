@@ -107,6 +107,9 @@ func (s *Server) handleCreatePreflight(w http.ResponseWriter, r *http.Request) {
 				with("current_revision", assignment.Revision).with("provided_revision", *in.ifMatch)
 		}
 
+		if _, err := s.liveTask(ctx, tx, assignment.TaskID); err != nil {
+			return result{}, err
+		}
 		asm, apiErr := s.assemble(ctx, tx, assignment, assembleOptions{
 			baseline: req.Baseline, botVersionID: req.BotVersionID,
 		})

@@ -568,6 +568,9 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
+			if _, err := s.liveTask(ctx, tx, taskID); err != nil {
+				return result{}, err
+			}
 			res, err := svc.CancelTaskIn(ctx, tx, dispatch.CancelInput{
 				ActorID: sc.actorID, TaskID: taskID, Reason: req.Reason,
 				ExpectRevision: in.ifMatch,

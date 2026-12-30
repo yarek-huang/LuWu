@@ -435,7 +435,7 @@ func (s *Server) handleNodeProvision(w http.ResponseWriter, r *http.Request) {
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			node, err := s.deps.Store.Node(ctx, tx, nodeID)
+			node, err := s.liveNode(ctx, tx, nodeID)
 			if err != nil {
 				return result{}, err
 			}
@@ -575,15 +575,15 @@ func (s *Server) handleProjectDistribution(w http.ResponseWriter, r *http.Reques
 			if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 				return result{}, apiErr
 			}
-			project, err := s.deps.Store.Project(ctx, tx, projectID)
+			project, err := s.liveProject(ctx, tx, projectID)
 			if err != nil {
 				return result{}, err
 			}
-			node, err := s.deps.Store.Node(ctx, tx, req.NodeID)
+			node, err := s.liveNode(ctx, tx, req.NodeID)
 			if err != nil {
 				return result{}, err
 			}
-			repo, err := s.repositoryInProject(ctx, tx, projectID, req.RepoID)
+			repo, err := s.liveRepository(ctx, tx, projectID, req.RepoID)
 			if err != nil {
 				return result{}, err
 			}
@@ -829,7 +829,7 @@ func (s *Server) handleRetryProvisionJob(w http.ResponseWriter, r *http.Request)
 					"作业结果未知，不能直接重试：先到节点上核对实际结果，再显式取消这条记录以解除节点锁").
 					with("job_id", original.ID).with("state", original.State)
 			}
-			node, err := s.deps.Store.Node(ctx, tx, original.NodeID)
+			node, err := s.liveNode(ctx, tx, original.NodeID)
 			if err != nil {
 				return result{}, err
 			}
@@ -1049,11 +1049,11 @@ func (s *Server) recheckDistribution(ctx context.Context, tx *sql.Tx,
 		return newError(http.StatusConflict, CodeProvisionConflict,
 			"这条分发记录缺少项目或仓库，无法重试").with("job_id", original.ID)
 	}
-	project, err := s.deps.Store.Project(ctx, tx, *original.ProjectID)
+	project, err := s.liveProject(ctx, tx, *original.ProjectID)
 	if err != nil {
-		return storeError(err)
+		return asAPIError(err)
 	}
-	if _, err := s.repositoryInProject(ctx, tx, project.ID, *original.RepoID); err != nil {
+	if _, err := s.liveRepository(ctx, tx, project.ID, *original.RepoID); err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) {
 			return apiErr

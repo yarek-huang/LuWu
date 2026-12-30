@@ -254,7 +254,7 @@ func (s *Server) handleRenameProject(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		project, err := s.deps.Store.Project(ctx, tx, projectID)
+		project, err := s.liveProject(ctx, tx, projectID)
 		if err != nil {
 			return result{}, err
 		}
@@ -326,7 +326,7 @@ func (s *Server) handleCreateRepository(w http.ResponseWriter, r *http.Request) 
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		if _, err := s.deps.Store.Project(ctx, tx, projectID); err != nil {
+		if _, err := s.liveProject(ctx, tx, projectID); err != nil {
 			return result{}, err
 		}
 		now := s.nowMS()

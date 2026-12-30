@@ -382,7 +382,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		node, err := s.deps.Store.Node(ctx, tx, nodeID)
+		node, err := s.liveNode(ctx, tx, nodeID)
 		if err != nil {
 			return result{}, err
 		}
@@ -460,7 +460,7 @@ func (s *Server) handleAddNodeEndpoint(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		node, err := s.deps.Store.Node(ctx, tx, nodeID)
+		node, err := s.liveNode(ctx, tx, nodeID)
 		if err != nil {
 			return result{}, err
 		}
@@ -572,9 +572,9 @@ func (s *Server) handleNodeCheck(w http.ResponseWriter, r *http.Request) {
 	// harmless — the stored result is what the replay returns.
 	var probe nodeprobe.Observation
 	if mode == "probe" {
-		node, err := s.deps.Store.Node(r.Context(), s.deps.Store.Read(), nodeID)
+		node, err := s.liveNode(r.Context(), s.deps.Store.Read(), nodeID)
 		if err != nil {
-			writeError(w, r, storeError(err))
+			writeError(w, r, asAPIError(err))
 			return
 		}
 		endpoint, apiErr := s.resolveCheckEndpoint(r.Context(), s.deps.Store.Read(),
@@ -603,7 +603,7 @@ func (s *Server) handleNodeCheck(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
 			return result{}, apiErr
 		}
-		node, err := s.deps.Store.Node(ctx, tx, nodeID)
+		node, err := s.liveNode(ctx, tx, nodeID)
 		if err != nil {
 			return result{}, err
 		}
