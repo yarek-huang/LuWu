@@ -112,9 +112,10 @@ func packageObjectID(name, arch string) string {
 //     empty body, a size over MaxPackageBytes or a digest that differs aborts
 //     the fetch and removes the temporary file — the package already on disk
 //     is left exactly as it was;
-//   - only after the digest matches are .version, .sha256 written, the file
-//     renamed into place and .source.json recorded; the staged package is read
-//     back to confirm it is usable;
+//   - only after the digest matches is the file renamed into place, then
+//     .version, .sha256 and .source.json are written (the package first, so a
+//     failed rename never leaves new sidecars beside an old package); the
+//     staged package is read back to confirm it is usable;
 //   - the fetch is recorded in one short write transaction: an audit row
 //     (AuditPackageFetch) and a business event (EventPackageFetched), neither
 //     carrying a credential — the audit names the source host only.
@@ -163,7 +164,7 @@ func (s *Service) FetchPackage(ctx context.Context, actorID string, req PackageF
 	}
 
 	fetchedAt := s.nowMS()
-	if err := s.downloadPackage(ctx, pkgDir, name, version, digest, sourceURL, fetchedAt); err != nil {
+	if err := s.downloadPackage(ctx, pkgDir, name, arch, version, digest, sourceURL, fetchedAt); err != nil {
 		return PackageFetchResult{}, err
 	}
 
@@ -371,7 +372,7 @@ func guardPackageRedirect(next func(*http.Request, []*http.Request) error) func(
 // in a temporary file in the same directory and are renamed over <name> only
 // after the digest matches: every failure path removes the temporary file and
 // leaves the package already staged untouched.
-func (s *Service) downloadPackage(ctx context.Context, pkgDir, name, version, digest, sourceURL string, fetchedAt int64) error {
+func (s *Service) downloadPackage(ctx context.Context, pkgDir, name, arch, version, digest, sourceURL string, fetchedAt int64) error {
 	maxBytes := s.maxPackageBytes()
 	reqCtx, cancel := context.WithTimeout(ctx, packageFetchTimeout)
 	defer cancel()
@@ -419,7 +420,11 @@ func (s *Service) downloadPackage(ctx context.Context, pkgDir, name, version, di
 	}
 	got := hex.EncodeToString(sum.Sum(nil))
 	if got != digest {
-		return fetchUpstream("下载内容的 SHA-256 与请求不一致（期望 %s，实际 %s）", digest, got)
+		// 实际哈希只记服务端日志，不回显给调用方：远端响应体的哈希不是调用方
+		// 需要的信息，也不该出现在对外错误文案里。
+		s.log.Warn("managed_package_digest_mismatch",
+			"name", name, "arch", arch, "expected", digest, "actual", got)
+		return fetchUpstream("下载内容的 SHA-256 与请求的固定摘要不一致（期望 %s）", digest)
 	}
 	if err := tmp.Chmod(0o644); err != nil {
 		return fetchLocal("设置受管包权限失败：%v", err)
@@ -428,16 +433,19 @@ func (s *Service) downloadPackage(ctx context.Context, pkgDir, name, version, di
 		return fetchLocal("写入受管包临时文件失败：%v", err)
 	}
 
+	// 先把包文件本身原子换到最终位置，再写 sidecar：如果 Rename 失败，目录里
+	// 原有的旧版包及其 .version/.sha256/.source.json 仍完整有效，不会被先写的
+	// 新 sidecar 破坏。
+	if err := os.Rename(tmpPath, filepath.Join(pkgDir, name)); err != nil {
+		return fetchLocal("把下载的受管包放到 %s 失败：%v", name, err)
+	}
+	committed = true
 	if err := writeFileAtomic(pkgDir, name+".version", []byte(version+"\n"), 0o644); err != nil {
 		return fetchLocal("写入 .version 失败：%v", err)
 	}
 	if err := writeFileAtomic(pkgDir, name+".sha256", []byte(digest+"  "+name+"\n"), 0o644); err != nil {
 		return fetchLocal("写入 .sha256 失败：%v", err)
 	}
-	if err := os.Rename(tmpPath, filepath.Join(pkgDir, name)); err != nil {
-		return fetchLocal("把下载的受管包放到 %s 失败：%v", name, err)
-	}
-	committed = true
 
 	raw, err := json.Marshal(packageSource{
 		Source:    PackageSourceRemote,

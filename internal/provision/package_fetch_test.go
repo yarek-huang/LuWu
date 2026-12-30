@@ -489,11 +489,19 @@ func TestFetchPackageFailureLeavesExistingPackageIntact(t *testing.T) {
 		body := []byte("what the server actually sent\n")
 		srv, hits := countingServer(t, body)
 		svc := fetchService(t, f, srv.Client())
+		expected := packageDigest([]byte("what the request expected\n"))
 		_, err := svc.FetchPackage(ctx, fxActorID, PackageFetchRequest{
 			Name: PackageCodex, Arch: "amd64", Version: "9.9.9", URL: srv.URL + "/codex",
-			SHA256: packageDigest([]byte("what the request expected\n")),
+			SHA256: expected,
 		})
-		fetchErr(t, err, http.StatusBadGateway, "")
+		fe := fetchErr(t, err, http.StatusBadGateway, "")
+		// 对外错误只写期望摘要，不把远端响应体算出的实际哈希回显给调用方。
+		if !strings.Contains(fe.Error(), expected) {
+			t.Fatalf("错误文案应写明期望摘要 %s: %v", expected, fe)
+		}
+		if actual := packageDigest(body); strings.Contains(fe.Error(), actual) {
+			t.Fatalf("错误文案不应回显实际摘要 %s: %v", actual, fe)
+		}
 		if hits.Load() != 1 {
 			t.Fatalf("服务器被请求了 %d 次", hits.Load())
 		}

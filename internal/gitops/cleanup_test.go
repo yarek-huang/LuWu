@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +13,28 @@ import (
 
 	"github.com/yarek-huang/LuWu/internal/gitops"
 )
+
+// newFixtureAtRoot 在指定根目录里建夹具：用于构造“允许根本身路径里带 .luwu”
+// 这类布局（newFixture 的根固定是 t.TempDir()，做不出这种祖先）。
+func newFixtureAtRoot(t *testing.T, root string) *fixture {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git is not available on this machine: %v", err)
+	}
+	repo := filepath.Join(root, "backend")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	f := &fixture{t: t, root: root, repo: repo, ctx: context.Background(), run: gitops.Executor{}}
+	f.git("init", "--initial-branch=main")
+	f.git("config", "user.email", "test@example.invalid")
+	f.git("config", "user.name", "LuWu Test")
+	f.write("README.md", "一次性仓库\n")
+	f.git("add", "README.md")
+	f.git("commit", "-m", "初始提交")
+	f.head = strings.TrimSpace(f.git("rev-parse", "HEAD"))
+	return f
+}
 
 // prepareCleanupWorktree 在允许根的 .luwu 工作树容器里建一棵尝试工作树，
 // 返回它的路径与准备结论。
@@ -318,6 +341,77 @@ func TestCleanupWorktreeRefusesAPathOutsideTheAllowedRootOrOverlapping(t *testin
 	}
 	if code := gitops.ProblemCode(err); code != "overlaps-repository" {
 		t.Fatalf("原因码 = %q，期望 overlaps-repository", code)
+	}
+}
+
+// TestCleanupWorktreeRequiresContainerUnderTheRoot：.luwu 必须是相对于允许根的
+// 容器子目录——允许根自己的祖先碰巧叫 .luwu 不算数，.luwu 容器目录本身也不许删。
+func TestCleanupWorktreeRequiresContainerUnderTheRoot(t *testing.T) {
+	base := t.TempDir()
+	// 允许根的祖先路径里带一个 .luwu：旧判据（整条绝对路径含 .luwu）会误放行。
+	root := filepath.Join(base, gitops.WorktreeContainer, "allowed")
+	f := newFixtureAtRoot(t, root)
+	worktree, prepared := f.prepareCleanupWorktree("run-1", "task/t1/a1/run-1")
+
+	plain := filepath.Join(f.root, "plain")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(plain, "keep.txt"), []byte("留着\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	container := filepath.Join(f.root, gitops.WorktreeContainer)
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"根祖先带 .luwu 但不在根下 .luwu 容器里", plain},
+		{".luwu 容器目录本身", container},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := f.cleanupReq(worktree, prepared)
+			req.WorktreePath = tc.path
+			_, evidence, err := gitops.CleanupWorktree(f.ctx, f.run, req)
+			if !errors.Is(err, gitops.ErrPathRefused) {
+				t.Fatalf("err = %v，期望 ErrPathRefused (evidence=%v)", err, evidence)
+			}
+			if code := gitops.ProblemCode(err); code != "not-in-worktree-container" {
+				t.Fatalf("原因码 = %q，期望 not-in-worktree-container", code)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(plain, "keep.txt")); err != nil {
+		t.Fatalf("普通目录被删了: %v", err)
+	}
+	if _, err := os.Stat(worktree); err != nil {
+		t.Fatalf("被拒绝的请求删掉了容器里的工作树: %v", err)
+	}
+	if _, err := os.Stat(container); err != nil {
+		t.Fatalf(".luwu 容器目录被删了: %v", err)
+	}
+}
+
+// TestCleanupWorktreeRefusesADetachedHead：detached HEAD 读不出分支名，无法证明
+// 它站在请求的分支上，与核验一样以 ErrVerificationFailed 拒绝，现场保留。
+func TestCleanupWorktreeRefusesADetachedHead(t *testing.T) {
+	f := newFixture(t)
+	worktree, prepared := f.prepareCleanupWorktree("run-1", "task/t1/a1/run-1")
+	f.gitIn(worktree, "checkout", "--detach", "HEAD")
+
+	_, evidence, err := gitops.CleanupWorktree(f.ctx, f.run, f.cleanupReq(worktree, prepared))
+	if !errors.Is(err, gitops.ErrVerificationFailed) {
+		t.Fatalf("err = %v，期望 ErrVerificationFailed (evidence=%v)", err, evidence)
+	}
+	if !strings.Contains(strings.Join(evidence, ";"), "worktree_branch_unresolved=true") {
+		t.Fatalf("证据里没有记下分支读不出: %v", evidence)
+	}
+	if _, serr := os.Stat(worktree); serr != nil {
+		t.Fatalf("detached HEAD 的现场被删了: %v", serr)
+	}
+	if !f.branchExists("task/t1/a1/run-1") {
+		t.Fatal("detached HEAD 的分支被删了")
 	}
 }
 

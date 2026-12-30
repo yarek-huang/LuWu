@@ -82,6 +82,10 @@ type runWorktreeView struct {
 	State         string `json:"state"`
 	HeadOID       string `json:"head_oid,omitempty"`
 	Detail        string `json:"detail,omitempty"`
+	// CleanedAt / Cleaned 说明这棵树已经被安全清理过（#94/#101）：清理完成后
+	// 工作树事实不再随目录存在，界面据此收起「清理工作树」入口。
+	CleanedAt *int64 `json:"cleaned_at,omitempty"`
+	Cleaned   bool   `json:"cleaned,omitempty"`
 }
 
 type runLaunchView struct {
@@ -704,6 +708,10 @@ func (s *Server) runViewOf(ctx context.Context, q sqlite.Querier, run sqlite.Run
 		if worktree.HeadOID != nil {
 			w.HeadOID = *worktree.HeadOID
 		}
+		if worktree.CleanedAt != nil {
+			w.CleanedAt = worktree.CleanedAt
+			w.Cleaned = true
+		}
 		view.Worktree = &w
 	}
 	if intent, err := s.deps.Store.LaunchIntentForRun(ctx, q, run.ID); err == nil {
@@ -930,8 +938,14 @@ func (s *Server) handleDeliverInstruction(w http.ResponseWriter, r *http.Request
 		writeError(w, r, apiErr)
 		return
 	}
-	if _, err := s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID); err != nil {
+	run, err := s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID)
+	if err != nil {
 		writeError(w, r, storeError(err))
+		return
+	}
+	// 归档任务（或归档父项目下的任务）不再接受写动作（#88/#89）。
+	if _, err := s.liveTask(r.Context(), s.deps.Store.Read(), run.TaskID); err != nil {
+		writeError(w, r, asAPIError(err))
 		return
 	}
 
@@ -941,7 +955,7 @@ func (s *Server) handleDeliverInstruction(w http.ResponseWriter, r *http.Request
 		writeError(w, r, dispatchError(err))
 		return
 	}
-	run, err := s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID)
+	run, err = s.deps.Store.Run(r.Context(), s.deps.Store.Read(), runID)
 	if err != nil {
 		writeError(w, r, storeError(err))
 		return

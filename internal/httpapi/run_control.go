@@ -56,6 +56,9 @@ type stopRunView struct {
 	Released       bool   `json:"released"`
 	ReleaseProofID string `json:"release_proof_id,omitempty"`
 	Detail         string `json:"detail,omitempty"`
+	// AlreadyEnded 为真表示这次停止请求前执行就已经结束：没有写新的停止意图，
+	// 也没有任何待确认的动作（避免界面把它说成「仍占用分工」）。
+	AlreadyEnded bool `json:"already_ended,omitempty"`
 }
 
 // handleStopRun 请求停止一次执行（terminate 终止进程，interrupt 只中断输入）。
@@ -104,6 +107,10 @@ func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
 		if apiErr := s.writableNow(r.Context()); apiErr != nil {
 			return 0, "", apiErr
 		}
+		// 归档任务（或归档父项目下的任务）不再接受写动作（#88/#89）。
+		if _, err := s.liveTask(r.Context(), s.deps.Store.Read(), run.TaskID); err != nil {
+			return 0, "", asAPIError(err)
+		}
 		return *ifMatch, key, nil
 	}
 	ifMatch, key, apiErr := prechecks()
@@ -136,6 +143,7 @@ func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
 				RunID: out.RunID, StopIntentID: out.StopIntentID, Action: out.Action,
 				State: out.State, Released: out.Released,
 				ReleaseProofID: out.ReleaseProofID, Detail: out.Detail,
+				AlreadyEnded: out.AlreadyEnded,
 			}
 			if view.RunID == "" {
 				view.RunID = runID
@@ -361,6 +369,11 @@ func (s *Server) handleCleanupWorktree(w http.ResponseWriter, r *http.Request) {
 	}
 	if apiErr := s.writableNow(r.Context()); apiErr != nil {
 		writeError(w, r, apiErr)
+		return
+	}
+	// 归档任务（或归档父项目下的任务）不再接受写动作（#88/#89）。
+	if _, err := s.liveTask(r.Context(), s.deps.Store.Read(), run.TaskID); err != nil {
+		writeError(w, r, asAPIError(err))
 		return
 	}
 

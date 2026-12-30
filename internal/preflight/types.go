@@ -25,17 +25,17 @@ const (
 // Blocker codes. Each one names a specific reason the assignment cannot go
 // ahead; an unmet condition blocks only the assignment it belongs to.
 const (
-	BlockerTaskNotStartable    = "TASK_NOT_STARTABLE"
-	BlockerTaskNoAcceptance    = "TASK_HAS_NO_REQUIRED_ACCEPTANCE_ITEM"
-	BlockerBotDisabled         = "BOT_DISABLED"
-	BlockerBotArchived         = "BOT_ARCHIVED"
-	BlockerBotNoVersion        = "BOT_HAS_NO_VERSION"
-	BlockerToolNotAllowed      = "TOOL_NOT_ALLOWED_FOR_BOT"
-	BlockerToolUnverified      = "TOOL_UNVERIFIED"
-	BlockerToolUnavailable     = "TOOL_UNAVAILABLE"
-	BlockerBindingRequired     = "BINDING_REQUIRED"
-	BlockerBindingUnconfirmed  = "BINDING_NOT_CONFIRMED"
-	BlockerBindingOutOfBounds  = "BINDING_PATH_OUT_OF_BOUNDS"
+	BlockerTaskNotStartable   = "TASK_NOT_STARTABLE"
+	BlockerTaskNoAcceptance   = "TASK_HAS_NO_REQUIRED_ACCEPTANCE_ITEM"
+	BlockerBotDisabled        = "BOT_DISABLED"
+	BlockerBotArchived        = "BOT_ARCHIVED"
+	BlockerBotNoVersion       = "BOT_HAS_NO_VERSION"
+	BlockerToolNotAllowed     = "TOOL_NOT_ALLOWED_FOR_BOT"
+	BlockerToolUnverified     = "TOOL_UNVERIFIED"
+	BlockerToolUnavailable    = "TOOL_UNAVAILABLE"
+	BlockerBindingRequired    = "BINDING_REQUIRED"
+	BlockerBindingUnconfirmed = "BINDING_NOT_CONFIRMED"
+	BlockerBindingOutOfBounds = "BINDING_PATH_OUT_OF_BOUNDS"
 	// BlockerNodeArchived, BlockerBindingArchived and BlockerMaterialArchived
 	// are the archived objects of #88: an archived object is a deleted object,
 	// so it is never an input a new distribution is derived from, even when

@@ -306,6 +306,122 @@ describe("#98 RunFacts：运行现场与运行控制", () => {
     expect(stopActionLabel("terminate")).toContain("强制终止进程");
     expect(stopActionLabel("interrupt")).toContain("Ctrl+C");
   });
+
+  it("已清理的工作树显示「已清理」，且不再出现清理工作树按钮（刷新页面后同样成立）", () => {
+    const client = runFactsClient();
+    render(
+      <RunFacts
+        client={client}
+        run={runOf({
+          active: false,
+          worktree: {
+            branch: "luwu/task-1",
+            canonical_path: "/srv/luwu/worktrees/run-1",
+            state: "prepared",
+            cleaned: true,
+            cleaned_at: 1_700_000_000_000,
+          },
+        })}
+      />,
+    );
+    const status = screen.getByLabelText("运行状态");
+    expect(within(status).getByText(/已清理/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "清理工作树" })).toBeNull();
+  });
+
+  it("停止回执 already_ended=true 时显示执行此前已结束，不再提示仍占用分工", async () => {
+    const client = runFactsClient({
+      stopRun: vi.fn(async () => ({
+        run_id: "run-1",
+        stop_intent_id: "",
+        action: "terminate",
+        state: "confirmed",
+        released: false,
+        already_ended: true,
+        detail: "执行此前已结束",
+      })),
+    });
+    render(<RunFacts client={client} run={runOf()} />);
+    const status = screen.getByLabelText("运行状态");
+    fireEvent.click(within(status).getByRole("button", { name: "停止运行" }));
+    fireEvent.change(within(status).getByLabelText("停止原因"), { target: { value: "再停一次" } });
+    fireEvent.click(within(status).getByRole("button", { name: "确认停止" }));
+
+    const result = await screen.findByLabelText("停止结果");
+    expect(within(result).getAllByText(/执行此前已结束（无需再停止）/).length).toBeGreaterThan(0);
+    expect(within(result).queryByText(/尚未确认停止，仍占用分工/)).toBeNull();
+  });
+
+  it("刷新工作树读到已清理时合并 cleaned/cleaned_at 并收起清理入口", async () => {
+    const client = runFactsClient({
+      inspectRunWorktree: vi.fn(async () => ({
+        run_id: "run-1",
+        worktree: {
+          canonical_path: "/srv/luwu/worktrees/run-1",
+          branch: "luwu/task-1",
+          dirty: false,
+          entries: [],
+          checked: false,
+          observed_at: 1_700_000_000_000,
+          state: "prepared",
+          cleaned: true,
+          cleaned_at: 1_700_000_000_000,
+        },
+      })),
+    });
+    const onRunChange = vi.fn();
+    render(<RunFacts client={client} run={runOf({ active: false })} onRunChange={onRunChange} />);
+    expect(screen.getByRole("button", { name: "清理工作树" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作树" }));
+    await waitFor(() => expect(onRunChange).toHaveBeenCalled());
+    const merged = onRunChange.mock.calls[0]?.[0] as RunView;
+    expect(merged.worktree?.cleaned).toBe(true);
+    expect(merged.worktree?.cleaned_at).toBe(1_700_000_000_000);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "清理工作树" })).toBeNull());
+  });
+
+  it("刷新工作树在途时 run 被并发刷新：回来后合并的是最新 run，不被旧快照覆盖", async () => {
+    let resolveInspect: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      resolveInspect = resolve;
+    });
+    const client = runFactsClient({
+      inspectRunWorktree: vi.fn(() => pending),
+    });
+    const onRunChange = vi.fn();
+    const { rerender } = render(
+      <RunFacts client={client} run={runOf({ revision: 7 })} onRunChange={onRunChange} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作树" }));
+
+    // 在途期间外层把 run 刷新到了更新的修订。
+    rerender(<RunFacts client={client} run={runOf({ revision: 12, phase: "ended" })} onRunChange={onRunChange} />);
+
+    await act(async () => {
+      resolveInspect({
+        run_id: "run-1",
+        worktree: {
+          canonical_path: "/srv/luwu/worktrees/run-1",
+          branch: "luwu/task-1",
+          head_oid: OID_A,
+          head_algorithm: "sha1",
+          dirty: false,
+          entries: [],
+          checked: true,
+          observed_at: 1_700_000_000_000,
+          state: "ready",
+        },
+      });
+      await pending;
+    });
+
+    await waitFor(() => expect(onRunChange).toHaveBeenCalled());
+    const merged = onRunChange.mock.calls[0]?.[0] as RunView;
+    expect(merged.revision).toBe(12);
+    expect(merged.phase).toBe("ended");
+    expect(merged.worktree?.head_oid).toBe(OID_A);
+  });
 });
 
 // ----------------------------------------------- AssignmentPanel：带入交付

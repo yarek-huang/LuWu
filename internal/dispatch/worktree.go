@@ -90,10 +90,20 @@ func (s *Service) InspectWorktree(ctx context.Context, runID string) (WorktreeIn
 	}
 	if status.Checked {
 		// 只有读成了才写回：一份没读成的状态不是干净，也不是“HEAD 变了”。
-		if werr := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			return s.deps.Store.SetWorktreeHeads(ctx, tx, worktree.ID, headAlgorithm, headOID, checkedAt, checkedAt)
-		}); werr != nil {
-			return out, werr
+		// 恢复只读副本（ModeRecovery）绝不写库：先读安装模式，只有活跃安装
+		// 才写回头；只读副本上保持原 head_checked_at（没有就 0）。
+		inst, ierr := s.deps.Store.Installation(ctx, s.deps.Store.Read())
+		if ierr == nil && inst.Mode == sqlite.ModeActive {
+			if werr := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				return s.deps.Store.SetWorktreeHeads(ctx, tx, worktree.ID, headAlgorithm, headOID, checkedAt, checkedAt)
+			}); werr != nil {
+				return out, werr
+			}
+		} else {
+			checkedAt = 0
+			if worktree.HeadCheckedAt != nil {
+				checkedAt = *worktree.HeadCheckedAt
+			}
 		}
 	}
 

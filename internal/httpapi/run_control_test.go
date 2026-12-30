@@ -10,6 +10,7 @@ package httpapi_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1099,8 +1100,7 @@ func TestRunControlEndpointsOnAReadOnlyRecoveryCopy(t *testing.T) {
 	_, restoredDir := f.h.backupAndRestore(t)
 
 	ro := newHarnessAt(t, restoredDir, nil)
-	// 恢复副本的时钟要晚于备份里记录的时间：一次只读观测写回 worktree 的
-	// checked_at 不能早于 worktree 的 created_at。
+	// 恢复副本的时钟晚于备份里记录的时间，便于看出任何写库都会留下新的时间戳。
 	ro.clock.Advance(time.Hour)
 	blobs, err := blob.New(restoredDir)
 	if err != nil {
@@ -1121,11 +1121,36 @@ func TestRunControlEndpointsOnAReadOnlyRecoveryCopy(t *testing.T) {
 	run := runResp.data()["run"].(map[string]any)
 	rev := fmt.Sprintf(`"%d"`, int64(run["revision"].(float64)))
 
-	// 检查是只读观测：恢复只读下允许。
+	// 检查是只读观测：恢复只读下允许，且必须零写库——检查前后 worktrees 的
+	// head_checked_at 原样不变（恢复副本上它是恢复前的旧值，这里是空）。
+	readCheckedAt := func() sql.NullInt64 {
+		t.Helper()
+		var v sql.NullInt64
+		if err := ro.ctrl.Store().Read().QueryRow(
+			`SELECT head_checked_at FROM worktrees WHERE run_id = ?`, runID).Scan(&v); err != nil {
+			t.Fatalf("read head_checked_at: %v", err)
+		}
+		return v
+	}
+	beforeCheckedAt := readCheckedAt()
 	inspect := ro.do(http.MethodPost, "/api/v1/runs/"+runID+"/worktree-inspect",
 		map[string]any{}, ro.writeHeaders(csrf, "ro-inspect-1"))
 	if inspect.status != http.StatusOK {
 		t.Fatalf("inspect on a recovery copy: status=%d body=%s", inspect.status, inspect.body)
+	}
+	wt, ok := inspect.data()["worktree"].(map[string]any)
+	if !ok {
+		t.Fatalf("inspect on a recovery copy returned no worktree: %s", inspect.body)
+	}
+	if checked, _ := wt["checked"].(bool); !checked {
+		t.Fatalf("inspect on a recovery copy did not observe the worktree: %s", inspect.body)
+	}
+	if fmt.Sprint(wt["head_oid"]) == "" || fmt.Sprint(wt["canonical_path"]) == "" {
+		t.Fatalf("inspect on a recovery copy lost the observed facts: %s", inspect.body)
+	}
+	if after := readCheckedAt(); after != beforeCheckedAt {
+		t.Fatalf("inspect on a recovery copy wrote to the database: head_checked_at %v -> %v",
+			beforeCheckedAt, after)
 	}
 
 	stopHeaders := ro.writeHeaders(csrf, "ro-stop-1")
@@ -1154,5 +1179,82 @@ func TestRunControlEndpointsOnAReadOnlyRecoveryCopy(t *testing.T) {
 	// 执行仍然 active：恢复副本上没有任何停止动作发生。
 	if run := ro.do(http.MethodGet, "/api/v1/runs/"+runID, nil, nil).data()["run"].(map[string]any); run["active"] != true {
 		t.Fatalf("a refused stop changed the restored run: %v", run)
+	}
+}
+
+// TestRunControlWriteEndpointsRefuseArchivedTaskAndProject：归档任务（或归档父项目
+// 下的任务）不再接受运行控制的写动作——停止、清理工作树、首条指令投递一律 409
+// CONFLICT 并点名归档对象；只读的工作树检查仍可读（200）。
+func TestRunControlWriteEndpointsRefuseArchivedTaskAndProject(t *testing.T) {
+	cases := []struct {
+		name     string
+		archive  func(t *testing.T, f *dispatchFixture)
+		wantText string
+	}{
+		{"任务已归档", func(t *testing.T, f *dispatchFixture) {
+			taskURL := "/api/v1/tasks/" + f.taskID
+			archived := f.h.lifeWrite(f.csrf, http.MethodPost, taskURL+"/archive", map[string]any{},
+				revisionOf(t, f.h, taskURL))
+			if archived.status != http.StatusOK {
+				t.Fatalf("archive task: status=%d body=%s", archived.status, archived.body)
+			}
+		}, "任务已归档"},
+		{"父项目已归档", func(t *testing.T, f *dispatchFixture) {
+			archiveProjectForTest(t, f.h, f.csrf, f.projectID, "run control")
+		}, "项目已归档"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDispatchFixture(t)
+			runID := f.startRun("arch-control-" + uuidKey())
+			// 任务与项目只有在没有活动执行时才允许归档：先把执行停住。
+			stopped := f.stopRun(runID, "arch-control-stop-"+uuidKey(), f.runRevision(runID),
+				"terminate", "归档前先停住")
+			if stopped.status != http.StatusAccepted {
+				t.Fatalf("stop before archive: status=%d body=%s", stopped.status, stopped.body)
+			}
+			if run := f.getRun(runID); run["active"] != false {
+				t.Fatalf("run is still active after terminate: %v", run)
+			}
+			tc.archive(t, f)
+
+			stop := f.stopRun(runID, "arch-control-stop2-"+uuidKey(), f.runRevision(runID),
+				"terminate", "归档后再停")
+			if stop.status != http.StatusConflict || stop.errorCode() != httpapi.CodeConflict {
+				t.Fatalf("stop on an archived task: status=%d body=%s", stop.status, stop.body)
+			}
+			if !strings.Contains(string(stop.body), tc.wantText) {
+				t.Fatalf("stop refusal does not name the archived object: %s", stop.body)
+			}
+
+			clean := f.cleanupWorktree(runID, "arch-control-clean-"+uuidKey(), f.runRevision(runID), "归档后清理")
+			if clean.status != http.StatusConflict || clean.errorCode() != httpapi.CodeConflict {
+				t.Fatalf("cleanup on an archived task: status=%d body=%s", clean.status, clean.body)
+			}
+			if !strings.Contains(string(clean.body), tc.wantText) {
+				t.Fatalf("cleanup refusal does not name the archived object: %s", clean.body)
+			}
+
+			deliver := f.deliverInstruction(runID, "arch-control-deliver-"+uuidKey())
+			if deliver.status != http.StatusConflict || deliver.errorCode() != httpapi.CodeConflict {
+				t.Fatalf("deliver on an archived task: status=%d body=%s", deliver.status, deliver.body)
+			}
+			if !strings.Contains(string(deliver.body), tc.wantText) {
+				t.Fatalf("deliver refusal does not name the archived object: %s", deliver.body)
+			}
+
+			// 只读的检查不受归档拦截：归档任务仍可查看工作树现场。
+			inspect := f.inspectWorktree(runID, "arch-control-inspect-"+uuidKey())
+			if inspect.status != http.StatusOK {
+				t.Fatalf("inspect on an archived task: status=%d body=%s", inspect.status, inspect.body)
+			}
+			wt, ok := inspect.data()["worktree"].(map[string]any)
+			if !ok {
+				t.Fatalf("inspect on an archived task returned no worktree: %s", inspect.body)
+			}
+			if checked, _ := wt["checked"].(bool); !checked {
+				t.Fatalf("inspect on an archived task did not observe the worktree: %s", inspect.body)
+			}
+		})
 	}
 }

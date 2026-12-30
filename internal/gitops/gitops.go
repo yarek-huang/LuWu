@@ -704,23 +704,24 @@ func CleanupWorktree(ctx context.Context, r Runner, req CleanupRequest) (Cleanup
 		add("main_path_refused=" + problemCode(perr))
 		return result, evidence, perr
 	}
-	if main.TopLevel != "" {
-		root, rerr := resolveExisting(req.AllowedRoot)
-		if rerr != nil {
-			return result, evidence, refused("allowed-root-unresolved", "allowed root %q cannot be resolved: %v",
-				req.AllowedRoot, rerr)
-		}
-		if !withinExact(root, main.TopLevel) {
-			add("main_top_level_refused=" + main.TopLevel)
-			return result, evidence, refused("outside-allowed-root",
-				"the repository %q is outside the allowed root", main.TopLevel)
-		}
+	root, rerr := resolveExisting(req.AllowedRoot)
+	if rerr != nil {
+		return result, evidence, refused("allowed-root-unresolved", "allowed root %q cannot be resolved: %v",
+			req.AllowedRoot, rerr)
+	}
+	if main.TopLevel != "" && !withinExact(root, main.TopLevel) {
+		add("main_top_level_refused=" + main.TopLevel)
+		return result, evidence, refused("outside-allowed-root",
+			"the repository %q is outside the allowed root", main.TopLevel)
 	}
 
 	// The worktree directory must be strictly inside the allowed root, must not
 	// overlap the main copy or the repository around it, and must live inside
-	// the worktree container: a directory without .luwu in its components is
-	// refused, so a mistaken request can never remove someone's main copy.
+	// the worktree container under that root: a directory without .luwu among
+	// its components relative to the root is refused, so a mistaken request can
+	// never remove someone's main copy, and a root whose own ancestors happen
+	// to be named .luwu does not widen the rule. The container directory itself
+	// is refused too.
 	target, err := checkDirPath(osPathView{}, PrepareRequest{
 		NodeOS: req.NodeOS, AllowedRoot: req.AllowedRoot, MainPath: req.MainPath,
 		WorktreePath: req.WorktreePath,
@@ -729,10 +730,12 @@ func CleanupWorktree(ctx context.Context, r Runner, req CleanupRequest) (Cleanup
 		add("worktree_path_refused=" + problemCode(err))
 		return result, evidence, err
 	}
-	if !hasPathComponent(target.Canonical, WorktreeContainer) {
+	rel, relErr := filepath.Rel(root, target.Canonical)
+	if relErr != nil || !hasPathComponent(rel, WorktreeContainer) ||
+		filepath.Base(target.Canonical) == WorktreeContainer {
 		add("worktree_path_refused=not-in-worktree-container")
 		return result, evidence, refused("not-in-worktree-container",
-			"%q is not inside a %s worktree directory", req.WorktreePath, WorktreeContainer)
+			"%q is not inside a %s worktree directory under the allowed root", req.WorktreePath, WorktreeContainer)
 	}
 	result.CanonicalPath = target.Canonical
 	result.Branch = req.Branch
@@ -781,12 +784,15 @@ func CleanupWorktree(ctx context.Context, r Runner, req CleanupRequest) (Cleanup
 	if err != nil {
 		return result, evidence, err
 	}
-	if branchRes.ExitCode == 0 {
-		branch := strings.TrimSpace(branchRes.Stdout)
-		if branch != "" && branch != req.Branch {
-			add("worktree_branch=" + branch)
-			return result, evidence, fmt.Errorf("%w: the worktree is on another branch", ErrVerificationFailed)
-		}
+	if branchRes.ExitCode != 0 {
+		// 读不出符号引用（例如 detached HEAD）：无法证明它站在请求的分支上，
+		// 与 VerifyWorktree 一样拒绝清理。
+		add("worktree_branch_unresolved=true")
+		return result, evidence, fmt.Errorf("%w: the worktree is not on a named branch", ErrVerificationFailed)
+	}
+	if branch := strings.TrimSpace(branchRes.Stdout); branch != req.Branch {
+		add("worktree_branch=" + branch)
+		return result, evidence, fmt.Errorf("%w: the worktree is on another branch", ErrVerificationFailed)
 	}
 
 	// Cleanliness: anything left behind — staged, unstaged or untracked — keeps
