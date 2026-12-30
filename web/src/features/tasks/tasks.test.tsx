@@ -920,6 +920,31 @@ describe("任务详情的多终端自动挂载", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
     expect(await screen.findByRole("dialog", { name: "创建分工" })).toBeTruthy();
   });
+
+  it("所属项目已归档：详情页带 include_archived 读项目，嵌在页里的工作台收起写入口（#90）", async () => {
+    const archived = { ...project, id: "proj-9", name: "旧项目", archived_at: Date.UTC(2026, 2, 2, 12, 0, 0) };
+    // 真实契约：不带 include_archived 时后端只返回未归档项目。mock 按参数返回，
+    // 一旦详情页退回 listProjects()，下面「项目已归档」的判定就会失败。
+    const listProjects = vi.fn(async (includeArchived?: boolean) => ({
+      projects: includeArchived ? [project, archived] : [project],
+      workspaceId: "ws-1",
+    }));
+    const client = makeClient({
+      listProjects,
+      getTask: vi.fn(async () => task({ project_id: "proj-9" })),
+      updateTask: vi.fn(async () => task()),
+    });
+    render(<TaskDetailPage client={client} taskId="task-1" />);
+
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    await waitFor(() => expect(listProjects).toHaveBeenCalledWith(true));
+
+    fireEvent.click(screen.getByRole("button", { name: "分工与验收" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    expect(within(panel).queryByRole("button", { name: /新建分工/ })).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "编辑任务" })).toBeNull();
+    expect(within(panel).getByText(/项目已归档：这个任务的分工与验收都是只读/)).toBeTruthy();
+  });
 });
 
 // --------------------------------------------------------------------------- #54
