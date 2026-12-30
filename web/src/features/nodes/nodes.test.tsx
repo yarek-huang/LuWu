@@ -693,7 +693,9 @@ describe("节点页生命周期操作闭环（#83）", () => {
     const client = makeClient({ restoreNode, listNodes });
     render(<NodesPage client={client} />);
     await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
-    await openFirstNode();
+    // 归档节点没有检查区（#88），不能用 openFirstNode 等「检查方式」。
+    fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "恢复节点" })).toBeTruthy());
 
     expect(screen.queryByRole("button", { name: "移除节点" })).toBeNull();
     const restore = screen.getByRole("button", { name: "恢复节点" });

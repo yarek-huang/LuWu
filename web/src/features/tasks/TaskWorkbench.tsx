@@ -317,9 +317,10 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
 
   const canCreateBot = typeof client.createBot === "function";
   const canCreateBinding = typeof client.createBinding === "function";
+  // 归档任务 = 逻辑删除（#88）：状态为 archived 或带归档时间都按已删除对待，写入口全收起。
+  const archivedTask = task.state === "archived" || task.archived_at != null;
   const canEditTask =
-    typeof client.updateTask === "function" && task.state !== "accepted" && task.state !== "archived";
-  const archivedTask = task.state === "archived";
+    typeof client.updateTask === "function" && task.state !== "accepted" && !archivedTask;
   // 归档任务：只在客户端实现了 archiveTask、任务尚未归档、且没有活跃执行时给出入口（#83）。
   const canArchiveTask =
     typeof client.archiveTask === "function" && !archivedTask && (task.active_run_count ?? 0) === 0;
@@ -418,12 +419,20 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
         <section className="section" aria-label="分工">
           <div className="panel__head">
             <h4 className="section__title">分工</h4>
-            <button type="button" className="button button--primary" onClick={openCreate}>
-              <IconPlus size={14} />
-              新建分工
-            </button>
+            {/* 归档任务 = 逻辑删除（#88）：不再给「新建分工」入口，只留既有分工的只读查看。 */}
+            {!archivedTask && (
+              <button type="button" className="button button--primary" onClick={openCreate}>
+                <IconPlus size={14} />
+                新建分工
+              </button>
+            )}
           </div>
-          {optionsReady && bots.length === 0 && (
+          {archivedTask && (
+            <p className="label section__note" role="note">
+              任务已归档：分工与验收都是只读，恢复任务后才能新建分工、派发、预检或验收。
+            </p>
+          )}
+          {!archivedTask && optionsReady && bots.length === 0 && (
             <p className="label">这个项目还没有 Bot：点「新建分工」里的「就地新建 Bot」直接建一个。</p>
           )}
 
@@ -694,47 +703,50 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
             <Alert message={archiveAction.error} />
           </ConfirmDialog>
 
-          <div className="danger-zone">
-            <h4 className="danger-zone__title">取消任务（不会释放或清理现场）</h4>
-            <p className="label section__note">
-              取消只结束「继续派发」的意图，并记下每条活跃执行的停止意图；它不会自己停掉远端进程，也不会释放或清理现场。
-            </p>
-            <form
-              className="form-row"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                if (!cancelReason.trim()) return;
-                setConfirmCancel(true);
-              }}
-            >
-              <Field
-                label="取消原因"
-                info={{
-                  summary: "记录为什么取消这个任务。",
-                  constraints: [
-                    "取消只结束继续派发的意图，并登记停止意图；不会自动停掉远端进程。",
-                    "不释放名额，也不清理现场；旧进程可能仍在运行并继续计费。",
-                  ],
-                  examples: [{ label: "不再需要", value: "需求已由另一个任务覆盖" }],
+          {/* 归档任务 = 逻辑删除（#88）：取消任务是写入口，归档后连表单一起收起。 */}
+          {!archivedTask && (
+            <div className="danger-zone">
+              <h4 className="danger-zone__title">取消任务（不会释放或清理现场）</h4>
+              <p className="label section__note">
+                取消只结束「继续派发」的意图，并记下每条活跃执行的停止意图；它不会自己停掉远端进程，也不会释放或清理现场。
+              </p>
+              <form
+                className="form-row"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (!cancelReason.trim()) return;
+                  setConfirmCancel(true);
                 }}
               >
-                <TextInput
-                  aria-label="取消原因"
-                  value={cancelReason}
-                  placeholder="例如：需求已由另一个任务覆盖"
-                  onChange={(ev) => setCancelReason(ev.target.value)}
-                />
-              </Field>
-              <button
-                type="submit"
-                className="button button--danger"
-                disabled={cancelAction.busy || !cancelReason.trim()}
-              >
-                取消任务
-              </button>
-            </form>
-            <Alert message={cancelAction.error} />
-          </div>
+                <Field
+                  label="取消原因"
+                  info={{
+                    summary: "记录为什么取消这个任务。",
+                    constraints: [
+                      "取消只结束继续派发的意图，并登记停止意图；不会自动停掉远端进程。",
+                      "不释放名额，也不清理现场；旧进程可能仍在运行并继续计费。",
+                    ],
+                    examples: [{ label: "不再需要", value: "需求已由另一个任务覆盖" }],
+                  }}
+                >
+                  <TextInput
+                    aria-label="取消原因"
+                    value={cancelReason}
+                    placeholder="例如：需求已由另一个任务覆盖"
+                    onChange={(ev) => setCancelReason(ev.target.value)}
+                  />
+                </Field>
+                <button
+                  type="submit"
+                  className="button button--danger"
+                  disabled={cancelAction.busy || !cancelReason.trim()}
+                >
+                  取消任务
+                </button>
+              </form>
+              <Alert message={cancelAction.error} />
+            </div>
+          )}
 
           <ConfirmDialog
             open={confirmCancel}

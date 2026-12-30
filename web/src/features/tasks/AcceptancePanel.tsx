@@ -318,14 +318,19 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const candidates = view?.candidates ?? [];
   const evidenceList = view?.evidence ?? [];
   const openConflicts = view?.open_conflicts ?? [];
+  // 归档任务 = 逻辑删除（#88）：验收视图只读，通过 / 打回 / 证据 / 候选版本 / 冲突裁决都收起。
   const canAssembleCandidates =
     typeof client.createCandidateSet === "function" &&
     effectiveState !== "accepted" &&
     effectiveState !== "archived";
   const canCreateEvidence =
     typeof client.createEvidence === "function" && effectiveState !== "archived";
-  const canCheckAvailability = typeof client.checkCandidateAvailability === "function";
-  const canReviewConflict = typeof client.reviewEvidenceConflict === "function";
+  const canCheckAvailability =
+    typeof client.checkCandidateAvailability === "function" && effectiveState !== "archived";
+  const canReviewConflict =
+    typeof client.reviewEvidenceConflict === "function" && effectiveState !== "archived";
+  /** canDecideAcceptance：验收通过与打回都是写入口，归档任务下不出现（#88）。 */
+  const canDecideAcceptance = effectiveState !== "archived";
   const currentRevision = view?.task_revision ?? taskRevision;
 
   // 未决冲突区的锚点：「去裁决冲突」把焦点落到冲突区的第一个可操作控件上。
@@ -661,6 +666,12 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
         </section>
       )}
 
+      {!canDecideAcceptance && (
+        <p className="label section__note" role="note">
+          任务已归档：验收视图只读，恢复任务后才能验收通过、打回或追加证据。
+        </p>
+      )}
+      {canDecideAcceptance && (
       <form
         className="form-row"
         onSubmit={(ev) => {
@@ -710,27 +721,30 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           验收通过
         </button>
       </form>
+      )}
       <div className="form-row">
-        <button
-          type="button"
-          className="button button--danger"
-          disabled={accept.busy || !reason.trim()}
-          onClick={() =>
-            void accept.run(async () => {
-              const result = await client.decideAcceptance(
-                taskId,
-                { decision: "reject", reason: reason.trim() },
-                taskRevision,
-              );
-              setDecision(`已打回，任务状态 ${taskStateLabel(result.taskState)}`);
-              setReason("");
-              await refresh();
-              await onChanged();
-            })
-          }
-        >
-          打回
-        </button>
+        {canDecideAcceptance && (
+          <button
+            type="button"
+            className="button button--danger"
+            disabled={accept.busy || !reason.trim()}
+            onClick={() =>
+              void accept.run(async () => {
+                const result = await client.decideAcceptance(
+                  taskId,
+                  { decision: "reject", reason: reason.trim() },
+                  taskRevision,
+                );
+                setDecision(`已打回，任务状态 ${taskStateLabel(result.taskState)}`);
+                setReason("");
+                await refresh();
+                await onChanged();
+              })
+            }
+          >
+            打回
+          </button>
+        )}
         <button type="button" className="button button--quiet" onClick={() => void refresh()}>
           重新读取验收视图
         </button>

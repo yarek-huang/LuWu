@@ -448,7 +448,10 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
   const revision = assignment?.revision;
   const show = (key: Step) => expanded || step === key;
   const runs: AssignmentRunSummaryView[] = Array.isArray(assignment?.runs) ? assignment?.runs ?? [] : [];
-  const canEditAssignment = typeof client.updateAssignment === "function";
+  // 归档任务 = 逻辑删除（#88）：分工的写入口（编辑 / 预检 / 派发 / 隔离 / 重试 / 交付 / 复核）全部收起，
+  // 只留只读查看与「查看就绪」「读取运行」「核对」这几条读路径。
+  const taskArchived = taskState === "archived";
+  const canEditAssignment = typeof client.updateAssignment === "function" && !taskArchived;
   // 移除分工：任务未归档、分工没有活跃运行、且客户端实现了 retireAssignment 时才给入口（#83）。
   const hasActiveRun = runs.some((item) => item.active) || run?.active === true;
   const canRetireAssignment =
@@ -566,6 +569,8 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
    */
   const blockerActions = useCallback(
     (blocker: BlockerView): BlockerAction[] => {
+      // 归档任务 = 逻辑删除（#88）：阻塞项旁的「一键修复」都是写入口，归档后一个都不给。
+      if (taskArchived) return [];
       switch (blocker.code) {
         case "NODE_IDENTITY_UNVERIFIED": {
           const nodeId = nodeIdFor(blocker);
@@ -603,7 +608,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           return [];
       }
     },
-    [assignment, bots, canEditAssignment, client, enableBot, generatePreflight, nodeIdFor, openEditAssignment, probeNode],
+    [assignment, bots, canEditAssignment, client, enableBot, generatePreflight, nodeIdFor, openEditAssignment, probeNode, taskArchived],
   );
 
   // 远端修订：编辑抽屉开着时不覆盖草稿，只在顶部亮提示；运行 / 分工事件到达且
@@ -791,6 +796,11 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             就绪预演只回答「现在预检会说什么」，不记录任何东西，也不会启动执行。预检把这一次装配的全部输入
             固定下来并给出确认凭据；它本身不派发，也不会自动开始。
           </p>
+          {taskArchived && (
+            <p className="label section__note" role="note">
+              任务已归档：分工只读，恢复任务后才能生成预检、派发、重试或登记交付。
+            </p>
+          )}
           <div className="form-row">
             <button
               type="button"
@@ -804,14 +814,16 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             >
               查看就绪
             </button>
-            <button
-              type="button"
-              className="button button--primary"
-              disabled={preflightAction.busy || revision === undefined}
-              onClick={() => void generatePreflight()}
-            >
-              生成预检
-            </button>
+            {!taskArchived && (
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={preflightAction.busy || revision === undefined}
+                onClick={() => void generatePreflight()}
+              >
+                生成预检
+              </button>
+            )}
           </div>
           <Alert message={readinessAction.error} />
           <Alert message={preflightAction.error} />
@@ -860,14 +872,16 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               {(preflight.stale || preflight.expired) && (
                 <div className="form-row" style={{ alignItems: "center" }}>
                   <span className="label">现场已变化或预检失效：重新生成一份预检后才能按最新计划派发。</span>
-                  <button
-                    type="button"
-                    className="button button--sm"
-                    disabled={preflightAction.busy || revision === undefined}
-                    onClick={() => void generatePreflight()}
-                  >
-                    重新生成预检
-                  </button>
+                  {!taskArchived && (
+                    <button
+                      type="button"
+                      className="button button--sm"
+                      disabled={preflightAction.busy || revision === undefined}
+                      onClick={() => void generatePreflight()}
+                    >
+                      重新生成预检
+                    </button>
+                  )}
                 </div>
               )}
               <Facts
@@ -896,39 +910,41 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               )}
             </div>
           )}
-          <div className="form-row">
-            <CheckField
-              label="我已核对这份计划，确认派发"
-              checked={confirmed}
-              info={{
-                summary: "确认前先核对计划里的节点、绑定、Bot 版本、基线与阻塞项；勾选才允许派发。",
-              }}
-              onChange={setConfirmed}
-            />
-            <button
-              type="button"
-              className="button button--primary"
-              disabled={dispatchAction.busy || !preflight || !confirmed || revision === undefined}
-              onClick={() => {
-                if (!preflight || revision === undefined) return;
-                void dispatchAction.run(async () => {
-                  const reserved = await client.dispatch(
-                    assignmentId,
-                    { preflight_id: preflight.preflight_id, plan_digest: preflight.plan_digest, confirmed: true },
-                    revision,
-                  );
-                  setDispatchResult(reserved);
-                  // 派发返回的 run_id 直接带进「运行与核对」，不用人抄写。
-                  setRunId(reserved.run_id);
-                  setStep(3);
-                  await refreshAssignment();
-                  await onChanged();
-                });
-              }}
-            >
-              确认派发
-            </button>
-          </div>
+          {!taskArchived && (
+            <div className="form-row">
+              <CheckField
+                label="我已核对这份计划，确认派发"
+                checked={confirmed}
+                info={{
+                  summary: "确认前先核对计划里的节点、绑定、Bot 版本、基线与阻塞项；勾选才允许派发。",
+                }}
+                onChange={setConfirmed}
+              />
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={dispatchAction.busy || !preflight || !confirmed || revision === undefined}
+                onClick={() => {
+                  if (!preflight || revision === undefined) return;
+                  void dispatchAction.run(async () => {
+                    const reserved = await client.dispatch(
+                      assignmentId,
+                      { preflight_id: preflight.preflight_id, plan_digest: preflight.plan_digest, confirmed: true },
+                      revision,
+                    );
+                    setDispatchResult(reserved);
+                    // 派发返回的 run_id 直接带进「运行与核对」，不用人抄写。
+                    setRunId(reserved.run_id);
+                    setStep(3);
+                    await refreshAssignment();
+                    await onChanged();
+                  });
+                }}
+              >
+                确认派发
+              </button>
+            </div>
+          )}
           <Alert message={dispatchAction.error} />
         </section>
       )}
@@ -1027,175 +1043,178 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </div>
           )}
 
-          {/* 高危操作独立收进底部危险区：隔离与带预检重试都会影响计费/现场。 */}
-          <div className="danger-zone" role="region" style={{ marginTop: 14 }} aria-label="异常与风险处置">
-            <h5 className="danger-zone__title">异常与风险处置（高危）</h5>
-            <p className="label section__note">
-              隔离只是收回输入权并记录处置结论：它不释放名额，也不清理现场。旧进程可能仍在远端运行并继续计费，
-              必须勾选风险确认之后才能执行。
-            </p>
-            <form
-              className="form-row"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                if (!runId.trim() || !isolateReason.trim() || !riskAcknowledged) return;
-                void isolateAction.run(async () => {
-                  const result = await client.isolateRun(runId.trim(), isolateReason.trim(), riskAcknowledged, run?.revision);
-                  setIsolation(result);
-                  setRun(await client.getRun(runId.trim()));
-                });
-              }}
-            >
-              <Field
-                label="隔离原因"
-                info={{
-                  summary: "写清为什么需要隔离这次执行（收回它的输入权）。",
-                  constraints: [
-                    "隔离只收回输入权并记录处置结论；不释放名额，也不清理现场。",
-                    "旧进程可能仍在远端运行并继续计费。",
-                  ],
-                  examples: [{ label: "状态不明", value: "进程状态不明，先隔离再核对" }],
+          {/* 高危操作独立收进底部危险区：隔离与带预检重试都会影响计费/现场。
+              归档任务 = 逻辑删除（#88）：整块高危处置在归档后都不出现。 */}
+          {!taskArchived && (
+            <div className="danger-zone" role="region" style={{ marginTop: 14 }} aria-label="异常与风险处置">
+              <h5 className="danger-zone__title">异常与风险处置（高危）</h5>
+              <p className="label section__note">
+                隔离只是收回输入权并记录处置结论：它不释放名额，也不清理现场。旧进程可能仍在远端运行并继续计费，
+                必须勾选风险确认之后才能执行。
+              </p>
+              <form
+                className="form-row"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (!runId.trim() || !isolateReason.trim() || !riskAcknowledged) return;
+                  void isolateAction.run(async () => {
+                    const result = await client.isolateRun(runId.trim(), isolateReason.trim(), riskAcknowledged, run?.revision);
+                    setIsolation(result);
+                    setRun(await client.getRun(runId.trim()));
+                  });
                 }}
               >
-                <TextInput
-                  aria-label="隔离原因"
-                  value={isolateReason}
-                  placeholder="例如：进程状态不明，先隔离再核对"
-                  onChange={(ev) => setIsolateReason(ev.target.value)}
-                />
-              </Field>
-              <CheckField
-                label="我知道旧进程可能仍在运行并继续计费"
-                checked={riskAcknowledged}
-                info={{
-                  summary: "隔离不会停掉旧进程；勾选表示已知晓它可能仍在远端运行并继续计费。",
-                }}
-                onChange={setRiskAcknowledged}
-              />
-              <button
-                type="submit"
-                className="button button--danger"
-                disabled={isolateAction.busy || !runId.trim() || !riskAcknowledged}
-              >
-                隔离这次执行
-              </button>
-            </form>
-            <Alert message={isolateAction.error} />
-            {isolation && (
-              <div className="result" role="region" aria-label="隔离结果">
-                <p className="result__headline">已记录隔离 {isolation.isolation_id}</p>
-                <Facts
-                  rows={[
-                    ["输入已收回", isolation.input_revoked ? "是" : "否"],
-                    ["分工仍占用", isolation.assignment_still_occupied ? "是" : "否"],
-                    ["Bot 名额已释放", isolation.bot_slot_released ? "是" : "否"],
-                    ["最终状态未知", isolation.final_state_unknown ? "是" : "否"],
-                    ["记录时间", formatTime(isolation.recorded_at)],
-                  ]}
-                />
-              </div>
-            )}
-
-            {/* 隔离后独立释放 Bot 本地调度名额：与隔离本身分开确认，不释放原分工占用。 */}
-            {showSlotRelease && (
-              <div role="region" aria-label="释放 Bot 本地调度名额" style={{ marginTop: 12 }}>
-                <p className="label section__note">
-                  隔离不会释放 Bot 本地调度名额。这里可以单独确认释放该名额：原分工仍然被占用，原进程也可能仍在远端运行并继续计费。
-                </p>
-                <form
-                  className="form-row"
-                  aria-label="释放 Bot 名额表单"
-                  onSubmit={(ev) => {
-                    ev.preventDefault();
-                    if (!runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck) return;
-                    void slotReleaseAction.run(async () => {
-                      await client.releaseBotSlot(runId.trim(), {
-                        reason: slotReleaseReason.trim(),
-                        billing_risk_acknowledged: true,
-                      });
-                      setSlotReleased(true);
-                      setSlotReleaseReason("");
-                      setSlotReleaseAck(false);
-                      setRun(await client.getRun(runId.trim()));
-                      await refreshAssignment();
-                      await onChanged();
-                    });
+                <Field
+                  label="隔离原因"
+                  info={{
+                    summary: "写清为什么需要隔离这次执行（收回它的输入权）。",
+                    constraints: [
+                      "隔离只收回输入权并记录处置结论；不释放名额，也不清理现场。",
+                      "旧进程可能仍在远端运行并继续计费。",
+                    ],
+                    examples: [{ label: "状态不明", value: "进程状态不明，先隔离再核对" }],
                   }}
                 >
-                  <Field
-                    label="名额释放原因"
-                    info={{
-                      summary: "写清为什么单独释放这个 Bot 本地调度名额。",
-                      constraints: [
-                        "释放只收回本地调度名额；原分工仍然被占用，不会因此允许重试。",
-                        "原进程可能仍在远端运行并继续产生费用。",
-                      ],
-                      examples: [{ label: "确认释放", value: "已确认远端不再需要，单独释放名额" }],
-                    }}
-                  >
-                    <TextInput
-                      aria-label="名额释放原因"
-                      value={slotReleaseReason}
-                      placeholder="例如：已确认远端不再需要，单独释放名额"
-                      onChange={(ev) => setSlotReleaseReason(ev.target.value)}
-                    />
-                  </Field>
-                  <CheckField
-                    label="我已知晓原进程仍可能在远端运行并继续产生费用"
-                    ariaLabel="我已知晓原进程仍可能在远端运行并继续产生费用"
-                    checked={slotReleaseAck}
-                    info={{
-                      summary: "释放名额不是停止证明；勾选表示已知晓原进程仍可能运行并产生费用。",
-                    }}
-                    onChange={setSlotReleaseAck}
+                  <TextInput
+                    aria-label="隔离原因"
+                    value={isolateReason}
+                    placeholder="例如：进程状态不明，先隔离再核对"
+                    onChange={(ev) => setIsolateReason(ev.target.value)}
                   />
-                  <button
-                    type="submit"
-                    className="button button--danger"
-                    disabled={slotReleaseAction.busy || !runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck}
-                  >
-                    释放 Bot 名额
-                  </button>
-                </form>
-                <Alert message={slotReleaseAction.error} />
-              </div>
-            )}
+                </Field>
+                <CheckField
+                  label="我知道旧进程可能仍在运行并继续计费"
+                  checked={riskAcknowledged}
+                  info={{
+                    summary: "隔离不会停掉旧进程；勾选表示已知晓它可能仍在远端运行并继续计费。",
+                  }}
+                  onChange={setRiskAcknowledged}
+                />
+                <button
+                  type="submit"
+                  className="button button--danger"
+                  disabled={isolateAction.busy || !runId.trim() || !riskAcknowledged}
+                >
+                  隔离这次执行
+                </button>
+              </form>
+              <Alert message={isolateAction.error} />
+              {isolation && (
+                <div className="result" role="region" aria-label="隔离结果">
+                  <p className="result__headline">已记录隔离 {isolation.isolation_id}</p>
+                  <Facts
+                    rows={[
+                      ["输入已收回", isolation.input_revoked ? "是" : "否"],
+                      ["分工仍占用", isolation.assignment_still_occupied ? "是" : "否"],
+                      ["Bot 名额已释放", isolation.bot_slot_released ? "是" : "否"],
+                      ["最终状态未知", isolation.final_state_unknown ? "是" : "否"],
+                      ["记录时间", formatTime(isolation.recorded_at)],
+                    ]}
+                  />
+                </div>
+              )}
 
-            <form
-              className="form-row"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                if (!preflight || !runId.trim()) return;
-                void retryAction.run(async () => {
-                  const reserved = await client.retryAssignment(
-                    assignmentId,
-                    {
-                      old_run_id: runId.trim(),
-                      preflight_id: preflight.preflight_id,
-                      plan_digest: preflight.plan_digest,
-                      confirmed: true,
-                    },
-                    revision,
-                  );
-                  setDispatchResult(reserved);
-                  setRunId(reserved.run_id);
-                  setStep(3);
-                  await refreshAssignment();
-                  await onChanged();
-                });
-              }}
-            >
-              <button type="submit" className="button" disabled={retryAction.busy || !preflight || !runId.trim()}>
-                以这份预检重试
-              </button>
-            </form>
-            <p className="label section__note">
-              {preflight
-                ? "带预检重试沿用上一阶段的预检凭据；只有旧执行已被证明结束时服务端才会放行，否则会拒绝。"
-                : "带预检重试需要先在「就绪与预检」生成预检。"}
-            </p>
-            <Alert message={retryAction.error} />
-          </div>
+              {/* 隔离后独立释放 Bot 本地调度名额：与隔离本身分开确认，不释放原分工占用。 */}
+              {showSlotRelease && (
+                <div role="region" aria-label="释放 Bot 本地调度名额" style={{ marginTop: 12 }}>
+                  <p className="label section__note">
+                    隔离不会释放 Bot 本地调度名额。这里可以单独确认释放该名额：原分工仍然被占用，原进程也可能仍在远端运行并继续计费。
+                  </p>
+                  <form
+                    className="form-row"
+                    aria-label="释放 Bot 名额表单"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      if (!runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck) return;
+                      void slotReleaseAction.run(async () => {
+                        await client.releaseBotSlot(runId.trim(), {
+                          reason: slotReleaseReason.trim(),
+                          billing_risk_acknowledged: true,
+                        });
+                        setSlotReleased(true);
+                        setSlotReleaseReason("");
+                        setSlotReleaseAck(false);
+                        setRun(await client.getRun(runId.trim()));
+                        await refreshAssignment();
+                        await onChanged();
+                      });
+                    }}
+                  >
+                    <Field
+                      label="名额释放原因"
+                      info={{
+                        summary: "写清为什么单独释放这个 Bot 本地调度名额。",
+                        constraints: [
+                          "释放只收回本地调度名额；原分工仍然被占用，不会因此允许重试。",
+                          "原进程可能仍在远端运行并继续产生费用。",
+                        ],
+                        examples: [{ label: "确认释放", value: "已确认远端不再需要，单独释放名额" }],
+                      }}
+                    >
+                      <TextInput
+                        aria-label="名额释放原因"
+                        value={slotReleaseReason}
+                        placeholder="例如：已确认远端不再需要，单独释放名额"
+                        onChange={(ev) => setSlotReleaseReason(ev.target.value)}
+                      />
+                    </Field>
+                    <CheckField
+                      label="我已知晓原进程仍可能在远端运行并继续产生费用"
+                      ariaLabel="我已知晓原进程仍可能在远端运行并继续产生费用"
+                      checked={slotReleaseAck}
+                      info={{
+                        summary: "释放名额不是停止证明；勾选表示已知晓原进程仍可能运行并产生费用。",
+                      }}
+                      onChange={setSlotReleaseAck}
+                    />
+                    <button
+                      type="submit"
+                      className="button button--danger"
+                      disabled={slotReleaseAction.busy || !runId.trim() || !slotReleaseReason.trim() || !slotReleaseAck}
+                    >
+                      释放 Bot 名额
+                    </button>
+                  </form>
+                  <Alert message={slotReleaseAction.error} />
+                </div>
+              )}
+
+              <form
+                className="form-row"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (!preflight || !runId.trim()) return;
+                  void retryAction.run(async () => {
+                    const reserved = await client.retryAssignment(
+                      assignmentId,
+                      {
+                        old_run_id: runId.trim(),
+                        preflight_id: preflight.preflight_id,
+                        plan_digest: preflight.plan_digest,
+                        confirmed: true,
+                      },
+                      revision,
+                    );
+                    setDispatchResult(reserved);
+                    setRunId(reserved.run_id);
+                    setStep(3);
+                    await refreshAssignment();
+                    await onChanged();
+                  });
+                }}
+              >
+                <button type="submit" className="button" disabled={retryAction.busy || !preflight || !runId.trim()}>
+                  以这份预检重试
+                </button>
+              </form>
+              <p className="label section__note">
+                {preflight
+                  ? "带预检重试沿用上一阶段的预检凭据；只有旧执行已被证明结束时服务端才会放行，否则会拒绝。"
+                  : "带预检重试需要先在「就绪与预检」生成预检。"}
+              </p>
+              <Alert message={retryAction.error} />
+            </div>
+          )}
         </section>
       )}
 
@@ -1206,124 +1225,131 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <p className="label section__note">
             服务不会替你提交或推送：你自己发布版本，然后在这里登记提交号，再由人复核。
           </p>
-          <form
-            className="form-row"
-            aria-label="交付登记"
-            onSubmit={(ev) => {
-              ev.preventDefault();
-              if (!deliveryForm.repoId || !deliveryForm.oid.trim() || !deliveryForm.summary.trim()) return;
-              void deliveryAction.run(async () => {
-                const result = await client.createDelivery(assignmentId, {
-                  repo_id: deliveryForm.repoId,
-                  commit_algorithm: deliveryForm.algorithm,
-                  commit_oid: deliveryForm.oid.trim(),
-                  summary: deliveryForm.summary.trim(),
-                  ...(deliveryForm.locationRef.trim() ? { location_ref: deliveryForm.locationRef.trim() } : {}),
+          {taskArchived && (
+            <p className="label section__note" role="note">
+              任务已归档：交付登记与复核都收起，既有交付仍然可以只读查看。
+            </p>
+          )}
+          {!taskArchived && (
+            <form
+              className="form-row"
+              aria-label="交付登记"
+              onSubmit={(ev) => {
+                ev.preventDefault();
+                if (!deliveryForm.repoId || !deliveryForm.oid.trim() || !deliveryForm.summary.trim()) return;
+                void deliveryAction.run(async () => {
+                  const result = await client.createDelivery(assignmentId, {
+                    repo_id: deliveryForm.repoId,
+                    commit_algorithm: deliveryForm.algorithm,
+                    commit_oid: deliveryForm.oid.trim(),
+                    summary: deliveryForm.summary.trim(),
+                    ...(deliveryForm.locationRef.trim() ? { location_ref: deliveryForm.locationRef.trim() } : {}),
+                  });
+                  setDeliveries((prev) => [
+                    ...prev,
+                    {
+                      id: result.delivery.id,
+                      summary: result.delivery.summary,
+                      oid: result.delivery.commit_oid,
+                      reviewState: null,
+                    },
+                  ]);
+                  setDeliveryForm({ repoId: deliveryForm.repoId, algorithm: deliveryForm.algorithm, oid: "", summary: "", locationRef: "" });
+                  await onChanged();
                 });
-                setDeliveries((prev) => [
-                  ...prev,
-                  {
-                    id: result.delivery.id,
-                    summary: result.delivery.summary,
-                    oid: result.delivery.commit_oid,
-                    reviewState: null,
-                  },
-                ]);
-                setDeliveryForm({ repoId: deliveryForm.repoId, algorithm: deliveryForm.algorithm, oid: "", summary: "", locationRef: "" });
-                await onChanged();
-              });
-            }}
-          >
-            <Field
-              label="逻辑仓库"
-              info={{
-                summary: "这次交付提交到哪个逻辑仓库。",
               }}
             >
-              <Select
-                aria-label="交付的逻辑仓库"
-                value={deliveryForm.repoId}
-                onChange={(ev) => setDeliveryForm({ ...deliveryForm, repoId: ev.target.value })}
+              <Field
+                label="逻辑仓库"
+                info={{
+                  summary: "这次交付提交到哪个逻辑仓库。",
+                }}
               >
-                <option value="">选择仓库</option>
-                {repositories.map((repo) => (
-                  <option key={repo.id} value={repo.id}>
-                    {repo.logical_key}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field
-              label="提交算法"
-              info={{
-                summary: "提交对象 ID 使用的哈希算法，需与仓库的对象格式一致。",
-                constraints: [
-                  "sha1：40 位十六进制，对应 SHA-1 仓库。",
-                  "sha256：64 位十六进制，对应 SHA-256 仓库。",
-                ],
-              }}
-            >
-              <Select
-                aria-label="提交算法"
-                value={deliveryForm.algorithm}
-                onChange={(ev) => setDeliveryForm({ ...deliveryForm, algorithm: ev.target.value })}
+                <Select
+                  aria-label="交付的逻辑仓库"
+                  value={deliveryForm.repoId}
+                  onChange={(ev) => setDeliveryForm({ ...deliveryForm, repoId: ev.target.value })}
+                >
+                  <option value="">选择仓库</option>
+                  {repositories.map((repo) => (
+                    <option key={repo.id} value={repo.id}>
+                      {repo.logical_key}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field
+                label="提交算法"
+                info={{
+                  summary: "提交对象 ID 使用的哈希算法，需与仓库的对象格式一致。",
+                  constraints: [
+                    "sha1：40 位十六进制，对应 SHA-1 仓库。",
+                    "sha256：64 位十六进制，对应 SHA-256 仓库。",
+                  ],
+                }}
               >
-                <option value="sha1">sha1</option>
-                <option value="sha256">sha256</option>
-              </Select>
-            </Field>
-            <Field
-              label="提交对象 ID"
-              info={{
-                summary: "完整的提交哈希；由你自己推送或发布之后取得，服务不代提交。",
-                constraints: ["填写完整哈希，不要只写前几位。", "长度随提交算法而定：sha1 为 40 位，sha256 为 64 位。"],
-                examples: [{ label: "sha1 提交", value: "3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d" }],
-              }}
-            >
-              <TextInput
-                aria-label="提交对象 ID"
-                mono
-                value={deliveryForm.oid}
-                placeholder="例如：3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d"
-                onChange={(ev) => setDeliveryForm({ ...deliveryForm, oid: ev.target.value })}
-              />
-            </Field>
-            <Field
-              label="摘要"
-              info={{
-                summary: "一句话说明这次交付改了什么。",
-                examples: [{ label: "改动", value: "实现任务工作台与验收面板" }],
-              }}
-            >
-              <TextInput
-                aria-label="交付摘要"
-                value={deliveryForm.summary}
-                placeholder="例如：实现任务工作台与验收面板"
-                onChange={(ev) => setDeliveryForm({ ...deliveryForm, summary: ev.target.value })}
-              />
-            </Field>
-            <Field
-              label="位置引用（可选）"
-              info={{
-                summary: "定位这次提交的位置信息，例如分支、PR 或目录；留空表示不提供。",
-                examples: [
-                  { label: "分支", value: "refs/heads/feat/x" },
-                  { label: "PR", value: "PR #12" },
-                ],
-              }}
-            >
-              <TextInput
-                aria-label="位置引用"
-                mono
-                value={deliveryForm.locationRef}
-                placeholder="例如：refs/heads/feat/x"
-                onChange={(ev) => setDeliveryForm({ ...deliveryForm, locationRef: ev.target.value })}
-              />
-            </Field>
-            <button type="submit" className="button" disabled={deliveryAction.busy}>
-              登记交付
-            </button>
-          </form>
+                <Select
+                  aria-label="提交算法"
+                  value={deliveryForm.algorithm}
+                  onChange={(ev) => setDeliveryForm({ ...deliveryForm, algorithm: ev.target.value })}
+                >
+                  <option value="sha1">sha1</option>
+                  <option value="sha256">sha256</option>
+                </Select>
+              </Field>
+              <Field
+                label="提交对象 ID"
+                info={{
+                  summary: "完整的提交哈希；由你自己推送或发布之后取得，服务不代提交。",
+                  constraints: ["填写完整哈希，不要只写前几位。", "长度随提交算法而定：sha1 为 40 位，sha256 为 64 位。"],
+                  examples: [{ label: "sha1 提交", value: "3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d" }],
+                }}
+              >
+                <TextInput
+                  aria-label="提交对象 ID"
+                  mono
+                  value={deliveryForm.oid}
+                  placeholder="例如：3f5c0a9e7b2d4c1f8a6e9d0b3c7f1a2e4d5b6c7d"
+                  onChange={(ev) => setDeliveryForm({ ...deliveryForm, oid: ev.target.value })}
+                />
+              </Field>
+              <Field
+                label="摘要"
+                info={{
+                  summary: "一句话说明这次交付改了什么。",
+                  examples: [{ label: "改动", value: "实现任务工作台与验收面板" }],
+                }}
+              >
+                <TextInput
+                  aria-label="交付摘要"
+                  value={deliveryForm.summary}
+                  placeholder="例如：实现任务工作台与验收面板"
+                  onChange={(ev) => setDeliveryForm({ ...deliveryForm, summary: ev.target.value })}
+                />
+              </Field>
+              <Field
+                label="位置引用（可选）"
+                info={{
+                  summary: "定位这次提交的位置信息，例如分支、PR 或目录；留空表示不提供。",
+                  examples: [
+                    { label: "分支", value: "refs/heads/feat/x" },
+                    { label: "PR", value: "PR #12" },
+                  ],
+                }}
+              >
+                <TextInput
+                  aria-label="位置引用"
+                  mono
+                  value={deliveryForm.locationRef}
+                  placeholder="例如：refs/heads/feat/x"
+                  onChange={(ev) => setDeliveryForm({ ...deliveryForm, locationRef: ev.target.value })}
+                />
+              </Field>
+              <button type="submit" className="button" disabled={deliveryAction.busy}>
+                登记交付
+              </button>
+            </form>
+          )}
           <Alert message={deliveryAction.error} />
 
           {deliveries.length === 0 ? (
@@ -1411,16 +1437,18 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
                     <Alert message={reviewForm?.deliveryId === delivery.id ? reviewAction.error : null} />
                   </div>
                   <div className="row__actions">
-                    <button
-                      type="button"
-                      className="button"
-                      onClick={() => {
-                        reviewAction.clear();
-                        setReviewForm({ deliveryId: delivery.id, decision: "pass", reason: "" });
-                      }}
-                    >
-                      复核交付
-                    </button>
+                    {!taskArchived && (
+                      <button
+                        type="button"
+                        className="button"
+                        onClick={() => {
+                          reviewAction.clear();
+                          setReviewForm({ deliveryId: delivery.id, decision: "pass", reason: "" });
+                        }}
+                      >
+                        复核交付
+                      </button>
+                    )}
                   </div>
                 </li>
               ))}
@@ -1510,38 +1538,40 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </div>
           )}
 
-          <details style={{ marginTop: 12 }}>
-            <summary className="label">按交付 ID 复核（兜底入口）</summary>
-            <form
-              className="form-row"
-              aria-label="按交付 ID 复核"
-              onSubmit={(ev) => {
-                ev.preventDefault();
-                if (!manualDeliveryId.trim()) return;
-                reviewAction.clear();
-                setReviewForm({ deliveryId: manualDeliveryId.trim(), decision: "pass", reason: "" });
-              }}
-            >
-              <Field
-                label="交付 ID"
-                info={{
-                  summary: "直接填写要复核的交付 ID：老版本服务端不返回交付列表时也能发起复核。",
-                  examples: [{ label: "交付 ID", value: "del-1" }],
+          {!taskArchived && (
+            <details style={{ marginTop: 12 }}>
+              <summary className="label">按交付 ID 复核（兜底入口）</summary>
+              <form
+                className="form-row"
+                aria-label="按交付 ID 复核"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  if (!manualDeliveryId.trim()) return;
+                  reviewAction.clear();
+                  setReviewForm({ deliveryId: manualDeliveryId.trim(), decision: "pass", reason: "" });
                 }}
               >
-                <TextInput
-                  aria-label="交付 ID"
-                  mono
-                  value={manualDeliveryId}
-                  placeholder="例如：del-1"
-                  onChange={(ev) => setManualDeliveryId(ev.target.value)}
-                />
-              </Field>
-              <button type="submit" className="button" disabled={!manualDeliveryId.trim()}>
-                按这个交付 ID 复核
-              </button>
-            </form>
-          </details>
+                <Field
+                  label="交付 ID"
+                  info={{
+                    summary: "直接填写要复核的交付 ID：老版本服务端不返回交付列表时也能发起复核。",
+                    examples: [{ label: "交付 ID", value: "del-1" }],
+                  }}
+                >
+                  <TextInput
+                    aria-label="交付 ID"
+                    mono
+                    value={manualDeliveryId}
+                    placeholder="例如：del-1"
+                    onChange={(ev) => setManualDeliveryId(ev.target.value)}
+                  />
+                </Field>
+                <button type="submit" className="button" disabled={!manualDeliveryId.trim()}>
+                  按这个交付 ID 复核
+                </button>
+              </form>
+            </details>
+          )}
         </section>
       )}
 
