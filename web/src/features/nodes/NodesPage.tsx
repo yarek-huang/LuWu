@@ -21,6 +21,8 @@ import type {
   ManagedNodeProfileView,
   ManagedNodeScanResult,
   ManagedNodesView,
+  ManagedPackageFetchResult,
+  ManagedPackageView,
   NodeCheckResult,
   NodeEndpointView,
   NodeView,
@@ -201,6 +203,23 @@ const MANAGED_PACKAGE_INFO: InfoContent = {
   examples: [{ value: "hc" }, { value: "git" }, { value: "codex" }],
 };
 
+// 受管软件包在线拉取（#97）：只发 HTTPS 地址与期望摘要，下载与摘要核对由中央服务完成。
+const PACKAGE_FETCH_VERSION_INFO: InfoContent = {
+  summary: "这个包的版本号，会写进受管目录的 .version 旁车文件；装配时按它核对，不猜版本。",
+  examples: [{ value: "0.1.23" }],
+};
+
+const PACKAGE_FETCH_URL_INFO: InfoContent = {
+  summary: "中央服务从哪个 HTTPS 地址下载这个包。只允许 https://，地址里不能带账号口令；重定向降级到 http 也会被拒绝。",
+  constraints: ["必须以 https:// 开头", "不能含账号信息（user:pass@）"],
+  examples: [{ label: "示例", value: "https://downloads.example.org/luwu/hc-0.1.23-linux-amd64" }],
+};
+
+const PACKAGE_FETCH_SHA_INFO: InfoContent = {
+  summary: "期望的 SHA-256 摘要（64 位十六进制）。服务端下载后逐字节核对，对不上就丢弃，不会写进受管目录，也不会覆盖已有文件。",
+  constraints: ["64 位十六进制字符"],
+};
+
 // 版式只用既有设计系统的类，个别排布（工具栏、检查卡栅格、琥珀提示框）就近内联，不改 styles.css。
 const TOOLBAR: CSSProperties = { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" };
 const FORM_STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 12 };
@@ -269,6 +288,25 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
   // 已归档节点默认收起：默认路径只调 listNodes() 不带参，与既有列表契约一致（#83）。
   const [showArchived, setShowArchived] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
+  // 恢复只读模式：服务端 health 明确给出 read_only=true 时，受管包在线拉取不可用（#97）。
+  // 读不到 health（老替身 / 老服务）就按可写处理，由服务端 403 兜底并如实显示。
+  const [readOnly, setReadOnly] = useState(false);
+
+  useEffect(() => {
+    if (!hasClientMethod(client, "health")) return;
+    let stop = false;
+    void Promise.resolve()
+      .then(() => client.health())
+      .then((info) => {
+        if (!stop) setReadOnly(info?.read_only === true);
+      })
+      .catch(() => {
+        // 读不到健康报告时不假装只读，也不假装可写：保持默认，由写请求的服务端回答兜底。
+      });
+    return () => {
+      stop = true;
+    };
+  }, [client]);
 
   const refresh = useCallback(async () => {
     try {
@@ -431,6 +469,15 @@ export function NodesPage(props: NodesPageProps): JSX.Element {
           jobs={managedJobs}
           nodes={nodes}
           onOpenDrawer={openManaged}
+          onChanged={refreshAll}
+        />
+      )}
+
+      {managedEnabled && (
+        <ManagedPackagesSection
+          client={client}
+          packages={managed?.package_details ?? []}
+          readOnly={readOnly}
           onChanged={refreshAll}
         />
       )}
@@ -1326,32 +1373,121 @@ function CapabilitySection(props: { capabilities: CapabilityView[] | null }): JS
 
 function CapabilityFacts(props: { capability: CapabilityView }): JSX.Element {
   const { capability } = props;
+  const auth = Array.isArray(capability.auth) ? capability.auth : [];
+  const rows: [string, ReactNode][] = [
+    ["来源", capability.source],
+    ["可信", capability.trusted ? "是（节点观测）" : "否（客户端自报）"],
+    ["连接地址", <span className="mono">{capability.connection_ref}</span>],
+    ["代号", <span className="mono">{capability.generation}</span>],
+    ["版本", capability.version || "—"],
+    ["结论", capability.decision],
+    ["结果", capability.result],
+    ["缺失", capability.missing.length > 0 ? capability.missing.join("、") : "无"],
+    ["降级", capability.degradations.length > 0 ? capability.degradations.join("、") : "无"],
+    [
+      "工具",
+      capability.tools.length === 0
+        ? "没有记录"
+        : capability.tools
+            .map(
+              (tool) =>
+                `${tool.name}${tool.version ? ` ${tool.version}` : ""}：${tool.available ? "可用" : "不可用"}`,
+            )
+            .join("；"),
+    ],
+  ];
+  // 认证检查只在服务端真的返回了 auth 时列出；老服务端不带这个字段，就不假装检查过。
+  if (auth.length > 0) rows.push(["认证检查", auth.map(authCheckText).join("；")]);
+  rows.push(["记录时间", formatTime(capability.recorded_at)]);
   return (
-    <Facts
-      rows={[
-        ["来源", capability.source],
-        ["可信", capability.trusted ? "是（节点观测）" : "否（客户端自报）"],
-        ["连接地址", <span className="mono">{capability.connection_ref}</span>],
-        ["代号", <span className="mono">{capability.generation}</span>],
-        ["版本", capability.version || "—"],
-        ["结论", capability.decision],
-        ["结果", capability.result],
-        ["缺失", capability.missing.length > 0 ? capability.missing.join("、") : "无"],
-        ["降级", capability.degradations.length > 0 ? capability.degradations.join("、") : "无"],
-        [
-          "工具",
-          capability.tools.length === 0
-            ? "没有记录"
-            : capability.tools
-                .map(
-                  (tool) =>
-                    `${tool.name}${tool.version ? ` ${tool.version}` : ""}：${tool.available ? "可用" : "不可用"}`,
-                )
-                .join("；"),
-        ],
-        ["记录时间", formatTime(capability.recorded_at)],
-      ]}
-    />
+    <>
+      <Facts rows={rows} />
+      <CliProbeList capability={capability} />
+    </>
+  );
+}
+
+// ---------------------------------------------------------- 多 CLI 探测（#97）
+
+/** 三款编码 CLI 的可读名称；按服务端返回的 tools / auth 数组渲染，不写死白名单外的判断。 */
+const CLI_LABELS: Record<string, string> = {
+  claude: "Claude Code（claude）",
+  codex: "Codex（codex）",
+  pi: "Pi（pi）",
+};
+
+const CLI_AUTH_LABELS: Record<string, string> = {
+  "codex-login": "codex 登录状态",
+  "codex-auth": "codex 凭据文件",
+  "claude-auth": "claude 凭据文件",
+  "pi-auth": "pi 凭据文件",
+};
+
+const CLI_ORDER = ["claude", "codex", "pi"];
+
+/** cliOfAuthCheck 按检查名前缀把认证检查归到三款 CLI；不认识的名字返回空串。 */
+function cliOfAuthCheck(name: string): string {
+  if (name.startsWith("claude")) return "claude";
+  if (name.startsWith("codex")) return "codex";
+  if (name.startsWith("pi")) return "pi";
+  return "";
+}
+
+/** authCheckText 把一条认证检查写成一句人话：只报在不在 / 登没登录，不含凭据内容。 */
+function authCheckText(check: { name: string; present: boolean; detail?: string }): string {
+  const label = CLI_AUTH_LABELS[check.name] ?? check.name;
+  const state =
+    check.name === "codex-login"
+      ? check.present
+        ? "已登录"
+        : "未登录"
+      : check.present
+        ? "已找到凭据"
+        : "未找到凭据";
+  return `${label}：${state}${check.detail ? `（${check.detail}）` : ""}`;
+}
+
+/**
+ * CliProbeList 按服务端返回的 tools / auth 数组逐条呈现 claude / codex / pi：
+ * 可读名称、版本、可用状态与认证状态。服务端没报某款 CLI 就不显示它；
+ * 报了这一款但没报认证，就写「未报告」，不猜成已认证或未认证。
+ */
+function CliProbeList(props: { capability: CapabilityView }): JSX.Element | null {
+  const { capability } = props;
+  const auth = Array.isArray(capability.auth) ? capability.auth : [];
+  const names = CLI_ORDER.filter(
+    (name) =>
+      capability.tools.some((tool) => tool.name === name) ||
+      auth.some((check) => cliOfAuthCheck(check.name) === name),
+  );
+  if (names.length === 0) return null;
+  return (
+    <ul className="rows" aria-label="CLI 探测">
+      {names.map((name) => {
+        const tool = capability.tools.find((item) => item.name === name) ?? null;
+        const checks = auth.filter((check) => cliOfAuthCheck(check.name) === name);
+        return (
+          <li className="row" key={name}>
+            <div>
+              <div className="row__headline">
+                <span className="row__title">{CLI_LABELS[name]}</span>
+                <span
+                  className={`badge${
+                    tool?.available === true ? " badge--ok" : tool ? " badge--warning" : ""
+                  }`}
+                >
+                  {tool === null ? "未报告安装" : tool.available ? "可用" : "不可用"}
+                </span>
+                <span className="label">版本 {tool?.version || "未报告"}</span>
+              </div>
+              <p className="label" style={{ margin: "4px 0 0" }}>
+                认证：{checks.length === 0 ? "未报告" : checks.map(authCheckText).join("；")}
+              </p>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -1667,6 +1803,297 @@ function ManagedAccessSection(props: {
           disabled={credAction.busy}
         />
         <Alert message={credAction.error} />
+      </ModalDialog>
+    </section>
+  );
+}
+
+// ------------------------------------------------------ 受管软件包（#97）
+
+/** 受管连接层只支持 Linux 的两种架构；目录项与在线拉取都按这组取值。 */
+const PACKAGE_ARCH_OPTIONS = ["amd64", "arm64"];
+const PACKAGE_NAME_OPTIONS = ["hc", "git", "codex"];
+
+/** packageSourceText 只按服务端给出的 source 呈现来源：手工预置还是在线缓存。 */
+function packageSourceText(pkg: ManagedPackageView): string {
+  if (pkg.source === "remote") return "在线缓存";
+  if (pkg.source === "manual") return "手工预置";
+  return "未报告";
+}
+
+function packageAvailabilityText(pkg: ManagedPackageView): string {
+  if (pkg.available === true) return "可用";
+  if (pkg.available === false) return "不可用";
+  return "未报告";
+}
+
+/**
+ * packageRows 给出逐行可操作的目录项。服务端给出目录项就原样逐条呈现（含不可用项）；
+ * 一条都没有时按 3 个包 × 2 种架构列出空行，让在线拉取仍有一个可点入口。
+ */
+function packageRows(packages: ManagedPackageView[]): ManagedPackageView[] {
+  if (packages.length > 0) return packages;
+  return PACKAGE_ARCH_OPTIONS.flatMap((arch) =>
+    PACKAGE_NAME_OPTIONS.map((name) => ({ name, arch })),
+  );
+}
+
+/**
+ * ManagedPackagesSection 呈现受管软件包目录与在线拉取缓存：
+ *   * 每个包一行：可用性、版本、摘要、来源（手工预置 / 在线缓存）、来源 URL 与抓取时间；
+ *   * 「从 URL 下载并校验」只在客户端支持、受管层启用且不是恢复只读模式时出现；
+ *   * 成功后的 reused 提示与来源都按服务端回执呈现，失败（422 / 502 / 403）把服务端说明
+ *     显示在表单处，不吞掉。
+ */
+function ManagedPackagesSection(props: {
+  client: LuWuClient;
+  packages: ManagedPackageView[];
+  readOnly: boolean;
+  onChanged: () => Promise<void>;
+}): JSX.Element {
+  const { client, packages, readOnly, onChanged } = props;
+  const canFetch = hasClientMethod(client, "fetchManagedPackage");
+  const rows = packageRows(packages);
+  const [target, setTarget] = useState<ManagedPackageView | null>(null);
+  const [form, setForm] = useState({ name: "", arch: "amd64", version: "", url: "", sha256: "" });
+  const [result, setResult] = useState<ManagedPackageFetchResult | null>(null);
+  const fetchAction = useAction();
+
+  const openFetch = (pkg: ManagedPackageView) => {
+    fetchAction.clear();
+    setTarget(pkg);
+    setForm({
+      name: pkg.name,
+      arch: pkg.arch ?? "amd64",
+      version: pkg.version ?? "",
+      url: "",
+      sha256: "",
+    });
+  };
+  const closeFetch = () => {
+    if (fetchAction.busy) return;
+    setTarget(null);
+    fetchAction.clear();
+  };
+
+  const version = form.version.trim();
+  const url = form.url.trim();
+  const sha256 = form.sha256.trim();
+  const urlValid = /^https:\/\/\S+$/i.test(url);
+  const shaValid = /^[0-9a-f]{64}$/i.test(sha256);
+  const ready = form.name !== "" && form.arch !== "" && version !== "" && urlValid && shaValid;
+  const formHint =
+    version === ""
+      ? "请填写版本。"
+      : !urlValid
+        ? "URL 必须以 https:// 开头。"
+        : !shaValid
+          ? "SHA-256 必须是 64 位十六进制字符。"
+          : "";
+
+  const submitFetch = async () => {
+    if (!ready || fetchAction.busy) return;
+    await fetchAction.run(async () => {
+      const fetched = await client.fetchManagedPackage({
+        name: form.name,
+        arch: form.arch,
+        version,
+        url,
+        sha256,
+      });
+      setTarget(null);
+      setResult(fetched);
+      await onChanged();
+    });
+  };
+
+  return (
+    <section className="section" aria-label="受管软件包">
+      <h3 className="section__title">受管软件包</h3>
+      <p className="label section__note">
+        目录来自中央服务：逐条写明是否可用、版本、来源（手工预置 / 在线缓存）与来源地址。可以从 HTTPS 地址下载并核对 SHA-256 后缓存进受管目录；下载与摘要校验由中央服务完成，界面只发地址与期望摘要。
+      </p>
+
+      {readOnly && (
+        <p className="label" role="note">
+          当前是恢复只读模式：受管包在线拉取已禁用，先在顶部退出恢复模式后才能下载缓存。
+        </p>
+      )}
+      {!readOnly && !canFetch && (
+        <p className="label" role="note">
+          当前客户端不支持受管包在线拉取，只展示已有目录项。
+        </p>
+      )}
+
+      <ul className="rows" aria-label="受管软件包列表">
+        {rows.map((pkg) => {
+          const facts: [string, ReactNode][] = [
+            ["版本", pkg.version || "未报告"],
+            ["是否可用", packageAvailabilityText(pkg)],
+            [
+              "SHA-256",
+              pkg.sha256 ? (
+                <CopyableValue value={pkg.sha256} label={`复制 ${pkg.name} 的 SHA-256`} />
+              ) : (
+                "未报告"
+              ),
+            ],
+            ["来源", packageSourceText(pkg)],
+            [
+              "来源 URL",
+              pkg.source_url ? (
+                <CopyableValue value={pkg.source_url} label={`复制 ${pkg.name} 的来源 URL`} />
+              ) : (
+                "—"
+              ),
+            ],
+            ["抓取时间", pkg.fetched_at ? formatTime(pkg.fetched_at) : "—"],
+          ];
+          if (pkg.detail) facts.push(["说明", pkg.detail]);
+          return (
+            <li className="row" key={`${pkg.name}/${pkg.arch ?? "?"}`}>
+              <div>
+                <div className="row__headline">
+                  <span className="row__title">{packageLabel(pkg.name)}</span>
+                  <span className="badge mono">{`linux/${pkg.arch ?? "未知架构"}`}</span>
+                  <span
+                    className={`badge${
+                      pkg.available === true
+                        ? " badge--ok"
+                        : pkg.available === false
+                          ? " badge--warning"
+                          : ""
+                    }`}
+                  >
+                    {packageAvailabilityText(pkg)}
+                  </span>
+                </div>
+                <Facts rows={facts} />
+              </div>
+              <div className="row__actions">
+                {canFetch && !readOnly && (
+                  <button type="button" className="button button--sm" onClick={() => openFetch(pkg)}>
+                    从 URL 下载并校验
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      {result && (
+        <div className="result" role="status" aria-label="受管包拉取结果">
+          <p style={{ margin: 0 }}>
+            已缓存 {packageLabel(result.package.name)}（{result.package.arch ?? form.arch}
+            {result.package.version ? ` · ${result.package.version}` : ""}）：SHA-256 已由服务端核对。
+          </p>
+          <p className="label" style={{ margin: "4px 0 0" }}>
+            {result.reused
+              ? "服务端已有同一摘要的缓存文件，本次直接复用（reused），没有重复下载。"
+              : "服务端本次新下载了文件并写入受管目录缓存（非复用）。"}
+            来源：{result.source_url || "—"}，抓取时间：{formatTime(result.fetched_at)}。
+          </p>
+        </div>
+      )}
+
+      <ModalDialog
+        open={target !== null}
+        title="从 URL 下载并校验受管包"
+        subtitle={
+          target
+            ? `目标包：${packageLabel(target.name)}（${target.name}）。下载、SHA-256 核对与写入受管目录都由中央服务完成，界面只发地址与期望摘要。`
+            : ""
+        }
+        onClose={closeFetch}
+        dirty={
+          target !== null &&
+          (url !== "" || sha256 !== "" || version !== (target.version ?? ""))
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="button button--quiet"
+              onClick={closeFetch}
+              disabled={fetchAction.busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => void submitFetch()}
+              disabled={fetchAction.busy || !ready}
+            >
+              下载并校验
+            </button>
+          </>
+        }
+      >
+        <form
+          style={FORM_STACK}
+          onSubmit={(ev) => {
+            ev.preventDefault();
+            void submitFetch();
+          }}
+        >
+          <p className="label" style={{ margin: 0 }}>
+            名称：{target ? packageLabel(target.name) : "—"}（由这一行固定）
+          </p>
+          <div style={CHECK_GRID}>
+            <Field label="架构">
+              <Select
+                aria-label="包架构"
+                value={form.arch}
+                onChange={(ev) => setForm({ ...form, arch: ev.target.value })}
+                disabled={fetchAction.busy}
+              >
+                {PACKAGE_ARCH_OPTIONS.map((arch) => (
+                  <option key={arch} value={arch}>
+                    {arch}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field label="版本" info={PACKAGE_FETCH_VERSION_INFO}>
+              <TextInput
+                aria-label="包版本"
+                mono
+                placeholder="例如：0.1.23"
+                value={form.version}
+                onChange={(ev) => setForm({ ...form, version: ev.target.value })}
+                disabled={fetchAction.busy}
+              />
+            </Field>
+          </div>
+          <Field label="HTTPS URL" hint="必须以 https:// 开头，不含账号信息" info={PACKAGE_FETCH_URL_INFO}>
+            <TextInput
+              aria-label="包 HTTPS URL"
+              mono
+              placeholder="https://…"
+              value={form.url}
+              onChange={(ev) => setForm({ ...form, url: ev.target.value })}
+              disabled={fetchAction.busy}
+            />
+          </Field>
+          <Field label="SHA-256" hint="64 位十六进制" info={PACKAGE_FETCH_SHA_INFO}>
+            <TextInput
+              aria-label="包 SHA-256"
+              mono
+              placeholder="64 位十六进制摘要"
+              value={form.sha256}
+              onChange={(ev) => setForm({ ...form, sha256: ev.target.value })}
+              disabled={fetchAction.busy}
+            />
+          </Field>
+          {formHint && (
+            <p className="label" style={{ margin: 0 }}>
+              {formHint}
+            </p>
+          )}
+        </form>
+        <Alert message={fetchAction.error} />
       </ModalDialog>
     </section>
   );

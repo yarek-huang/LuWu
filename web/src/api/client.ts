@@ -304,10 +304,23 @@ export type CapabilityView = {
   missing: string[];
   degradations: string[];
   tools: ToolObservationView[];
+  /**
+   * 本地认证检查（nodeagent inventory 的 auth：codex-login / codex-auth /
+   * claude-auth / pi-auth，只报在不在、权限位对不对，不含凭据内容）。
+   * 老服务端不返回时省略，界面按「未报告」呈现，不猜成已认证或未认证。
+   */
+  auth?: ToolAuthCheckView[];
   reported_by?: string | null;
   note?: string;
   observed_at: number;
   recorded_at: number;
+};
+
+/** 一条本地认证检查的观测：只说明有没有凭据 / 是否自报已登录，不含凭据内容。 */
+export type ToolAuthCheckView = {
+  name: string;
+  present: boolean;
+  detail?: string;
 };
 
 export type NodeCheckResult = {
@@ -320,12 +333,45 @@ export type NodeCheckResult = {
 // --------------------------------------------------- 托管接入与分发（#60）
 
 /**
- * 托管接入的软件包项：服务端可能给出裸名字符串，也可能带描述的对象；
- * 前端只取名字，其余字段不参与判断（normalizePackages 归一）。
+ * 一个受管软件包的受管目录条目（GET /managed-nodes 的 packages 元素、以及
+ * POST /managed-nodes/packages/fetch 的 package 字段）。
+ *
+ * `source` 区分来源：`manual` = 人工预置，`remote` = 经 HTTPS 拉取缓存；
+ * 不可用的包两项都没有（服务端不写，界面也不补）。`available` 只有服务端明确给出
+ * 布尔值时才呈现，缺字段就是「未报告」，不猜成可用或不可用。
  */
-export type ManagedPackageView =
-  | string
-  | { name?: string; package?: string; id?: string; label?: string; description?: string };
+export type ManagedPackageView = {
+  name: string;
+  os?: string;
+  arch?: string;
+  version?: string;
+  sha256?: string;
+  path?: string;
+  size?: number;
+  available?: boolean;
+  detail?: string;
+  source?: string;
+  source_url?: string;
+  fetched_at?: number;
+};
+
+/** POST /managed-nodes/packages/fetch 的请求体：HTTPS 地址与期望摘要都必填。 */
+export type ManagedPackageFetchInput = {
+  name: string;
+  arch: string;
+  version: string;
+  url: string;
+  sha256: string;
+};
+
+/** 在线拉取受管包的回执：下载进受管目录后的包详情与来源。 */
+export type ManagedPackageFetchResult = {
+  package: ManagedPackageView;
+  source_url: string;
+  fetched_at: number;
+  /** 服务端已有同一摘要的缓存文件，本次直接复用。 */
+  reused: boolean;
+};
 
 /** 已托管节点的连接画像：字段原样来自服务端，界面不改写。 */
 export type ManagedNodeProfileView = {
@@ -369,12 +415,16 @@ export type ProvisionJobView = {
 /**
  * GET /managed-nodes 的读模型。`enabled` 只有服务端明确给出 true 时才算启用：
  * 老服务没有这个接口或返回 false 时，页面保持纯手工登记的旧行为。
+ *
+ * `packages` 是去重后的包名清单（装配勾选用）；`package_details` 保留服务端给出的
+ * 每一条目录项（含架构、版本、来源与是否可用），两者都来自同一次响应。
  */
 export type ManagedNodesView = {
   enabled: boolean;
   profiles: ManagedNodeProfileView[];
   jobs: ProvisionJobView[];
   packages: string[];
+  package_details?: ManagedPackageView[];
 };
 
 /** 首次扫描的结果：主机公钥与它的指纹，必须带外核对后才能继续。 */
@@ -488,16 +538,61 @@ export function normalizeProvisionJob(raw: ProvisionJobView): ProvisionJobView {
 }
 
 /** normalizePackages 把服务端给出的软件包项归一成去重后的名字列表。 */
-export function normalizePackages(raw: ManagedPackageView[] | undefined): string[] {
+export function normalizePackages(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
   for (const item of raw) {
-    const name =
-      typeof item === "string" ? item : item?.name ?? item?.package ?? item?.id ?? item?.label ?? "";
+    const name = typeof item === "string" ? item : packageField(item, ["name", "package", "id", "label"]);
     const trimmed = typeof name === "string" ? name.trim() : "";
     if (trimmed !== "" && !out.includes(trimmed)) out.push(trimmed);
   }
   return out;
+}
+
+function packageField(raw: unknown, keys: string[]): string {
+  if (raw === null || typeof raw !== "object") return "";
+  const item = raw as Record<string, unknown>;
+  for (const key of keys) {
+    const value = item[key];
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return "";
+}
+
+/**
+ * normalizeManagedPackage 把一条受管包目录项归一成 ManagedPackageView。
+ * 服务端给出什么就保留什么：缺的字段不补默认值，字符串形态（老替身）只留下名字。
+ */
+export function normalizeManagedPackage(raw: unknown, fallbackName = ""): ManagedPackageView {
+  if (typeof raw === "string") return { name: raw.trim() || fallbackName };
+  const item = (raw !== null && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const out: ManagedPackageView = {
+    name: packageField(item, ["name", "package", "id", "label"]) || fallbackName,
+  };
+  const textFields: (keyof ManagedPackageView)[] = [
+    "os",
+    "arch",
+    "version",
+    "sha256",
+    "path",
+    "detail",
+    "source",
+    "source_url",
+  ];
+  for (const key of textFields) {
+    const value = item[key];
+    if (typeof value === "string") (out as Record<string, unknown>)[key] = value;
+  }
+  if (typeof item["size"] === "number") out.size = item["size"];
+  if (typeof item["available"] === "boolean") out.available = item["available"];
+  if (typeof item["fetched_at"] === "number") out.fetched_at = item["fetched_at"];
+  return out;
+}
+
+/** normalizeManagedPackageList 保留服务端给出的每一条目录项（含不可用与旧字符串条目）。 */
+export function normalizeManagedPackageList(raw: unknown): ManagedPackageView[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => normalizeManagedPackage(item));
 }
 
 // ------------------------------------------------------------- 绑定与 Bot
@@ -851,6 +946,59 @@ export type TaskCancelView = {
   scene_deleted: boolean;
 };
 
+// ------------------------------------------------- 运行停止与工作树控制（#96）
+
+/** 一次运行停止请求的动作：terminate 终止进程，interrupt 只中断当前输入。 */
+export type RunStopAction = "terminate" | "interrupt";
+
+/**
+ * POST /runs/{id}/stop 的回执。`state` 只按服务端给出的字面值呈现
+ * （requested / pending / confirmed）；`released` 才是唯一能说明是否已释放的字段，
+ * 回执本身不代表远端进程已经停手。
+ */
+export type StopRunResult = {
+  run_id: string;
+  stop_intent_id: string;
+  action: string;
+  state: string;
+  released: boolean;
+  release_proof_id?: string;
+  detail?: string;
+};
+
+/** 一次运行工作树的现场状态（worktree-inspect 的 worktree 字段）。 */
+export type RunWorktreeStatus = {
+  canonical_path: string;
+  branch?: string;
+  head_oid?: string;
+  head_algorithm?: string;
+  head_subject?: string;
+  dirty: boolean;
+  entries: string[];
+  checked: boolean;
+  observed_at: number;
+  state: string;
+  cleaned_at?: number;
+  cleaned?: boolean;
+};
+
+/** POST /runs/{id}/worktree-inspect 的读模型：只报告现场，不做任何清理。 */
+export type RunWorktreeInspect = {
+  run_id: string;
+  worktree: RunWorktreeStatus;
+};
+
+/** POST /runs/{id}/worktree-cleanup 的结果：是否真的清掉了、分支是否也删了。 */
+export type RunWorktreeCleanupResult = {
+  run_id: string;
+  cleaned: boolean;
+  canonical_path: string;
+  branch?: string;
+  head_oid?: string;
+  branch_deleted?: boolean;
+  detail?: string;
+};
+
 // ------------------------------------------------------------- 交付与验收
 
 export type DeliveryView = {
@@ -925,6 +1073,8 @@ export type AcceptanceReviewView = {
   evidence?: EvidenceSummaryView[];
   /** 尚未解决的证据冲突；老服务端不返回时省略。 */
   open_conflicts?: EvidenceConflictView[];
+  /** 任务关联的可用性检查清单（#96）；老服务端不返回时省略。 */
+  availability_checks?: AvailabilityCheckView[];
 };
 
 /** 候选版本的一个来源交付。 */
@@ -1737,13 +1887,40 @@ export class LuWuClient {
       enabled?: boolean;
       profiles?: ManagedNodeProfileView[];
       jobs?: ProvisionJobView[];
-      packages?: ManagedPackageView[];
+      packages?: unknown;
     }>("GET", "/api/v1/managed-nodes");
     return {
       enabled: data.enabled === true,
       profiles: Array.isArray(data.profiles) ? data.profiles : [],
       jobs: (Array.isArray(data.jobs) ? data.jobs : []).map(normalizeProvisionJob),
       packages: normalizePackages(data.packages),
+      package_details: normalizeManagedPackageList(data.packages),
+    };
+  }
+
+  /**
+   * fetchManagedPackage 让中央服务按 HTTPS 地址下载一个受管软件包，核对 SHA-256 后
+   * 写入受管包目录缓存（#96）。只发 URL 与期望摘要，不发任何凭据；回执里的
+   * `reused` 说明服务端已有同一摘要的缓存、本次直接复用。
+   */
+  async fetchManagedPackage(input: ManagedPackageFetchInput): Promise<ManagedPackageFetchResult> {
+    const data = await this.request<{
+      package?: unknown;
+      source_url?: string;
+      fetched_at?: number;
+      reused?: boolean;
+    }>("POST", "/api/v1/managed-nodes/packages/fetch", {
+      name: input.name,
+      arch: input.arch,
+      version: input.version,
+      url: input.url,
+      sha256: input.sha256,
+    });
+    return {
+      package: normalizeManagedPackage(data?.package, input.name),
+      source_url: data?.source_url ?? "",
+      fetched_at: typeof data?.fetched_at === "number" ? data.fetched_at : 0,
+      reused: data?.reused === true,
     };
   }
 
@@ -2409,6 +2586,54 @@ export class LuWuClient {
       revision === undefined ? {} : { ifMatch: revision },
     );
     return data.isolation;
+  }
+
+  /**
+   * stopRun 请求停止一次运行（#96）：terminate 终止进程，interrupt 只中断当前输入。
+   * 必须带页面读到的运行修订（If-Match）；回执只是请求，是否已释放仍以服务端
+   * 给出的 released 与后续状态为准。
+   */
+  async stopRun(
+    runId: string,
+    input: { action: RunStopAction; reason: string; revision?: number },
+  ): Promise<StopRunResult> {
+    const data = await this.request<StopRunResult>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/stop`,
+      { action: input.action, reason: input.reason },
+      input.revision === undefined ? {} : { ifMatch: input.revision },
+    );
+    return data;
+  }
+
+  /**
+   * inspectRunWorktree 读取一次运行工作树的现场状态（#96）：只报告、不清理。
+   * 不要求幂等键，也不带修订条件；命中不到工作树时由服务端以 404 说明。
+   */
+  async inspectRunWorktree(runId: string): Promise<RunWorktreeInspect> {
+    const data = await this.request<RunWorktreeInspect>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/worktree-inspect`,
+      {},
+    );
+    return data;
+  }
+
+  /**
+   * cleanupRunWorktree 请求安全清理一次运行的工作树（#96）：必须带页面读到的
+   * 运行修订（If-Match）；脏工作区或运行仍活跃时由服务端拒绝并说明原因。
+   */
+  async cleanupRunWorktree(
+    runId: string,
+    input: { reason: string; revision?: number },
+  ): Promise<RunWorktreeCleanupResult> {
+    const data = await this.request<RunWorktreeCleanupResult>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/worktree-cleanup`,
+      { reason: input.reason },
+      input.revision === undefined ? {} : { ifMatch: input.revision },
+    );
+    return data;
   }
 
   /**

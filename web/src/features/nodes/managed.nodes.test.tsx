@@ -1,10 +1,12 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { ApiFailure } from "../../api/client";
 import type {
   CapabilityView,
   LuWuClient,
   ManagedNodesView,
+  ManagedPackageView,
   NodeView,
   ProvisionJobView,
 } from "../../api/client";
@@ -855,5 +857,295 @@ describe("节点页：托管接入区的行跟随节点归档状态（#86）", (
     if (!row) throw new Error("缺少恢复后的托管画像行");
     expect(row.textContent).not.toContain("已归档");
     expect(nodeLabelFact(row)).toBe("修好的机器");
+  });
+});
+
+// ------------------------------------------------------ 受管软件包与多 CLI（#97）
+
+const packageView = (over: Partial<ManagedPackageView> = {}): ManagedPackageView => ({
+  name: "hc",
+  os: "linux",
+  arch: "amd64",
+  version: "0.1.23",
+  sha256: "a".repeat(64),
+  available: true,
+  ...over,
+});
+
+describe("节点页：受管软件包在线拉取缓存（#97）", () => {
+  it("从 URL 下载并校验：表单只发地址与摘要，成功后刷新目录并显示在线缓存来源、URL 与抓取时间", async () => {
+    const sha = "b".repeat(64);
+    const url = "https://downloads.example.org/hc-0.1.23-linux-amd64";
+    const fetchedAt = Date.UTC(2026, 11, 30, 6, 10, 0);
+    let fetched = false;
+    const getManagedNodes = vi.fn(async (): Promise<ManagedNodesView> => {
+      const rows = fetched
+        ? [
+            packageView({
+              sha256: sha,
+              available: true,
+              source: "remote",
+              source_url: url,
+              fetched_at: fetchedAt,
+            }),
+            packageView({ name: "git", available: false, version: "", sha256: "", detail: "预置包文件不存在" }),
+          ]
+        : [
+            packageView({ available: false, version: "", sha256: "", detail: "预置包文件不存在" }),
+            packageView({ name: "git", available: false, version: "", sha256: "", detail: "预置包文件不存在" }),
+          ];
+      return { enabled: true, profiles: [], jobs: [], packages: ["hc", "git"], package_details: rows };
+    });
+    const fetchManagedPackage = vi.fn(async (input: { name: string; arch: string; version: string; url: string; sha256: string }) => {
+      fetched = true;
+      return {
+        package: packageView({
+          sha256: input.sha256,
+          available: true,
+          source: "remote",
+          source_url: input.url,
+          fetched_at: fetchedAt,
+        }),
+        source_url: input.url,
+        fetched_at: fetchedAt,
+        reused: false,
+      };
+    });
+    const client = makeClient({ getManagedNodes, fetchManagedPackage });
+    render(<NodesPage client={client} />);
+
+    const section = await screen.findByLabelText("受管软件包");
+    const hcRow = within(section).getByText("hc（主机控制器）").closest("li");
+    if (!hcRow) throw new Error("缺少 hc 受管包行");
+    // 未缓存前：不可用、来源未报告。
+    expect(hcRow.textContent).toContain("不可用");
+    expect(hcRow.textContent).toContain("未报告");
+
+    fireEvent.click(within(hcRow).getByRole("button", { name: "从 URL 下载并校验" }));
+    const dialog = screen.getByRole("dialog", { name: "从 URL 下载并校验受管包" });
+    // 名称由这一行固定（表单里没有可改的名称控件），架构、版本、URL、SHA-256 可填。
+    expect(within(dialog).queryByLabelText("包名称")).toBeNull();
+    expect(dialog.textContent).toContain("目标包：hc（主机控制器）（hc）");
+    expect(within(dialog).getByLabelText("包架构")).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText("包版本"), { target: { value: "0.1.23" } });
+    fireEvent.change(within(dialog).getByLabelText("包 HTTPS URL"), { target: { value: url } });
+    fireEvent.change(within(dialog).getByLabelText("包 SHA-256"), { target: { value: sha } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "下载并校验" }));
+
+    await waitFor(() =>
+      expect(fetchManagedPackage).toHaveBeenCalledWith({
+        name: "hc",
+        arch: "amd64",
+        version: "0.1.23",
+        url,
+        sha256: sha,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "从 URL 下载并校验受管包" })).toBeNull(),
+    );
+
+    const status = await screen.findByRole("status", { name: "受管包拉取结果" });
+    expect(status.textContent).toContain("SHA-256 已由服务端核对");
+    expect(status.textContent).toContain("非复用");
+    expect(status.textContent).toContain(url);
+
+    await waitFor(() => expect(getManagedNodes).toHaveBeenCalledTimes(2));
+    const refreshed = within(screen.getByLabelText("受管软件包")).getByText("hc（主机控制器）").closest("li");
+    expect(refreshed?.textContent).toContain("在线缓存");
+    expect(refreshed?.textContent).toContain(url);
+    expect(refreshed?.textContent).toContain("可用");
+  });
+
+  it("422 被拒时把服务端说明与错误码显示在表单处，不关闭表单也不显示成功结果", async () => {
+    const fetchManagedPackage = vi.fn(async () => {
+      throw new ApiFailure(422, {
+        code: "INVALID_PACKAGE_URL",
+        message: "URL 必须是 https:// 且不含账号信息",
+        retryable: false,
+      });
+    });
+    const client = makeClient({
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [],
+        jobs: [],
+        packages: ["hc"],
+        package_details: [packageView({ available: false, version: "", sha256: "" })],
+      })),
+      fetchManagedPackage,
+    });
+    render(<NodesPage client={client} />);
+
+    const section = await screen.findByLabelText("受管软件包");
+    fireEvent.click(within(section).getByRole("button", { name: "从 URL 下载并校验" }));
+    const dialog = screen.getByRole("dialog", { name: "从 URL 下载并校验受管包" });
+    fireEvent.change(within(dialog).getByLabelText("包版本"), { target: { value: "0.1.23" } });
+    fireEvent.change(within(dialog).getByLabelText("包 HTTPS URL"), {
+      target: { value: "https://downloads.example.org/hc" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("包 SHA-256"), { target: { value: "c".repeat(64) } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "下载并校验" }));
+
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toContain("URL 必须是 https:// 且不含账号信息");
+    expect(alert.textContent).toContain("INVALID_PACKAGE_URL");
+    expect(screen.getByRole("dialog", { name: "从 URL 下载并校验受管包" })).toBeTruthy();
+    expect(screen.queryByRole("status", { name: "受管包拉取结果" })).toBeNull();
+  });
+
+  it("服务端已有同一摘要的缓存时如实提示 reused（直接复用），不谎称重新下载", async () => {
+    const url = "https://downloads.example.org/git-2.45.0-linux-arm64";
+    const sha = "d".repeat(64);
+    const fetchedAt = Date.UTC(2026, 11, 30, 6, 20, 0);
+    const fetchManagedPackage = vi.fn(async () => ({
+      package: packageView({
+        name: "git",
+        arch: "arm64",
+        version: "2.45.0",
+        sha256: sha,
+        available: true,
+        source: "remote",
+        source_url: url,
+        fetched_at: fetchedAt,
+      }),
+      source_url: url,
+      fetched_at: fetchedAt,
+      reused: true,
+    }));
+    const client = makeClient({
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [],
+        jobs: [],
+        packages: ["git"],
+        package_details: [packageView({ name: "git", arch: "arm64", available: false, version: "", sha256: "" })],
+      })),
+      fetchManagedPackage,
+    });
+    render(<NodesPage client={client} />);
+
+    const section = await screen.findByLabelText("受管软件包");
+    fireEvent.click(within(section).getByRole("button", { name: "从 URL 下载并校验" }));
+    const dialog = screen.getByRole("dialog", { name: "从 URL 下载并校验受管包" });
+    fireEvent.change(within(dialog).getByLabelText("包版本"), { target: { value: "2.45.0" } });
+    fireEvent.change(within(dialog).getByLabelText("包 HTTPS URL"), { target: { value: url } });
+    fireEvent.change(within(dialog).getByLabelText("包 SHA-256"), { target: { value: sha } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "下载并校验" }));
+
+    const status = await screen.findByRole("status", { name: "受管包拉取结果" });
+    expect(status.textContent).toContain("reused");
+    expect(status.textContent).toContain("直接复用");
+    expect(status.textContent).not.toContain("非复用");
+    expect(fetchManagedPackage).toHaveBeenCalledWith({
+      name: "git",
+      arch: "arm64",
+      version: "2.45.0",
+      url,
+      sha256: sha,
+    });
+  });
+
+  it("受管层未启用（enabled=false）时不出现受管软件包区块", async () => {
+    const client = makeClient({
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: false,
+        profiles: [],
+        jobs: [],
+        packages: [],
+      })),
+      fetchManagedPackage: vi.fn(),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(client.getManagedNodes).toHaveBeenCalled());
+    expect(screen.queryByLabelText("受管软件包")).toBeNull();
+  });
+
+  it("恢复只读模式下禁用在线拉取入口并说明原因", async () => {
+    const client = makeClient({
+      health: vi.fn(async () => ({
+        status: "ok",
+        mode: "recovery",
+        read_only: true,
+        installation_id: "inst-1",
+        schema_version: 12,
+        version: "0.2.5",
+      })),
+      getManagedNodes: vi.fn(async (): Promise<ManagedNodesView> => ({
+        enabled: true,
+        profiles: [],
+        jobs: [],
+        packages: ["hc"],
+        package_details: [packageView()],
+      })),
+      fetchManagedPackage: vi.fn(),
+    });
+    render(<NodesPage client={client} />);
+
+    const section = await screen.findByLabelText("受管软件包");
+    await waitFor(() => expect(section.textContent).toContain("受管包在线拉取已禁用"));
+    expect(within(section).queryByRole("button", { name: "从 URL 下载并校验" })).toBeNull();
+    expect(section.textContent).toContain("恢复只读模式");
+  });
+
+  it("老服务端只给包名清单（无 package_details）时按 3 包 × 2 架构列出空行，客户端没有拉取方法时不给入口", async () => {
+    const client = makeClient();
+    render(<NodesPage client={client} />);
+
+    const section = await screen.findByLabelText("受管软件包");
+    expect(within(section).getAllByRole("listitem")).toHaveLength(6);
+    expect(within(section).queryByRole("button", { name: "从 URL 下载并校验" })).toBeNull();
+    expect(section.textContent).toContain("当前客户端不支持受管包在线拉取");
+  });
+
+  it("受管节点上的观测结果也按数组展示 claude / pi 与认证检查（不外挂白名单）", async () => {
+    const client = makeClient({
+      listNodeCapabilities: vi.fn(async () => [
+        capability({
+          tools: [
+            { name: "codex", version: "0.42.0", available: true },
+            { name: "claude", version: "2.0.1", available: true },
+            { name: "pi", version: "", available: false, detail: "path=none source=none" },
+          ],
+          auth: [
+            { name: "codex-login", present: true, detail: "status=logged-in" },
+            { name: "codex-auth", present: true },
+            { name: "claude-auth", present: true, detail: "mode=0600" },
+            { name: "pi-auth", present: false, detail: "missing" },
+          ],
+        }),
+      ]),
+    });
+    render(<NodesPage client={client} />);
+    await waitFor(() => expect(screen.getByText("本机")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
+    fireEvent.click(screen.getByRole("button", { name: /能力快照记录/ }));
+
+    const list = await screen.findByLabelText("CLI 探测");
+    const rowOf = (label: string) => {
+      const row = within(list).getByText(label).closest("li");
+      if (!row) throw new Error(`缺少 CLI 行：${label}`);
+      return row;
+    };
+
+    const claudeRow = rowOf("Claude Code（claude）");
+    expect(claudeRow.textContent).toContain("可用");
+    expect(claudeRow.textContent).toContain("版本 2.0.1");
+    expect(claudeRow.textContent).toContain("claude 凭据文件：已找到凭据");
+    expect(claudeRow.textContent).toContain("mode=0600");
+
+    const codexRow = rowOf("Codex（codex）");
+    expect(codexRow.textContent).toContain("版本 0.42.0");
+    expect(codexRow.textContent).toContain("codex 登录状态：已登录");
+    expect(codexRow.textContent).toContain("codex 凭据文件：已找到凭据");
+
+    const piRow = rowOf("Pi（pi）");
+    expect(piRow.textContent).toContain("不可用");
+    expect(piRow.textContent).toContain("版本 未报告");
+    expect(piRow.textContent).toContain("pi 凭据文件：未找到凭据");
+
+    // 认证检查汇总行与 CLI 行都来自服务端的 auth 数组。
+    const section = screen.getByLabelText("能力快照记录");
+    expect(section.textContent).toContain("认证检查");
   });
 });
