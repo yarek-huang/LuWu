@@ -17,7 +17,7 @@
 - `publish-image.yml` 只监听 `release: published`（**人工**把草稿改成公开），不监听任何
   分支、标签或 PR：推标签不会触发它，建草稿也不会。
 
-所以：推 `build/x` 只有一次 CI（由 `build.yml` 调起来），打 `v0.1.0` 标签也只有一次构建，
+所以：推 `build/x` 只有一次 CI（由 `build.yml` 调起来），打 `v0.2.5` 这样的版本标签也只有一次构建，
 不会出现「分支一条流水线、标签又一条流水线」各跑一遍的情况。镜像构建也一样——它长在
 `build.yml` 里，跟着那次构建一起跑，没有第二个入口。
 
@@ -58,6 +58,19 @@
 不跟浮动大版本：旧大版本的 `checkout` 会把 `github.sha` 原样丢给 `git fetch`，在 SHA-256
 对象格式的仓库上直接报 `couldn't find remote ref`，所有作业第一步就全挂。大版本不是稳定
 契约，改动集中在三处 `uses:`，升级就是各改一行。
+
+### 作业超时
+
+每个**普通** `runs-on` 作业都写了 `timeout-minutes`，卡住的构建不会一直占着运行器：
+
+| 工作流 | 作业与超时（分钟） |
+| --- | --- |
+| `ci.yml` | web 15、desktop 15、go 15 |
+| `build.yml` | prepare 10、build 45、aggregate 15、docker 30、docker_bundle 15 |
+| `release.yml` | verify 10、release 20 |
+| `publish-image.yml` | verify 15、publish 20 |
+
+通过 `uses:` 调用的可复用工作流作业（`build.yml` 里的 `ci`、`release.yml` 里的 `build`）**不**加——GitHub 的语法不支持在调用作业上写 `timeout-minutes`，超时由被调用工作流自己的作业控制。
 
 ## 4. 锁文件与 npm 源
 
@@ -158,11 +171,16 @@ node desktop/scripts/pack-release.mjs --os mac --arch arm64
   `notarize` / `certificateFile` 之类的字段；任何一条被改过就直接失败。
 - 打包后核对 `desktop/dist`：预期的安装器一件不少、一件不空；出现名字对不上的
   `LuWu-*` 文件（例如少了 `-x64`）就失败。
+- **macOS 打包失败重试**：GitHub 的 macOS 运行器偶发 `hdiutil: couldn't eject "disk2" -
+  Resource busy`（dmgbuild 报 `Unable to detach device cleanly`），会让整条 Release 失败。
+  `pack-release.mjs` 只在 mac 目标上、`electron-builder` 退出码非 0 时最多再试 2 次（共 3 次
+  尝试），每次重试前清掉 `desktop/dist`、退避 3 秒 × 第几次（3s、6s）；进程起不来不重试，
+  其他平台失败就是失败。
 
 ### 为什么产物名要写死
 
 electron-builder 的默认命名对 x64 会省略 `-x64`，于是 macOS 上会出现
-`LuWu-0.1.0.dmg` 与 `LuWu-0.1.0-arm64.dmg` 并排——分不清架构，两个架构还可能互相覆盖。
+`LuWu-0.2.5.dmg` 与 `LuWu-0.2.5-arm64.dmg` 并排——分不清架构，两个架构还可能互相覆盖。
 所以 `artifactName` 里的版本、平台、架构全部写成字面量，只留 `${ext}` 给 electron-builder：
 
 ```
@@ -175,14 +193,14 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 
 | 场景 | 来源 | 规则 |
 | --- | --- | --- |
-| 版本标签 | `v0.1.0` | 必须 `v` 开头，后面是**严格**语义化版本：`MAJOR.MINOR.PATCH`，可带 `-rc.1` 形式的预发布后缀；不许前导零（`01.2.3`）、不许 build metadata（`+abc`）、不许 `v1.2` |
+| 版本标签 | `v0.2.5` | 必须 `v` 开头，后面是**严格**语义化版本：`MAJOR.MINOR.PATCH`，可带 `-rc.1` 形式的预发布后缀；不许前导零（`01.2.3`）、不许 build metadata（`+abc`）、不许 `v1.2` |
 | 手动/被复用调用 | `inputs.version` | 同上，但不带 `v` 前缀 |
 | 构建分支 | `desktop/package.json` | 清单里已经定死的版本 |
 
 标签或输入的版本号只经**环境变量**进入脚本（`TAG` / `REQUESTED_VERSION`），绝不拼进命令行。
 解析出的版本写进 `desktop/package.json` 与 `desktop/package-lock.json`
 （`.github/scripts/set-desktop-version.mjs`），因为 electron-builder 的版本来自清单，
-不改清单打出来的包还叫 `0.1.0`。写版本号时会核对 `electron` 与 `electron-builder` 仍是
+不改清单打出来的包还是清单里的旧版本号。写版本号时会核对 `electron` 与 `electron-builder` 仍是
 精确锁定的版本，防止顺手改坏工具链。
 
 ## 7. 汇总校验
@@ -244,7 +262,7 @@ LuWu-<版本>-<平台>-<架构>.${ext}
   本次版本。三个都用 `docker build --label` 写在命令行上，不依赖 Dockerfile 里的 ARG。
   真实版本同时用 `--build-arg LUWU_VERSION=<版本>` 传进 Dockerfile（#41 的约定，参数名写在
   `docker-manifest.mjs` 一处），所以镜像自己声明的 version 与命令行上的 `--label` 是同一个值，
-  不靠 Dockerfile 里的默认值 `0.1.0`。本仓库是 SHA-256 对象格式，`github.sha` 与
+  不靠 Dockerfile 里的默认值（`ARG LUWU_VERSION`，当前是 `0.2.4`）。本仓库是 SHA-256 对象格式，`github.sha` 与
   `repos/<repo>/commits/v<版本>` 给出的提交号都是 64 位，`assertRevision` 认 40 位与 64 位两种。
 - **只 inspect / save，绝不运行**：`docker image inspect` 核对架构、非 root `10001`、
   健康检查（`Healthcheck.Test` 不是 `NONE`）、OCI 标注与入口，然后 `docker save | gzip`。
@@ -285,15 +303,21 @@ LuWu-<版本>-<平台>-<架构>.${ext}
 4. **合成多架构**：逐架构推 `ghcr.io/yarek-huang/luwu:<版本>-amd64` / `-arm64` 拿到 digest，
    再用 `docker buildx imagetools create` 用两个 digest 合成**精确版本**的多架构清单
    `ghcr.io/yarek-huang/luwu:<版本>`——不是把两个标签凑一起，而是一个真正的 manifest list。
-5. **浮动标签只在当前正式最新发布**：`latest`、`<major>.<minor>`、`<major>` 要过三道门才
-   打——`github.event.release.prerelease` 为假、版本号本身不是语义版本预发布（`${VERSION#*-}`
-   等于 `$VERSION`，即没有 `-rc.1` 之类后缀）、并且 `releases/latest` 的 `tag_name` 就是本次
-   标签。**两种预发布都被排除**：GitHub 标了 prerelease 的不打，标签本身是语义版本预发布的
-   也不打，补发旧版本同样不打（那时 `releases/latest` 不是它）。脚本里再拦一道——
-   `FLOATING=true` 配上带预发布后缀的版本会直接失败。
+5. **浮动标签按最高稳定 SemVer 判定**：`latest`、`<major>.<minor>`、`<major>` 只在本次
+   发布是「已公开稳定 Release 里版本最高的那个」时才打——`github.event.release.prerelease`
+   为假、版本号本身不是语义版本预发布（`${VERSION#*-}` 等于 `$VERSION`，即没有 `-rc.1` 之类
+   后缀），并且本次版本 `>=` 仓库里所有已公开稳定 Release 的最高版本。判定由
+   `.github/scripts/should-tag-floating.mjs` 做：`publish-image.yml` 用
+   `gh api --paginate repos/$GITHUB_REPOSITORY/releases` 取全部 Release 列表交给脚本，脚本
+   只认 `vMAJOR.MINOR.PATCH` 的稳定标签并按 SemVer 数值比较（预发布标签不参与最高版本的
+   比较）。**不再看 GitHub 的「latest release」指针**——它只认「时间上最近公开」的那个，补发
+   旧版本时（如 0.2.4 公开后才把 0.2.3 的草稿转公开）它会让浮动标签倒挂回旧版本。
+   两种预发布都被排除：GitHub 标了 prerelease 的不打，标签本身是语义版本预发布的也不打；
+   补发旧版本因为低于最高稳定版本也不打。脚本里再拦一道——`FLOATING=true` 配带预发布后缀的
+   版本会直接失败。
    **不同 Release 的推送排成一队**：`concurrency.group` 是固定组名 `luwu-ghcr-publish`
-   （不跟着 `github.ref` 走），否则两个 Release 会各自读 `releases/latest` 再各自覆盖浮动
-   标签，stable 可能被写回旧版本；`cancel-in-progress: false`，推送不会中途被打断。
+   （不跟着 `github.ref` 走），否则两个 Release 会各自判定再各自覆盖浮动标签；
+   `cancel-in-progress: false`，推送不会中途被打断。
 6. **认证只出现在推送作业**：`docker login ghcr.io` 只出现一次，用的就是
    `github.token`（`packages: write`），校验作业里没有它。不引用任何 `secrets.`。
 7. **禁止执行镜像内容**：没有 `docker run`、没有 `docker exec`，也没有 `eval` 或
@@ -350,8 +374,10 @@ go run github.com/rhysd/actionlint/cmd/actionlint@latest
 `internal/ci` 里断言的是本文档写下的每一条硬约束：触发条件不双跑、顶层只读、只有发布
 作业能写、只有推送作业能写 `packages`、`--publish never` 与签名变量清空、`run` 步骤里没有
 表达式插值、只钉官方 action 到精确版本、只用标准公开运行器（含 `ubuntu-24.04-arm`）、
-矩阵与产物清单一致、镜像只 `docker image inspect` / `docker save` 而绝不运行、浮动标签只在
-当前正式最新发布上打、文档在位。
+每个普通 `runs-on` 作业都带 `timeout-minutes`（可复用工作流调用作业除外，GitHub 语法不支持）、
+矩阵与产物清单一致、镜像只 `docker image inspect` / `docker save` 而绝不运行、浮动标签按最高
+稳定 SemVer 判定（不再看 GitHub 的 latest release 指针；脚本对补发旧版 / 预发布不打、`FLOATING=true` 配
+预发布版本直接失败）、文档在位。
 
 ## 13. 未在本轮验证的部分
 

@@ -2,14 +2,16 @@
 
 [手册目录](README.md) · [SSH 隧道](ssh.md) · [项目与仓库](../usage/project.md) · [Bot 与编码程序](../usage/bot.md)
 
-**默认启动时服务不连接任何节点。** 管理员可按需启用下面两种方式。
+**默认启动不会自动连接任何节点，但托管节点能力从 `v0.2.3` 起默认启用。** 节点要由你在节点页登记；登记后按下面两种方式之一接通。
 
 | 接入方式 | 启动参数 | 适用场景 |
 | --- | --- | --- |
-| 手工准备 | `--runtime-config FILE` | 已配置好的 SSH 别名或本机 hc 端点 |
-| [中央托管](managed-nodes.md) | `--managed-nodes-dir DIR` | 从中央准备 Linux 执行环境和仓库 |
+| [中央托管](managed-nodes.md)（默认启用） | 不用加参数（托管目录默认 `<数据目录>/managed`）；也可 `--managed-nodes-dir DIR` 指定目录；`--disable-managed-nodes` 关闭 | 从中央准备 Linux 执行环境和仓库 |
+| 手工静态接入 | `--runtime-config FILE` | 已配置好的 SSH 别名或本机 hc 端点 |
 
 同时启用时，静态配置与托管节点使用不同的节点 ID 和连接引用。真实双机验收仍待完成。
+
+受管软件包（`hc` / `git` / `codex`）不必手工拷进目录：节点页的「受管软件包」区块可以「从 URL 下载并校验」——填包架构、版本、HTTPS 地址与 SHA-256，服务端边下载边校验摘要，通过后才落盘并标记来源为「在线缓存」（`hc` 固定在 `0.1.23`）；手工预置的包来源显示「手工预置」。详见 [托管节点](managed-nodes.md)。
 
 Docker 部署时，`--managed-nodes-dir` 填容器内的挂载路径（如 `/srv/luwu-managed`）：宿主上的托管目录要归容器用户 `10001:10001` 所有、目录 `0700`，无口令 SSH 私钥（`0600`）放在其中的 `keys/` 下，再把宿主目录挂进容器。宿主机准备命令与 `compose.yaml` 片段见[托管节点](managed-nodes.md)与 [Docker 部署](docker.md)。
 
@@ -75,8 +77,9 @@ Docker 部署时把配置文件只读挂载进容器，并在 `command` 里加�
 
 ## 3. 终端与派发的现状
 
-- 两种接入方式均未启用时，`/api/v1/terminals/ws`、`/api/v1/terminal-sessions/*` 都返回 `503`（`TERMINAL_UNAVAILABLE`），派发接口同样 `503`。默认拒绝，而不是伪造一个终端。
-- 给出配置后，终端源、节点探测与派发端口经同一条节点连接工作；节点身份未确认时终端仍不可写，已结束的记录不可交互。
+- 两种接入方式同时被关掉时（加了 `--disable-managed-nodes` 又没给 `--runtime-config`），`/api/v1/terminals/ws`、`/api/v1/terminal-sessions/*` 都返回 `503`（`TERMINAL_UNAVAILABLE`），派发接口同样 `503`。默认拒绝，而不是伪造一个终端。
+- 接入后，终端源、节点探测、派发端口与停止动作（`StopPort`）经同一条节点连接工作；`luwu serve` 启动时会按接入的节点连接装配停止端口（`cmd/luwu` 的 `nodeStopPort`，经同一个连接池调用 `StopAndInspect` / `Interrupt`），没接入节点时停止请求如实返回 `pending`。节点身份未确认时终端仍不可写，已结束的记录不可交互。
+- 节点观测会探测 `hc`、`git`、`codex`、`claude`、`pi` 与 `luwu-node` 是否可用及版本，并检查 `codex-login` / `codex-auth` / `claude-auth` / `pi-auth` 凭据文件是否存在（只看存在性与权限，不读内容）；页面「CLI 探测」按服务端返回的数组展示。
 - 预检与派发仍需可信的节点观测与已确认的预检凭据。
 
 ## 4. 手工接入准备
@@ -97,4 +100,4 @@ Docker 部署时把配置文件只读挂载进容器，并在 `command` 里加�
 
 ## 6. 尚未验证
 
-真实 SSH 连接、主机身份变化、`hc` 版本与接口、三款编码 CLI（Claude Code、Codex、Pi）的状态覆盖、断网与重启恢复，都还没有实机验收记录。本轮安装到「服务能跑、两端能独立登录」为止。
+真实 SSH 连接、主机身份变化、`hc` 版本与接口、三款编码 CLI（Claude Code、Codex、Pi）的状态覆盖、断网与重启恢复，都还没有实机验收记录；只装到「服务能跑、两端能独立登录」不需要这些。

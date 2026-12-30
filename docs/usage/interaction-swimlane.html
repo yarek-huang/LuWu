@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LuWu 交互流程泳道图 · v0.1.3</title>
+<title>LuWu 交互流程泳道图 · 0.2.5</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
@@ -196,7 +196,7 @@
 <header class="topbar">
   <div class="brand">
     <h1>LuWu 交互流程泳道图</h1>
-    <p>从空机、空库到验收结束 · 含旁枝末节 · 对照 v0.1.3（c4fc2b7） · <a href="README.md" style="color:#2b4b8f">使用手册</a> · <a href="interaction.md" style="color:#2b4b8f">文字版总览</a></p>
+    <p>从空机、空库到验收结束 · 含旁枝末节 · 对照 0.2.5 界面（更新到 #98；新增能力另见 <a href="interaction.md#运行控制与工作台减摩92–98" style="color:#2b4b8f">交互流程总览</a>） · <a href="README.md" style="color:#2b4b8f">使用手册</a> · <a href="interaction.md" style="color:#2b4b8f">文字版总览</a></p>
   </div>
   <div class="tabs" role="tablist">
     <button type="button" id="tab-main" class="is-active" role="tab" aria-selected="true">主流程（00 → 10）</button>
@@ -295,9 +295,9 @@ const MAIN = {
       d: ['「换取会话」输入框粘一次性引导凭据或配对凭据（两者走同一个 bootstrap）。若服务启用了登录口令，会额外出现「管理员口令 → 口令登录」。失败在表单下方 role=alert 提示；凭据不写进网址与存储。'],
       api: ['GET /session/methods', 'POST /session/bootstrap', 'POST /session/password'],
       br: ['凭据过期 / 已用 / 写错 → 401，提示重试', '口令失败 → 表单内提示（节流）'] },
-    { id: 'p1-boot', p: 'p1', l: 'svc', k: 'auto', t: '校验一次性凭据', n: '引导 30 分钟；配对 5 分钟；只能用一次',
-      d: ['引导凭据来自首次启动窗口；配对凭据来自已登录的另一端。成功后下发会话 Cookie 与 CSRF 令牌。默认会话上限 12 小时、空闲上限 4 小时。'],
-      api: ['POST /api/v1/session/bootstrap'], br: ['至少保留一个有效会话；全用完需重启服务再取凭据'] },
+    { id: 'p1-boot', p: 'p1', l: 'svc', k: 'auto', t: '校验一次性凭据', n: '启动凭据首次登录前有效；按需签发 30 分钟；配对 5 分钟；只能用一次',
+      d: ['引导凭据来自首次启动窗口（首次安装时首次登录前有效，按需 `luwu bootstrap` 签发的是 30 分钟）；配对凭据来自已登录的另一端。成功后下发会话 Cookie 与 CSRF 令牌。默认会话最长 720 小时（30 天）、空闲 168 小时（7 天）。'],
+      api: ['POST /api/v1/session/bootstrap'], br: ['至少保留一个有效会话；全用完时用 `luwu bootstrap` 签发新凭据（免重启）'] },
     { id: 'p1-pair', p: 'p1', l: 'svc', k: 'step', t: '另一端签发配对凭据', n: 'POST /session/pairing-credentials（5 分钟）',
       d: ['已登录的一端在「本端会话」里点「生成配对凭据」，另一端把它粘进同一个输入框。再次生成会让上次未用的作废。'],
       api: ['POST /api/v1/session/pairing-credentials'] },
@@ -326,7 +326,7 @@ const MAIN = {
     /* ---- 03 铺地基 ---- */
     { id: 'p3-node', p: 'p3', l: 'you', k: 'step', t: '登记节点', n: '节点页 → 显示名 + 允许的根目录',
       d: ['节点代表一台能执行工作的机器（本机或远程）。填显示名与允许的根目录（绝对路径，不含 . / ..）。'],
-      api: ['POST /api/v1/nodes', 'PATCH /api/v1/nodes/{id}（改节点仅 API）'] },
+      api: ['POST /api/v1/nodes', 'PATCH /api/v1/nodes/{id}（节点页「编辑节点」）'] },
     { id: 'p3-probe', p: 'p3', l: 'you', k: 'step', t: '加端点 + 发起检查', n: '节点详情 → 端点 → 发起检查 / 节点速览里也可发起',
       d: ['节点可以有多条连接入口（connection_ref）。发起检查后由节点自己上报能力观测 → 生成可信能力快照。'],
       api: ['POST /api/v1/nodes/{id}/endpoints', 'POST /api/v1/nodes/{id}/checks'] },
@@ -340,7 +340,7 @@ const MAIN = {
       d: ['项目列表整行点击选中（或「查看项目」），↑↓ 在行间切换；从侧栏子入口进入时按当前项目直达对应页签。所有 ID、路径、HEAD 都带一键复制；节点 / 仓库 / 绑定是可点开速览的实体芯片。'] },
     { id: 'p3-repo', p: 'p3', l: 'svc', k: 'step', t: '登记逻辑仓库', n: '逻辑仓库标识 + 默认基线（可选）',
       d: ['逻辑仓库独立于机器与目录；同一逻辑仓库可在多个节点上有副本。'],
-      api: ['POST /api/v1/projects/{id}/repositories', 'POST /projects/{id}/repositories/{repoID}/aliases（别名仅 API）'] },
+      api: ['POST /api/v1/projects/{id}/repositories', 'POST /projects/{id}/repositories/{repoID}/aliases（仓库行「添加远程来源」）'] },
     { id: 'p3-binding', p: 'p3', l: 'svc', k: 'step', t: '登记仓库绑定（待确认）', n: '选节点 + 逻辑仓库 + 节点上的目录，confirmed:false',
       d: ['绑定 = 某逻辑仓库在某节点上的具体副本位置。界面登记时固定以「待确认」落库，页面打「待确认」徽标，人工去确认 HEAD 与是否有未提交改动。'],
       api: ['POST /api/v1/projects/{id}/bindings'], br: ['revision 冲突 → 重读后再提交'] },
@@ -350,9 +350,9 @@ const MAIN = {
     { id: 'p3-bot', p: 'p3', l: 'svc', k: 'step', t: '新建 Bot + 首版配置', n: '名字 / 角色 / 编程工具名 / 并发名额；scope · tool · allowed_tools · cost_source · budget',
       d: ['Bot 是可复用的 AI 角色，身份独立于编码工具与节点。首版配置固定为必填项：scope=[.]、tool interactive-pty、allowed_tools、cost_source=subscription、budget 三段。'],
       api: ['POST /api/v1/projects/{id}/bots', 'POST /api/v1/bots/{id}/versions（不可变版本）'],
-      br: ['Bot 启停 / 并发上限修改：PATCH /bots/{id}，界面暂无入口'] },
-    { id: 'p3-api', p: 'p3', l: 'svc', k: 'api', t: '仅 API：材料与改配置', n: '材料管理、项目/仓库/绑定删除都还没进界面',
-      d: ['后端有接口但 v0.1 界面没有入口的部分：项目材料（新增版本、授权）、节点与 Bot 的 PATCH 修改入口、项目归档、逻辑仓库/绑定删除。'],
+      br: ['Bot 启停 / 调整并发 / 改名：Bot 卡片上的按钮（PATCH /bots/{id}）'] },
+    { id: 'p3-api', p: 'p3', l: 'svc', k: 'step', t: '项目材料与就地修改（#65 / #68）', n: '材料页签 · 编辑节点 / 编辑 Bot / 归档恢复都已在界面',
+      d: ['项目页「项目材料」页签登记材料、追加版本、授予 / 撤回读取授权；节点与 Bot 的修改入口、项目 / 逻辑仓库 / 绑定 / Bot / 材料 / 任务的归档与恢复都有页面入口（#81–#84）。'],
       api: ['GET/POST /projects/{id}/materials', 'POST /materials/{id}/versions', 'POST /materials/{id}/versions/{revision}/authorization'] },
 
     /* ---- 04 建任务 ---- */
@@ -362,7 +362,7 @@ const MAIN = {
       d: ['验证方式四选：automated_test 自动化测试 / manual_test 人工测试 / manual_review 人工评审 / mixed 混合验证。提交前界面和服务端都会要求至少一个「必需」验收项。'],
       br: ['没有必需验收项 → 服务端拒绝', '验收项的 input_kind / required_repos 等只在 API 侧'] },
     { id: 'p4-create', p: 'p4', l: 'svc', k: 'auto', t: '任务落库', n: 'state=draft · revision 1 · scope_revision 1',
-      d: ['创建成功即选中该任务，工作台随之加载。任务可 PATCH 修改（界面暂无编辑入口）。'],
+      d: ['创建成功即选中该任务，工作台随之加载。任务可「编辑任务」修改（PATCH）。'],
       api: ['POST /api/v1/projects/{id}/tasks', 'GET /api/v1/tasks/{id}'] },
     { id: 'p4-states', p: 'p4', l: 'svc', k: 'state', t: '任务状态', n: 'draft → accepted / rejected / cancelled',
       d: ['任务以「草稿」开工。验收通过变 accepted，打回变 rejected，取消变 cancelled；显式重开会把任务打回 draft 并保留历史快照。任务列表可筛：全部 / 草稿 / 已验收 / 已打回 / 已取消。'],
@@ -384,7 +384,7 @@ const MAIN = {
       d: ['分工记录：bot_id、binding_id、goal、expected_delivery、required、prerequisites；后续每次尝试都是新 Run。'],
       api: ['POST /api/v1/tasks/{id}/assignments', 'GET /api/v1/assignments/{id}'] },
     { id: 'p5-prereq', p: 'p5', l: 'svc', k: 'state', t: '分工前置条件（三类）', n: 'upstream_delivered / delivery_confirmed / version_available',
-      d: ['前置条件只说明「启动前要满足什么」，不构成自动启动授权；预检会逐条给出 satisfied / reason。界面展示，不提供编辑入口。'],
+      d: ['前置条件只说明「启动前要满足什么」，不构成自动启动授权；预检会逐条给出 satisfied / reason。可在创建分工与「编辑分工」抽屉里增删（三类条件）。'],
       api: ['assignments.prerequisites'] },
 
     /* ---- 06 预检与派发 ---- */
@@ -506,9 +506,9 @@ const MAIN = {
       d: ['每次验收决定都追加到任务决定历史；通过时生成快照记录。'],
       api: ['GET /api/v1/tasks/{id}'], br: ['通过 / 打回 / 重开 / 取消都要求带当前 revision 或令牌'] },
     { id: 'p10-state', p: 'p10', l: 'svc', k: 'state', t: '收尾状态', n: 'accepted · rejected · cancelled · 回到 draft',
-      d: ['任务收尾后保留全部历史、证据、快照与执行记录；归档任务（从活动入口收起、保留历史）在 v0.1 还没有入口。'] },
-    { id: 'p10-api', p: 'p10', l: 'svc', k: 'api', t: '仅 API：候选集 · 证据 · 冲突复评', n: '界面未接入，接口已在',
-      d: ['后端已有而当前界面没有入口的验收动作：候选版本清单（candidate-sets）、证据登记（evidence）、证据冲突复评（evidence-conflicts）、候选与交付可用性检查（availability-checks）、验收输入建议。'],
+      d: ['任务收尾后保留全部历史、证据、快照与执行记录；「归档任务」从活动入口收起并保留历史，状态筛选选「已归档」可找回并恢复。'] },
+    { id: 'p10-api', p: 'p10', l: 'svc', k: 'step', t: '验收台：候选集 · 证据 · 冲突裁决 · 可用性检查（#67 / #98）', n: '人工验收页签里的抽屉与表单；验收视图顶层带 availability_checks',
+      d: ['候选版本清单「装配候选版本清单」抽屉、证据登记「登记验收证据」抽屉、证据冲突「裁决冲突」、候选 / 交付的「记录节点可用性」与证据的可用性检查下拉都已在界面；验收视图随任务事件实时刷新。验收输入建议仍只有接口。'],
       api: ['POST /tasks/{id}/candidate-sets', 'POST /tasks/{id}/evidence', 'POST /tasks/{id}/evidence-conflicts/{cid}/reviews', 'POST /candidates/{id}/availability-checks', 'POST /deliveries/{id}/availability-checks', 'GET /tasks/{id}/acceptance-input-suggestions'] },
   ],
   edges: [
