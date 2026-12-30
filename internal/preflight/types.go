@@ -36,6 +36,13 @@ const (
 	BlockerBindingRequired     = "BINDING_REQUIRED"
 	BlockerBindingUnconfirmed  = "BINDING_NOT_CONFIRMED"
 	BlockerBindingOutOfBounds  = "BINDING_PATH_OUT_OF_BOUNDS"
+	// BlockerNodeArchived, BlockerBindingArchived and BlockerMaterialArchived
+	// are the archived objects of #88: an archived object is a deleted object,
+	// so it is never an input a new distribution is derived from, even when
+	// the row itself is still readable and its remaining fields look fine.
+	BlockerNodeArchived        = "NODE_ARCHIVED"
+	BlockerBindingArchived     = "BINDING_ARCHIVED"
+	BlockerMaterialArchived    = "MATERIAL_ARCHIVED"
 	BlockerNodeIdentityUnknown = "NODE_IDENTITY_UNVERIFIED"
 	BlockerCapabilityRejected  = "NODE_CAPABILITY_REJECTED"
 	BlockerPathOccupied        = "WORKTREE_PATH_OCCUPIED"
@@ -99,6 +106,9 @@ const (
 	OmitBudget       = "budget"
 	OmitUnauthorized = "sensitive_unauthorized"
 	OmitNoContent    = "no_content"
+	// OmitArchived is a material that is logically deleted: its body is never
+	// read, so it can only be listed as omitted.
+	OmitArchived = "archived"
 )
 
 // TaskSection is the goal and acceptance scope the work is judged by.

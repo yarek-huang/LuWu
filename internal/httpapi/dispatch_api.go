@@ -814,7 +814,7 @@ func dispatchError(err error) *apiError {
 		return started(http.StatusUnprocessableEntity, CodePreflightUnusable, refusal.Message)
 	case dispatch.RefusePlanChanged:
 		return started(http.StatusConflict, CodePlanChanged, refusal.Message)
-	case dispatch.RefuseTaskCancelled, dispatch.RefuseTaskArchived:
+	case dispatch.RefuseTaskCancelled, dispatch.RefuseTaskArchived, dispatch.RefuseProjectArchived:
 		return started(http.StatusConflict, CodeConflict, refusal.Message)
 	case dispatch.RefuseBotDisabled, dispatch.RefuseBotConcurrency:
 		return started(http.StatusConflict, CodeConflict, refusal.Message)

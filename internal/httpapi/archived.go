@@ -91,7 +91,14 @@ func (s *Server) liveProject(ctx context.Context, q sqlite.Querier, id string) (
 // an archived one. The archived row is read on purpose: without the archive
 // mark the caller could not tell a deleted repository from a missing one, and
 // the contract answers 409 with the reason instead of a bare 404.
+//
+// The project the repository belongs to is checked first: an archived project
+// is deleted as a whole, so a still live repository under it is not writable
+// either. The project check never comes back here, so the two cannot recurse.
 func (s *Server) liveRepository(ctx context.Context, q sqlite.Querier, projectID, repoID string) (*sqlite.Repository, error) {
+	if _, err := s.liveProject(ctx, q, projectID); err != nil {
+		return nil, err
+	}
 	repo, err := s.repositoryByIDIn(ctx, q, projectID, repoID)
 	if err != nil {
 		return nil, err
@@ -105,6 +112,10 @@ func (s *Server) liveRepository(ctx context.Context, q sqlite.Querier, projectID
 // liveBinding reads a binding for a write, refusing an archived one. Reviving
 // an archived binding is the create call's job (it re-creates the same slot),
 // never an edit of the archived row in place.
+//
+// A binding is only ever a binding of a project onto a repository, so both
+// parents are checked here: archiving a project or a repository deletes the
+// checkout for writing without having to touch every binding row under it.
 func (s *Server) liveBinding(ctx context.Context, q sqlite.Querier, id string) (*sqlite.Binding, error) {
 	binding, err := s.deps.Store.Binding(ctx, q, id)
 	if err != nil {
@@ -113,10 +124,14 @@ func (s *Server) liveBinding(ctx context.Context, q sqlite.Querier, id string) (
 	if binding.ArchivedAt != nil {
 		return nil, archivedConflict(archivedObjectBinding).with("binding_id", binding.ID)
 	}
+	if _, err := s.liveRepository(ctx, q, binding.ProjectID, binding.RepoID); err != nil {
+		return nil, err
+	}
 	return binding, nil
 }
 
-// liveBot reads a bot for a write, refusing an archived one.
+// liveBot reads a bot for a write, refusing an archived one. A bot lives in a
+// project, so an archived project closes its bot for writing as well.
 func (s *Server) liveBot(ctx context.Context, q sqlite.Querier, id string) (*sqlite.Bot, error) {
 	bot, err := s.deps.Store.Bot(ctx, q, id)
 	if err != nil {
@@ -124,6 +139,9 @@ func (s *Server) liveBot(ctx context.Context, q sqlite.Querier, id string) (*sql
 	}
 	if bot.ArchivedAt != nil {
 		return nil, archivedConflict(archivedObjectBot).with("bot_id", bot.ID)
+	}
+	if _, err := s.liveProject(ctx, q, bot.ProjectID); err != nil {
+		return nil, err
 	}
 	return bot, nil
 }
@@ -139,6 +157,9 @@ func (s *Server) liveMaterial(ctx context.Context, q sqlite.Querier, id string) 
 	if material.ArchivedAt != nil {
 		return nil, archivedConflict(archivedObjectMaterial).with("material_id", material.ID)
 	}
+	if _, err := s.liveProject(ctx, q, material.ProjectID); err != nil {
+		return nil, err
+	}
 	return material, nil
 }
 
@@ -146,6 +167,10 @@ func (s *Server) liveMaterial(ctx context.Context, q sqlite.Querier, id string) 
 // task carries — assignments, deliveries, candidates, evidence, conflicts,
 // acceptance, preflights, dispatch and cancel — is a write under it, so this
 // is the gate that stops work being added to a deleted task.
+//
+// The task is read for its project too: an archived project takes its tasks
+// with it, and an existing task under it is no longer a writable target even
+// though its own row is untouched.
 func (s *Server) liveTask(ctx context.Context, q sqlite.Querier, id string) (*sqlite.Task, error) {
 	task, err := s.deps.Store.Task(ctx, q, id)
 	if err != nil {
@@ -154,6 +179,9 @@ func (s *Server) liveTask(ctx context.Context, q sqlite.Querier, id string) (*sq
 	if taskArchived(task) {
 		return nil, archivedConflict(archivedObjectTask).
 			with("task_id", task.ID).with("state", task.State)
+	}
+	if _, err := s.liveProject(ctx, q, task.ProjectID); err != nil {
+		return nil, err
 	}
 	return task, nil
 }

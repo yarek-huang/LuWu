@@ -591,7 +591,7 @@ func (s *Server) handleProjectDistribution(w http.ResponseWriter, r *http.Reques
 				return result{}, apiErr
 			}
 			now := s.nowMS()
-			if apiErr := s.trustDistributionSource(ctx, tx, projectID, repo.ID, remote, sc.actorID, now); apiErr != nil {
+			if apiErr := s.trustDistributionSource(ctx, tx, requestID(r), projectID, repo.ID, remote, sc.actorID, now); apiErr != nil {
 				return result{}, apiErr
 			}
 			if apiErr := s.refuseActiveRuns(ctx, tx, node.ID); apiErr != nil {
@@ -1083,7 +1083,7 @@ func (s *Server) recheckDistribution(ctx context.Context, tx *sql.Tx,
 // logical repository of the project is never re-pointed: that is a conflict for
 // a person, not a merge (§3.2 "远端别名经人确认，fork 不自动合并").
 func (s *Server) trustDistributionSource(ctx context.Context, tx *sql.Tx,
-	projectID, repoID, remote, actorID string, now int64) *apiError {
+	requestID, projectID, repoID, remote, actorID string, now int64) *apiError {
 	owner, err := repositoryAliasOwner(ctx, tx, projectID, remote)
 	if err != nil {
 		return storeError(err)
@@ -1095,6 +1095,13 @@ func (s *Server) trustDistributionSource(ctx context.Context, tx *sql.Tx,
 		return newError(http.StatusConflict, CodeAliasConflict,
 			"这个来源已经记录为项目中另一个逻辑仓库的远端；不按名称合并，请人工核对").
 			with("trusted_remote", remote).with("repo_id", owner)
+	}
+	// An archived logical repository no longer owns its remote (#85). Releasing
+	// its alias rows goes through the same call the other two paths use, so the
+	// release is audited the same way here as when a repository is created with
+	// a remote or an alias is added by hand.
+	if rerr := s.releaseArchivedAliases(ctx, tx, requestID, projectID, remote, actorID, now); rerr != nil {
+		return storeError(rerr)
 	}
 	if ierr := s.deps.Store.InsertRepositoryAlias(ctx, tx, uuid.NewString(), repoID,
 		projectID, remote, actorID, now); ierr != nil {

@@ -1220,15 +1220,21 @@ type createRepositoryAliasRequest struct {
 // An archived repository keeps its history but no longer owns a remote. The
 // claim that follows decides whether the remote is free: a live repository of
 // the same project still keeps it, which the unique index refuses.
-func (s *Server) releaseArchivedAliases(ctx context.Context, tx *sql.Tx, r *http.Request,
-	projectID, remote, actorID string, now int64) error {
+//
+// Every path that claims a remote for a repository — creating a repository with
+// a remote, adding an alias, and a distribution naming its source — calls this
+// first, so all three leave the same audit trail. It takes the request id
+// instead of the request so a caller working inside a transaction that has no
+// HTTP request in hand can use it too.
+func (s *Server) releaseArchivedAliases(ctx context.Context, tx *sql.Tx,
+	requestID, projectID, remote, actorID string, now int64) error {
 	released, err := s.deps.Store.ReleaseArchivedRepositoryAliases(ctx, tx, projectID, remote)
 	if err != nil {
 		return err
 	}
 	for _, repoID := range released {
 		if err := s.deps.Store.AppendAudit(ctx, tx, audit.Event{
-			RequestID: requestID(r), ActorID: actorID, ObjectID: repoID,
+			RequestID: requestID, ActorID: actorID, ObjectID: repoID,
 			Action: audit.ActionRepoAliasRelease, Result: audit.ResultOK,
 			Summary: "已归档逻辑仓库释放远端别名 " + remote,
 		}, now); err != nil {
@@ -1274,7 +1280,7 @@ func (s *Server) handleCreateRepositoryAlias(w http.ResponseWriter, r *http.Requ
 			return result{}, err
 		}
 		now := s.nowMS()
-		if err := s.releaseArchivedAliases(ctx, tx, r, projectID, remote, sc.actorID, now); err != nil {
+		if err := s.releaseArchivedAliases(ctx, tx, requestID(r), projectID, remote, sc.actorID, now); err != nil {
 			return result{}, err
 		}
 		aliasID := uuid.NewString()
