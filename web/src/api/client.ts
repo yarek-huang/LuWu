@@ -999,6 +999,32 @@ export type RunWorktreeCleanupResult = {
   detail?: string;
 };
 
+/**
+ * POST /runs/{id}/first-instruction-deliveries 的回执（#98）：`verdict` 与
+ * `reasons` 是服务端给出的就绪判断，`refused_by` 是本地拒绝原因，`detail`
+ * 是补充说明。`claimed` 为真表示这次写下了唯一的投递 claim。
+ */
+export type FirstInstructionDeliveryView = {
+  run_id: string;
+  claimed: boolean;
+  already_claimed?: boolean;
+  state?: string;
+  verdict: string;
+  reasons: string[];
+  refused_by?: string;
+  sent?: boolean;
+  work_started_reported?: boolean | null;
+  target_address?: string;
+  detail?: string;
+  may_redeliver?: boolean;
+};
+
+/** deliverFirstInstruction 的返回值：回执，以及服务端顺手带回的最新运行视图。 */
+export type DeliverFirstInstructionResult = {
+  run?: RunView;
+  delivery: FirstInstructionDeliveryView;
+};
+
 // ------------------------------------------------------------- 交付与验收
 
 export type DeliveryView = {
@@ -2650,6 +2676,23 @@ export class LuWuClient {
       input,
     );
     return data.bot_slot_release;
+  }
+
+  /**
+   * deliverFirstInstruction 请求服务端尝试投递一次首条任务指令（#98）：
+   * 走既有写请求约定（CSRF + 幂等键），不带 If-Match。回执的 verdict / reasons /
+   * detail 说明这次为什么发了或没发；一旦写下投递 claim，再调用只会读出记录，不会重发。
+   */
+  async deliverFirstInstruction(runId: string): Promise<DeliverFirstInstructionResult> {
+    const data = await this.request<{ run?: RunView; instruction_delivery: FirstInstructionDeliveryView }>(
+      "POST",
+      `/api/v1/runs/${encodeURIComponent(runId)}/first-instruction-deliveries`,
+      {},
+    );
+    return {
+      ...(data.run ? { run: data.run } : {}),
+      delivery: data.instruction_delivery,
+    };
   }
 
   /** cancelTask 记下取消决定与停止意图；它不会自己停掉远端进程。 */

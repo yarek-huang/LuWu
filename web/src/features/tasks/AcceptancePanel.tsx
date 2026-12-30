@@ -45,7 +45,29 @@ import {
   pushToast,
   useAction,
 } from "../ui/controls";
+import { useBusinessEvents } from "../events/eventBus";
 import { BlockerList, type BlockerAction } from "./AssignmentPanel";
+
+/** 任务里某次运行工作树上的已知提交：给「从 Run 带入」用，不新增任何后端接口（#98）。 */
+export type RunHeadOption = {
+  run_id: string;
+  assignment_id?: string;
+  attempt_no?: number;
+  repo_id?: string;
+  branch?: string;
+  head_oid: string;
+  active?: boolean;
+};
+
+/** runHeadLabel 把一次运行工作树的提交写成一个选项：运行 ID、分支与 OID 摘要。 */
+export function runHeadLabel(head: RunHeadOption): string {
+  const parts = [head.run_id];
+  if (typeof head.attempt_no === "number") parts.push(`第 ${head.attempt_no} 次尝试`);
+  if (head.branch) parts.push(head.branch);
+  parts.push(shortOid(head.head_oid));
+  if (head.active) parts.push("仍占用");
+  return parts.join(" · ");
+}
 
 export type AcceptancePanelProps = {
   client: LuWuClient;
@@ -188,6 +210,14 @@ function shortOid(oid: string): string {
   return oid.length > 12 ? `${oid.slice(0, 12)}…` : oid;
 }
 
+/** availabilityCheckOptionLabel 把一条可用性检查摘要成下拉选项：对象、目标节点、OID、结果与时间。 */
+function availabilityCheckOptionLabel(check: AvailabilityCheckView): string {
+  const objectId = check.candidate_id ?? check.delivery_id ?? "—";
+  const result = AVAILABILITY_RESULT_OPTIONS.find((option) => option.value === check.result)?.label ?? check.result;
+  const proof = check.proves_availability ? "可作为证据" : "不能作为证据";
+  return `${check.id} · 对象 ${objectId} · 节点 ${check.target_node_id} · ${check.commit_algorithm} ${shortOid(check.commit_oid)} · ${result} · ${formatTime(check.checked_at)} · ${proof}`;
+}
+
 // ------------------------------------------------------------------- 主面板
 
 export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
@@ -209,11 +239,14 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const [loadedMaterials, setLoadedMaterials] = useState<MaterialView[] | null>(null);
   const [loadedNodes, setLoadedNodes] = useState<NodeView[] | null>(null);
   const [deliveries, setDeliveries] = useState<DeliveryView[]>([]);
+  // 任务里各次运行工作树上已知的提交（免手抄 OID，从 Run 带入用）。
+  const [runHeads, setRunHeads] = useState<RunHeadOption[]>([]);
 
   useEffect(() => {
     let alive = true;
     setLoadedTask(propTask ?? null);
     setDeliveries([]);
+    setRunHeads([]);
     void (async () => {
       let resolvedTask: TaskView | null = propTask ?? null;
       if (!resolvedTask) {
@@ -254,15 +287,40 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
       }
       if (resolvedTask && typeof client.getAssignment === "function") {
         const collected: DeliveryView[] = [];
+        const heads: RunHeadOption[] = [];
         for (const assignment of resolvedTask.assignments ?? []) {
           try {
             const detail = await client.getAssignment(assignment.id);
             for (const delivery of detail?.deliveries ?? []) collected.push(delivery);
+            // 运行工作树上的最新提交：只用既有的 getAssignment + getRun 读取，不新增接口（#98）。
+            for (const summary of detail?.runs ?? []) {
+              if (typeof client.getRun !== "function") break;
+              try {
+                const run = await client.getRun(summary.run_id);
+                const oid = run?.worktree?.head_oid?.trim() ?? "";
+                if (oid === "") continue;
+                heads.push({
+                  run_id: run.run_id,
+                  ...(run.assignment_id ? { assignment_id: run.assignment_id } : {}),
+                  ...(typeof run.attempt_no === "number" ? { attempt_no: run.attempt_no } : {}),
+                  ...(run.repo_id ? { repo_id: run.repo_id } : {}),
+                  ...(run.worktree?.branch ? { branch: run.worktree.branch } : {}),
+                  head_oid: oid,
+                  active: run.active,
+                });
+              } catch {
+                // 单条运行的读取失败不影响其他带入项。
+              }
+              if (!alive) break;
+            }
           } catch {
             // 某条分工读取失败不影响其他分工的交付汇总。
           }
         }
-        if (alive) setDeliveries(collected);
+        if (alive) {
+          setDeliveries(collected);
+          setRunHeads(heads);
+        }
       }
     })();
     return () => {
@@ -298,6 +356,30 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
     void refresh();
   }, [refresh]);
 
+  // 事件流（#98）：task / evidence / 冲突 / 验收类事件到达、且属于当前任务时重读验收视图，
+  // 免得通过令牌（review_token）在服务端已变更后静默过期。事件不带任务归属时不猜，跳过。
+  useBusinessEvents(
+    (batch) => {
+      const relevant =
+        batch.events.length === 0 ||
+        batch.events.some((event) => {
+          if (event.object_id === taskId) return true;
+          const payload = event.payload ?? {};
+          return payload.task_id === taskId;
+        });
+      if (relevant) void refresh();
+    },
+    ["task.", "evidence.", "conflict.", "acceptance.", "candidate_set.", "delivery."],
+  );
+
+  // 任务修订变了（写动作或事件刷新之后）：验收视图的令牌可能随之过期，静默重读一次取新令牌。
+  const viewRevisionRef = useRef<{ taskRevision: number; token: string } | null>(null);
+  viewRevisionRef.current = view ? { taskRevision: view.task_revision, token: view.review_token } : null;
+  useEffect(() => {
+    const current = viewRevisionRef.current;
+    if (current && current.taskRevision !== taskRevision) void refresh();
+  }, [taskRevision, refresh]);
+
   const itemMeta = useMemo(() => {
     const map = new Map<string, TaskView["acceptance_items"][number]>();
     for (const item of task?.acceptance_items ?? []) map.set(item.item_id, item);
@@ -325,6 +407,13 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const candidates = view?.candidates ?? [];
   const evidenceList = view?.evidence ?? [];
   const openConflicts = view?.open_conflicts ?? [];
+  // 可用性检查下选项（#98）：验收视图带回的检查 + 本次会话刚记录过的检查，按 id 去重。
+  const availabilityCheckOptions = useMemo<AvailabilityCheckView[]>(() => {
+    const byId = new Map<string, AvailabilityCheckView>();
+    for (const check of view?.availability_checks ?? []) byId.set(check.id, check);
+    for (const check of Object.values(availabilityChecks)) if (!byId.has(check.id)) byId.set(check.id, check);
+    return [...byId.values()];
+  }, [view, availabilityChecks]);
   // 归档任务 = 逻辑删除（#88）：验收视图只读，通过 / 打回 / 重开 / 证据 / 候选版本 / 冲突裁决都收起。
   // 归档判据统一用父组件传下来的布尔（state === "archived" || archived_at != null，#89），
   // 没传时才退回验收视图里的任务状态；归档项目下的既有任务同样只读。
@@ -841,6 +930,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           repositories={repositories}
           deliveries={deliveries}
           candidates={candidates}
+          runHeads={runHeads}
           onClose={() => setCandidateDrawerOpen(false)}
           onDone={async () => {
             await refresh();
@@ -876,6 +966,8 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           nodes={nodes}
           deliveries={deliveries}
           availabilityChecks={availabilityChecks}
+          availabilityCheckOptions={availabilityCheckOptions}
+          runHeads={runHeads}
           onClose={() => setEvidenceDrawerOpen(false)}
           onDone={async () => {
             await refresh();
@@ -988,10 +1080,12 @@ function CandidateSetDrawer(props: {
   repositories: RepositoryView[];
   deliveries: DeliveryView[];
   candidates: CandidateView[];
+  /** 当前任务里运行工作树上的已知提交：从 Run 带入完整 OID（#98）。 */
+  runHeads?: RunHeadOption[];
   onClose: () => void;
   onDone: () => Promise<void>;
 }): JSX.Element {
-  const { client, taskId, taskRevision, repositories, deliveries, candidates, onClose, onDone } = props;
+  const { client, taskId, taskRevision, repositories, deliveries, candidates, runHeads = [], onClose, onDone } = props;
   const [reason, setReason] = useState("");
   const [entries, setEntries] = useState<CandidateDraftEntry[]>(() => {
     if (candidates.length === 0) return [emptyCandidateEntry()];
@@ -1182,6 +1276,32 @@ function CandidateSetDrawer(props: {
                   onChange={(ev) => updateEntry(entryIndex, { commit_oid: ev.target.value })}
                 />
               </Field>
+              {runHeads.length > 0 && (
+                <Field
+                  label={`从 Run 带入提交（候选 ${n}）`}
+                  hint="用当前任务里某次运行工作树上的最新提交填入提交对象 ID 与算法；仓库与来源交付不自动改。"
+                >
+                  <Select
+                    aria-label={`候选 ${n} 从 Run 带入`}
+                    value=""
+                    onChange={(ev) => {
+                      const head = runHeads.find((item) => item.run_id === ev.target.value);
+                      if (!head) return;
+                      updateEntry(entryIndex, {
+                        commit_oid: head.head_oid,
+                        commit_algorithm: head.head_oid.length === 64 ? "sha256" : "sha1",
+                      });
+                    }}
+                  >
+                    <option value="">选择运行工作树里的提交…</option>
+                    {runHeads.map((head) => (
+                      <option key={head.run_id} value={head.run_id}>
+                        {runHeadLabel(head)}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
               <Field label={`来源类型（候选 ${n}）`}>
                 <Select
                   aria-label={`候选 ${n} 来源类型`}
@@ -1535,6 +1655,10 @@ function EvidenceDrawer(props: {
   nodes: NodeView[];
   deliveries: DeliveryView[];
   availabilityChecks: Record<string, AvailabilityCheckView>;
+  /** 可用性检查下拉候选（验收视图带回 + 本次会话记录的，按 id 去重）；为空时回退到文本输入（#98）。 */
+  availabilityCheckOptions?: AvailabilityCheckView[];
+  /** 当前任务里运行工作树上的已知提交：从 Run 带入完整 OID（#98）。 */
+  runHeads?: RunHeadOption[];
   onClose: () => void;
   onDone: () => Promise<void>;
 }): JSX.Element {
@@ -1552,6 +1676,8 @@ function EvidenceDrawer(props: {
     onClose,
     onDone,
   } = props;
+  const availabilityCheckOptions = props.availabilityCheckOptions ?? Object.values(availabilityChecks);
+  const runHeads = props.runHeads ?? [];
 
   const [suggestions, setSuggestions] = useState<AcceptanceInputSuggestionView[]>([]);
   const [method, setMethod] = useState("automated_test");
@@ -2016,6 +2142,33 @@ function EvidenceDrawer(props: {
                     onChange={(ev) => setRepoRow(index, { commit_oid: ev.target.value })}
                   />
                 </Field>
+                {runHeads.length > 0 && (
+                  <Field
+                    label={`从 Run 带入提交（证据仓库 ${n}）`}
+                    hint="用当前任务里某次运行工作树上的最新提交填入提交对象 ID 与算法；带入后请核对与所选候选 / 交付的提交一致。"
+                  >
+                    <Select
+                      aria-label={`证据仓库 ${n} 从 Run 带入`}
+                      value=""
+                      onChange={(ev) => {
+                        const head = runHeads.find((item) => item.run_id === ev.target.value);
+                        if (!head) return;
+                        setRepoRow(index, {
+                          commit_oid: head.head_oid,
+                          commit_algorithm: head.head_oid.length === 64 ? "sha256" : "sha1",
+                          ...(row.repo_id === "" && head.repo_id ? { repo_id: head.repo_id } : {}),
+                        });
+                      }}
+                    >
+                      <option value="">选择运行工作树里的提交…</option>
+                      {runHeads.map((head) => (
+                        <option key={head.run_id} value={head.run_id}>
+                          {runHeadLabel(head)}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                )}
                 <Field label={`目标节点（证据仓库 ${n}，可选）`}>
                   {nodes.length > 0 ? (
                     <Select
@@ -2044,13 +2197,32 @@ function EvidenceDrawer(props: {
                   label={`可用性检查 ID（证据仓库 ${n}，可选）`}
                   hint="只认节点观测（node_observed）且可取得的检查；客户端自报不能作为可用性证据。"
                 >
-                  <TextInput
-                    aria-label={`证据仓库 ${n} 可用性检查 ID`}
-                    mono
-                    value={row.availability_check_id}
-                    placeholder="例如：chk-1"
-                    onChange={(ev) => setRepoRow(index, { availability_check_id: ev.target.value })}
-                  />
+                  {availabilityCheckOptions.length > 0 ? (
+                    <Select
+                      aria-label={`证据仓库 ${n} 可用性检查 ID`}
+                      value={row.availability_check_id}
+                      onChange={(ev) => setRepoRow(index, { availability_check_id: ev.target.value })}
+                    >
+                      <option value="">不使用可用性检查</option>
+                      {row.availability_check_id !== "" &&
+                        !availabilityCheckOptions.some((check) => check.id === row.availability_check_id) && (
+                          <option value={row.availability_check_id}>{row.availability_check_id}</option>
+                        )}
+                      {availabilityCheckOptions.map((check) => (
+                        <option key={check.id} value={check.id}>
+                          {availabilityCheckOptionLabel(check)}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <TextInput
+                      aria-label={`证据仓库 ${n} 可用性检查 ID`}
+                      mono
+                      value={row.availability_check_id}
+                      placeholder="例如：chk-1"
+                      onChange={(ev) => setRepoRow(index, { availability_check_id: ev.target.value })}
+                    />
+                  )}
                 </Field>
                 <Field label={`输入备注（证据仓库 ${n}，可选）`}>
                   <TextInput

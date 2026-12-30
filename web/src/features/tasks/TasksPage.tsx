@@ -23,6 +23,7 @@ import {
   useAction,
 } from "../ui/controls";
 import { VERIFICATION_METHOD_LABELS, taskStateLabel } from "./AcceptancePanel";
+import { QuickRunDrawer } from "./QuickRunDrawer";
 import { TaskWorkbench } from "./TaskWorkbench";
 
 export type TasksPageProps = {
@@ -121,9 +122,12 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [projectCreateOpen, setProjectCreateOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
+  const [quickOpen, setQuickOpen] = useState(false);
   const create = useAction();
   const createProject = useAction();
   const loadRef = useRef(0);
+  // 快速运行建好任务后要选中的任务：可能同时切了项目，等新项目的任务列表加载完再落选。
+  const pendingSelectRef = useRef<string | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -208,8 +212,10 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
 
   useEffect(() => {
     setTasks(null);
-    setSelectedTaskId(null);
-    void refreshTasks();
+    setSelectedTaskId(pendingSelectRef.current);
+    void refreshTasks().finally(() => {
+      pendingSelectRef.current = null;
+    });
     return () => {
       loadRef.current += 1;
     };
@@ -242,6 +248,33 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     resetCreateForm();
     setCreateOpen(false);
   }, [create.busy, resetCreateForm]);
+
+  // 快速运行建好任务与分工后：切到目标项目（如需）并选中新任务（#98）。
+  const handleQuickRunCreated = useCallback(
+    async (created: TaskView, targetProjectId: string) => {
+      setQuickOpen(false);
+      if (targetProjectId !== projectId) {
+        pendingSelectRef.current = created.id;
+        setProjectId(targetProjectId);
+        props.onProjectChange?.(targetProjectId);
+        return;
+      }
+      setSelectedTaskId(created.id);
+      props.onSelectTask?.(created.id);
+      await refreshTasks();
+    },
+    [projectId, props.onProjectChange, props.onSelectTask, refreshTasks],
+  );
+
+  // 工作台里换了任务（复制任务结构后「打开新任务」）：选中它并刷新左列（#98）。
+  const handleOpenTask = useCallback(
+    (nextTaskId: string) => {
+      setSelectedTaskId(nextTaskId);
+      props.onSelectTask?.(nextTaskId);
+      void refreshTasks();
+    },
+    [props.onSelectTask, refreshTasks],
+  );
 
   // 新建任务抽屉的脏态：任一输入偏离初始值（标题 / 目标 / 任一验收项字段）。
   const createDirty =
@@ -292,9 +325,12 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   // 「新建任务」随之收起；判据只看项目清单里的 archived_at，未归档项目行为不变。
   const projectArchived = allProjects.some((item) => item.id === projectId && item.archived_at != null);
 
-  // 当前项目归档后就地收起「新建任务」抽屉：切到归档项目时不该继续往它里面写。
+  // 当前项目归档后就地收起「新建任务」与「快速运行」抽屉：切到归档项目时不该继续往它里面写。
   useEffect(() => {
-    if (projectArchived) setCreateOpen(false);
+    if (projectArchived) {
+      setCreateOpen(false);
+      setQuickOpen(false);
+    }
   }, [projectArchived]);
 
   return (
@@ -370,6 +406,11 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             >
               {listCollapsed ? "展开任务列表" : "收起任务列表"}
             </button>
+            {!projectArchived && (
+              <button type="button" className="button" onClick={() => setQuickOpen(true)}>
+                快速运行
+              </button>
+            )}
             {!projectArchived && (
               <button type="button" className="button button--primary" onClick={openCreate}>
                 新建任务
@@ -536,6 +577,8 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                 projectArchived={projectArchived}
                 onOpenDetail={props.onOpenDetail}
                 onPendingBlocksChanged={props.onPendingBlocksChanged}
+                onChanged={() => void refreshTasks()}
+                onOpenTask={handleOpenTask}
               />
             ) : (
               <div className="empty">
@@ -545,6 +588,17 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
             )}
           </div>
         </div>
+      )}
+
+      {!projectArchived && (
+        <QuickRunDrawer
+          client={client}
+          open={quickOpen}
+          projectId={projectId}
+          projects={selectorProjects}
+          onClose={() => setQuickOpen(false)}
+          onCreated={handleQuickRunCreated}
+        />
       )}
 
       <ModalDialog
