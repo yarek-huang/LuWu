@@ -38,14 +38,14 @@ type Refusal string
 
 // 拒绝原因。API 层按它们给出错误码与状态码。
 const (
-	RefuseConfirmation       Refusal = "CONFIRMATION_REQUIRED"
-	RefusePreflightUnusable  Refusal = "PREFLIGHT_UNUSABLE"
-	RefusePlanChanged        Refusal = "PLAN_CHANGED"
-	RefuseTaskCancelled      Refusal = "TASK_CANCELLED"
-	RefuseTaskArchived       Refusal = "TASK_ARCHIVED"
+	RefuseConfirmation      Refusal = "CONFIRMATION_REQUIRED"
+	RefusePreflightUnusable Refusal = "PREFLIGHT_UNUSABLE"
+	RefusePlanChanged       Refusal = "PLAN_CHANGED"
+	RefuseTaskCancelled     Refusal = "TASK_CANCELLED"
+	RefuseTaskArchived      Refusal = "TASK_ARCHIVED"
 	// RefuseProjectArchived 是任务所属项目已归档：归档即逻辑删除，这个项目下的
 	// 既有任务即使自己没被归档，也不能再派发新的执行。
-	RefuseProjectArchived Refusal = "PROJECT_ARCHIVED"
+	RefuseProjectArchived    Refusal = "PROJECT_ARCHIVED"
 	RefuseBotDisabled        Refusal = "BOT_DISABLED"
 	RefuseBotConcurrency     Refusal = "BOT_CONCURRENCY_LIMIT"
 	RefuseActiveRun          Refusal = "ACTIVE_RUN_UNRESOLVED"
@@ -57,6 +57,18 @@ const (
 	RefuseReleaseProofNeeded Refusal = "RELEASE_PROOF_REQUIRED"
 	RefuseNodeUnavailable    Refusal = "NODE_UNAVAILABLE"
 	RefuseAlreadyCancelled   Refusal = "TASK_ALREADY_CANCELLED"
+
+	// #94：停止执行、工作树检查与安全清理的本地拒绝原因。
+	// RefuseInvalidAction 是停止动作不是 interrupt / terminate：不猜，直接拒绝。
+	RefuseInvalidAction Refusal = "INVALID_ACTION"
+	// RefuseStopPending 是这次执行已有停止意图：排队中的首条指令被撤销，也不再发送。
+	RefuseStopPending Refusal = "STOP_INTENT_PENDING"
+	// RefuseRunStillActive 是执行还没有可信的结束/未启动证明：工作树是现场，不清。
+	RefuseRunStillActive Refusal = "RUN_STILL_ACTIVE"
+	// RefuseWorktreeDirty 是工作树里还有未提交或未跟踪的改动：现场保留，不清。
+	RefuseWorktreeDirty Refusal = "WORKTREE_DIRTY"
+	// RefuseWorktreeUnverified 是工作树没有通过归属核对或读不出状态：不清。
+	RefuseWorktreeUnverified Refusal = "WORKTREE_UNVERIFIED"
 )
 
 // Error 是一次本地拒绝，带具体对象 id，便于用户处理。
@@ -116,6 +128,14 @@ type Options struct {
 	// 就等于让一次远程操作写到了控制服务这台机器上的同名路径上——所以只要节点
 	// 不是本机，就必须接上这个接口。
 	Workspaces Workspaces
+	// Stop 是 StopRun 终止远端进程用的节点运行时端口。为空时依次尝试由
+	// Ports 给出的节点运行时（若它同时实现了 StopAndInspect 与 Interrupt）；
+	// 都没有时 StopRun 只持久化停止意图并如实返回 node runtime unavailable，
+	// 绝不把“请求已记录”当停止事实。
+	Stop StopPort
+	// InstructionRetry 是首条任务指令后台就绪重试的退避节奏；零值用
+	// DefaultInstructionRetry。
+	InstructionRetry InstructionRetryPolicy
 }
 
 // DefaultSendTimeout 是一次节点调用的默认时限。取值偏长：超时只会得到 unknown，
@@ -136,6 +156,20 @@ type Service struct {
 
 	restoredMu sync.Mutex
 	restored   map[string]bool
+
+	// stopMu guards the stop port: it is wired once by the assembler after New
+	// (control.Open) and read by every StopRun.
+	stopMu sync.RWMutex
+	stop   StopPort
+
+	// 首条指令的后台就绪重试：每个等待中的 Run 一个 goroutine，加入时登记，
+	// 退出时注销。retryCtx 由 Close 取消，retryWG 让 Close 等到全部退出。
+	retryMu     sync.Mutex
+	retryCtx    context.Context
+	retryCancel context.CancelFunc
+	retryWG     sync.WaitGroup
+	retries     map[string]struct{}
+	closing     bool
 }
 
 // New 创建派发服务。
@@ -152,13 +186,35 @@ func New(deps Options) *Service {
 	if deps.SendTimeout <= 0 {
 		deps.SendTimeout = DefaultSendTimeout
 	}
+	deps.InstructionRetry = deps.InstructionRetry.withDefaults()
+	retryCtx, retryCancel := context.WithCancel(context.Background())
 	return &Service{
 		deps:            deps,
 		gate:            runtime.NewLaunchGate(),
 		instructionGate: runtime.NewInstructionGate(),
 		nodeLocks:       map[runtime.NodeID]*sync.Mutex{},
 		restored:        map[string]bool{},
+		stop:            deps.Stop,
+		retryCtx:        retryCtx,
+		retryCancel:     retryCancel,
+		retries:         map[string]struct{}{},
 	}
+}
+
+// SetStopPort wires the stop port after construction. The assembler calls it
+// before the service serves a request; a nil port leaves the service as it was.
+func (s *Service) SetStopPort(port StopPort) {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if port != nil {
+		s.stop = port
+	}
+}
+
+func (s *Service) stopPort() StopPort {
+	s.stopMu.RLock()
+	defer s.stopMu.RUnlock()
+	return s.stop
 }
 
 func (s *Service) nowMS() int64 { return s.deps.Now().UTC().UnixMilli() }
@@ -667,11 +723,20 @@ func (s *Service) Drive(ctx context.Context, runID string) (Outcome, error) {
 		// 连启动都没有确定回执：没有可核实的会话，谈不上投递首条指令。
 		return out, nil
 	}
-	if _, err := s.DeliverFirstInstruction(ctx, runID); err != nil {
+	outcome, err := s.DeliverFirstInstruction(ctx, runID)
+	if err != nil {
 		// 投递步骤自己的失败不改变已经记录的事实：它不会退回去再发一次启动，
-		// 也不会因为这一步出错就把执行释放掉。
+		// 也不会因为这一步出错就把执行释放掉。就绪状态随时会变，后台按退避继续
+		// 观测，直到写下唯一 claim、执行结束或超时。
 		s.deps.Logger.Log(ctx, slog.LevelWarn, "first_instruction_step_failed", "run_id", runID,
 			"reason", err.Error())
+		s.scheduleFirstInstructionRetry(runID)
+		return out, nil
+	}
+	if outcome.NeedsRetry() {
+		// 真实 CLI 刚拉起时通常还没报出 idle：这一次只有观测，没有投递。
+		// 后台就绪重试会反复用同一个入口再试，claim 一旦写下就立刻停止。
+		s.scheduleFirstInstructionRetry(runID)
 	}
 	return out, nil
 }
@@ -869,6 +934,16 @@ func (s *Service) claimAndSend(ctx context.Context, run *sqlite.Run) (sent bool,
 		}
 		if binding.ArchivedAt != nil {
 			refusal = refuse(RefusePreflightUnusable, "绑定已归档，不能发送")
+			return refusal
+		}
+		// 停止意图先落库：取消或 StopRun 记下的停止意图在同一个事务里重读，
+		// 一个已经要被停下的执行不会再取得发送资格。
+		stops, serr := s.deps.Store.ListStopIntentsForRun(ctx, tx, current.ID)
+		if serr != nil {
+			return serr
+		}
+		if len(stops) > 0 {
+			refusal = refuse(RefuseStopPending, "执行已有停止意图，不再发送")
 			return refusal
 		}
 		worktree, werr := s.deps.Store.WorktreeForRun(ctx, tx, current.ID)
@@ -1152,12 +1227,18 @@ func (s *Service) ReconcileIn(ctx context.Context, tx *sql.Tx, in ReconcileInput
 	now := s.nowMS()
 	conclusion := conclusionOf(decision.Action)
 	reasonsJSON, _ := json.Marshal(decision.Reasons)
+	// An automatic check has no person behind it: ActorID empty leaves
+	// recorded_by NULL instead of pointing at an actor that does not exist.
+	var recordedBy *string
+	if strings.TrimSpace(in.ActorID) != "" {
+		recordedBy = &in.ActorID
+	}
 	if err := s.deps.Store.InsertReconciliation(ctx, tx, sqlite.ReconciliationRecord{
 		ID: recordID, RunID: run.ID, Action: string(decision.Action),
 		Conclusion: &conclusion, EvidenceSource: string(decision.Evidence),
 		TerminalAddress: string(decision.Address), Incarnation: decision.Incarnation.String(),
 		Candidates: int64(decision.Candidates), ReasonsJSON: string(reasonsJSON),
-		ObservedAt: obs.ObservedAt.UTC().UnixMilli(), RecordedBy: &in.ActorID, RecordedAt: now,
+		ObservedAt: obs.ObservedAt.UTC().UnixMilli(), RecordedBy: recordedBy, RecordedAt: now,
 	}); err != nil {
 		return out, err
 	}

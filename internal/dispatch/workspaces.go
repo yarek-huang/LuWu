@@ -31,4 +31,9 @@ type Workspaces interface {
 	//
 	// 一份没读成的状态（Checked 为假）永远不是"干净"：调用方不得把它当作没有残留。
 	Residual(ctx context.Context, nodeID, path string, at time.Time) (gitops.WorktreeStatus, error)
+	// Cleanup 在节点上安全清理一棵已结束尝试的工作树（节点侧的
+	// gitops.CleanupWorktree）。拒绝时返回错误：脏工作树是
+	// gitops.ErrWorktreeDirty，归属/回执不符是 gitops.ErrVerificationFailed，
+	// 越界是 gitops.ErrPathRefused，调用方按 errors.Is 分类，现场一律保留。
+	Cleanup(ctx context.Context, nodeID string, req gitops.CleanupRequest) (gitops.CleanupResult, []string, error)
 }

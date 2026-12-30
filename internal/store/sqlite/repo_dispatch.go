@@ -151,6 +151,18 @@ type Worktree struct {
 	Detail            string
 	CreatedAt         int64
 	UpdatedAt         int64
+	// HeadCheckedAt is when an inspection last observed the worktree's HEAD
+	// (0013). nil means HEAD has never been re-confirmed after preparation.
+	HeadCheckedAt *int64
+	// CleanedAt is when a safe cleanup removed the directory (0013). nil means
+	// the scene has never been cleaned and is still kept.
+	CleanedAt *int64
+	// CleanupDetail is the one line note of the last cleanup attempt; a refused
+	// cleanup leaves its reason here without setting CleanedAt.
+	CleanupDetail string
+	// CleanupResultJSON is the gitops.CleanupResult of the last successful
+	// cleanup, as JSON; "{}" until one happened.
+	CleanupResultJSON string
 }
 
 // ReconciliationRecord is one recorded reconciliation of a run.
@@ -636,18 +648,33 @@ func (s *Store) InsertWorktree(ctx context.Context, q Querier, w Worktree) error
 	return nil
 }
 
+const worktreeSelect = `SELECT id, run_id, node_id, project_id, repo_id, branch, canonical_path, path_key,
+	        baseline_algorithm, baseline_oid, head_algorithm, head_oid, state, detail,
+	        created_at, updated_at, head_checked_at, cleaned_at, cleanup_detail,
+	        cleanup_result_json
+	   FROM worktrees`
+
 // WorktreeForRun loads the worktree of one run.
 func (s *Store) WorktreeForRun(ctx context.Context, q Querier, runID string) (*Worktree, error) {
+	return s.worktreeWhere(ctx, q, ` WHERE run_id = ?`, runID)
+}
+
+// WorktreeByRunForUpdate loads the worktree of one run inside the caller's
+// write transaction. SQLite serializes writers, so the read is already the
+// latest committed row; the name states the intent at the call site.
+func (s *Store) WorktreeByRunForUpdate(ctx context.Context, q Querier, runID string) (*Worktree, error) {
+	return s.worktreeWhere(ctx, q, ` WHERE run_id = ?`, runID)
+}
+
+func (s *Store) worktreeWhere(ctx context.Context, q Querier, where string, arg any) (*Worktree, error) {
 	var w Worktree
 	var headAlgo, headOID sql.NullString
-	err := q.QueryRowContext(ctx,
-		`SELECT id, run_id, node_id, project_id, repo_id, branch, canonical_path, path_key,
-		        baseline_algorithm, baseline_oid, head_algorithm, head_oid, state, detail,
-		        created_at, updated_at
-		   FROM worktrees WHERE run_id = ?`, runID).
+	var headChecked, cleaned sql.NullInt64
+	err := q.QueryRowContext(ctx, worktreeSelect+where, arg).
 		Scan(&w.ID, &w.RunID, &w.NodeID, &w.ProjectID, &w.RepoID, &w.Branch, &w.CanonicalPath,
 			&w.PathKey, &w.BaselineAlgorithm, &w.BaselineOID, &headAlgo, &headOID, &w.State,
-			&w.Detail, &w.CreatedAt, &w.UpdatedAt)
+			&w.Detail, &w.CreatedAt, &w.UpdatedAt, &headChecked, &cleaned, &w.CleanupDetail,
+			&w.CleanupResultJSON)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
@@ -662,7 +689,128 @@ func (s *Store) WorktreeForRun(ctx context.Context, q Querier, runID string) (*W
 		v := headOID.String
 		w.HeadOID = &v
 	}
+	if headChecked.Valid {
+		v := headChecked.Int64
+		w.HeadCheckedAt = &v
+	}
+	if cleaned.Valid {
+		v := cleaned.Int64
+		w.CleanedAt = &v
+	}
 	return &w, nil
+}
+
+// SetWorktreeHeads records the HEAD an inspection observed and when it looked.
+// An empty headOID keeps the previous head value (an inspection that could not
+// read HEAD is not a HEAD of zero); head_checked_at still moves. Only the
+// observed head columns change: path, branch and baseline stay fixed.
+func (s *Store) SetWorktreeHeads(ctx context.Context, q Querier, id, headAlgorithm, headOID string, checkedAt, now int64) error {
+	var algo, oid sql.NullString
+	if headOID != "" {
+		algo = sql.NullString{String: headAlgorithm, Valid: true}
+		oid = sql.NullString{String: headOID, Valid: true}
+	}
+	res, err := q.ExecContext(ctx,
+		`UPDATE worktrees
+		    SET head_algorithm = COALESCE(?, head_algorithm),
+		        head_oid = COALESCE(?, head_oid),
+		        head_checked_at = ?,
+		        updated_at = ?
+		  WHERE id = ?`,
+		algo, oid, checkedAt, now, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: update worktree heads: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkWorktreeCleaned records that a safe cleanup removed the worktree (or
+// found it already absent). It never deletes the row: the scene stays on the
+// record with what the cleanup concluded. The first cleaned_at is kept; a
+// repeated cleanup updates the note and the result only.
+func (s *Store) MarkWorktreeCleaned(ctx context.Context, q Querier, id string, cleanedAt int64, detail, resultJSON string, now int64) error {
+	if resultJSON == "" {
+		resultJSON = "{}"
+	}
+	res, err := q.ExecContext(ctx,
+		`UPDATE worktrees
+		    SET cleaned_at = COALESCE(cleaned_at, ?),
+		        cleanup_detail = ?,
+		        cleanup_result_json = ?,
+		        updated_at = ?
+		  WHERE id = ?`,
+		cleanedAt, detail, resultJSON, now, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: mark worktree cleaned: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RecordWorktreeCleanupNote records why a cleanup refused to touch the scene.
+// It writes the note only: cleaned_at stays NULL, so the scene is still kept
+// and a later, clean attempt is not mistaken for a repeat.
+func (s *Store) RecordWorktreeCleanupNote(ctx context.Context, q Querier, id, detail string, now int64) error {
+	res, err := q.ExecContext(ctx,
+		`UPDATE worktrees SET cleanup_detail = ?, updated_at = ? WHERE id = ?`, detail, now, id)
+	if err != nil {
+		return fmt.Errorf("sqlite: record worktree cleanup note: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ActiveRunsForReconcile returns every active run, oldest first. They are the
+// runs a restarted control service checks without being asked.
+func (s *Store) ActiveRunsForReconcile(ctx context.Context, q Querier) ([]Run, error) {
+	rows, err := q.QueryContext(ctx,
+		runSelect+` WHERE active = 1 ORDER BY created_at ASC, rowid ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list active runs for reconcile: %w", err)
+	}
+	defer rows.Close()
+	return scanRuns(rows)
+}
+
+// RunsAwaitingFirstInstruction returns the active runs whose launch was
+// acknowledged and that still have no first-instruction delivery claim.
+//
+// A run with a stop intent is not waiting for its first instruction: the
+// queued input is revoked, so it is left out rather than retried. An isolated
+// run revoked input the same way and is left out too.
+func (s *Store) RunsAwaitingFirstInstruction(ctx context.Context, q Querier) ([]Run, error) {
+	rows, err := q.QueryContext(ctx,
+		runSelect+` AS r
+		  WHERE r.active = 1 AND r.phase = 'acknowledged' AND r.isolated = 0
+		    AND EXISTS (SELECT 1 FROM launch_attempts a
+		                 WHERE a.run_id = r.id AND a.outcome = 'acknowledged')
+		    AND NOT EXISTS (SELECT 1 FROM run_instruction_deliveries d WHERE d.run_id = r.id)
+		    AND NOT EXISTS (SELECT 1 FROM stop_intents si WHERE si.run_id = r.id)
+		  ORDER BY r.created_at ASC, r.rowid ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: list runs awaiting first instruction: %w", err)
+	}
+	defer rows.Close()
+	return scanRuns(rows)
 }
 
 // SetWorktreeState records the preparation result. Path, branch and baseline

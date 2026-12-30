@@ -41,8 +41,8 @@ func TestLifecycleMigration0011And0012AddColumnsAndKeepTriggers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema version: %v", err)
 	}
-	if version != 12 {
-		t.Fatalf("schema version = %d, want 12 (0012_archive_residual_keys)", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13 (0013_worktree_cleanup, after 0012_archive_residual_keys)", version)
 	}
 
 	wantColumns := map[string][]string{
