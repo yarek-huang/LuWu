@@ -22,6 +22,13 @@ const (
 	PackageLuwuNode = "luwu-node"
 )
 
+// 节点上另行探测的编码工具：只观测在不在、能不能 --version 起来，不归代理安装，
+// 也不进 managedPackages（那会改变 install 可接受的包集合）。
+const (
+	ToolClaude = "claude"
+	ToolPi     = "pi"
+)
+
 // PinnedHCVersion 是固定的 hc 版本。首站运行时与本仓库的文档都钉在它上面，
 // 所以别的版本一律拒绝：一个"差不多"的 hc 不是这一个。
 const PinnedHCVersion = "0.1.23"
@@ -90,20 +97,27 @@ func (n *Node) probeInto(ctx context.Context, home string, resp *Response, evide
 	resp.Auth = checks
 }
 
-// probe 观测全部受管工具与本地认证检查。顺序固定，可以按名字或按下标读。
+// probe 观测全部受管工具、节点上另行探测的编码工具与本地认证检查。顺序固定，
+// 可以按名字或按下标读：
 //
-// 认证检查总是给出两条，缺哪一条都会让"这台机器上没有那个凭据"和"没检查过那个
+//	hc、git、codex、claude、pi、luwu-node
+//
+// 认证检查总是给出四条，缺哪一条都会让"这台机器上没有那个凭据"和"没检查过那个
 // 凭据"变成同一个样子：
 //
 //	codex-login  codex 自己报的登录状态（只报成败，输出丢掉）
 //	codex-auth   ~/.codex/auth.json 在不在、权限位对不对（不读内容）
+//	claude-auth  ~/.claude/.credentials.json 在不在、权限位对不对（不读内容）
+//	pi-auth      ~/.pi/agent/auth.json 在不在、权限位对不对（不读内容）
+//
+// 凭据文件的观测是非阻断的：只记在不在，不参与工具是否可用的判定。
 //
 // 这个节点不看 ~/.ssh：远端认证的私钥属于 git 的凭据，不是"这台机器能不能被
 // 调度"这件事的一部分，去翻它只会碰到与本节点无关的密钥。
 func (n *Node) probe(ctx context.Context, home string) ([]Tool, []AuthCheck) {
-	tools := make([]Tool, 0, len(managedPackages))
-	checks := make([]AuthCheck, 0, 2)
-	for _, name := range []string{PackageHC, PackageGit, PackageCodex, PackageLuwuNode} {
+	tools := make([]Tool, 0, len(managedPackages)+2)
+	checks := make([]AuthCheck, 0, 4)
+	for _, name := range []string{PackageHC, PackageGit, PackageCodex, ToolClaude, ToolPi, PackageLuwuNode} {
 		tool, check := n.tool(ctx, home, name)
 		tools = append(tools, tool)
 		if check != nil {
@@ -111,11 +125,19 @@ func (n *Node) probe(ctx context.Context, home string) ([]Tool, []AuthCheck) {
 		}
 	}
 	checks = append(checks, credentialFileCheck("codex-auth", codexAuthPath(home)))
+	checks = append(checks, credentialFileCheck("claude-auth", claudeAuthPath(home)))
+	checks = append(checks, credentialFileCheck("pi-auth", piAuthPath(home)))
 	return tools, checks
 }
 
 // codexAuthPath 是 codex 的凭据文件：~/.codex/auth.json。
 func codexAuthPath(home string) string { return filepath.Join(home, ".codex", "auth.json") }
+
+// claudeAuthPath 是 claude 的凭据文件：~/.claude/.credentials.json。
+func claudeAuthPath(home string) string { return filepath.Join(home, ".claude", ".credentials.json") }
+
+// piAuthPath 是 pi 的凭据文件：~/.pi/agent/auth.json。
+func piAuthPath(home string) string { return filepath.Join(home, ".pi", "agent", "auth.json") }
 
 // tool 观测一个受管工具：在不在、从哪来、哪个版本、能不能用。
 //
@@ -125,6 +147,9 @@ func codexAuthPath(home string) string { return filepath.Join(home, ".codex", "a
 //	codex    bin/codex 或 PATH 上的 codex 能 --version 起来，并且 `codex login
 //	         status` 说这个节点已经登录（两件事都成立才算可用：起不来的 codex
 //	         与没登录的 codex 都不算）
+//	claude   bin/claude 或 PATH 上的 claude 能 --version 起来（凭据文件只看在不在，
+//	         不参与判定）
+//	pi       bin/pi 或 PATH 上的 pi 能 --version 起来（同上）
 //	hc       受管路径上有可执行的 hc，且安装记录里就是固定的 0.1.23
 //	luwu-node 受管路径上有可执行的 luwu-node
 //
@@ -193,6 +218,18 @@ func (n *Node) tool(ctx context.Context, home, name string) (Tool, *AuthCheck) {
 			tool.Version = version
 		}
 		return tool, nil
+	case ToolClaude, ToolPi:
+		// 这两个工具不归代理安装，只报告"找到可执行文件且 --version 起得来"。
+		version, ok := askVersion(ctx, home, path, name)
+		if !ok {
+			tool.Detail += " version=unknown runnable=false"
+			return tool, nil
+		}
+		tool.Available = true
+		if tool.Version == "" {
+			tool.Version = version
+		}
+		return tool, nil
 	case PackageHC:
 		// 首站只知道 hc 自己的 connect 子命令，不去猜它还有哪些开关：能不能用，
 		// 由"受管路径上有它"与"安装记录就是固定的 0.1.23"两件事回答。
@@ -245,12 +282,12 @@ func probeCodexLogin(ctx context.Context, home, path string) (AuthCheck, bool) {
 	return check, false
 }
 
-// askVersion 问一个工具自己的版本。argv 是这里写死的，只有 git 与 codex 有公认的
-// --version；hc 没有（首站只用它自己的 connect 子命令），所以不在这里猜。
+// askVersion 问一个工具自己的版本。argv 是这里写死的，只有 git、codex、claude 与
+// pi 有公认的 --version；hc 没有（首站只用它自己的 connect 子命令），所以不在这里猜。
 func askVersion(ctx context.Context, home, path, name string) (string, bool) {
 	var args []string
 	switch name {
-	case PackageGit, PackageCodex:
+	case PackageGit, PackageCodex, ToolClaude, ToolPi:
 		args = []string{"--version"}
 	default:
 		return "", false

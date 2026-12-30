@@ -18,20 +18,22 @@ import (
 // wraps in ErrPathRefused. They travel through the node agent's response as
 // they are, so they are turned back into that same sentinel.
 var gitopsRefusals = map[string]bool{
-	"allowed-root-itself":      true,
-	"allowed-root-unresolved":  true,
-	"branch-name":              true,
-	"exists-not-a-directory":   true,
-	"no-allowed-root":          true,
-	"no-branch":                true,
-	"no-final-component":       true,
-	"no-main-copy":             true,
-	"no-worktree-directory":    true,
-	"not-empty":                true,
-	"outside-allowed-root":     true,
-	"parent-unresolved":        true,
-	"worktree-path-unreadable": true,
-	"worktree-path-unusable":   true,
+	"allowed-root-itself":       true,
+	"allowed-root-unresolved":   true,
+	"branch-name":               true,
+	"exists-not-a-directory":    true,
+	"no-allowed-root":           true,
+	"no-branch":                 true,
+	"no-final-component":        true,
+	"no-main-copy":              true,
+	"no-worktree-directory":     true,
+	"not-empty":                 true,
+	"not-in-worktree-container": true,
+	"outside-allowed-root":      true,
+	"parent-unresolved":         true,
+	"worktree-is-symlink":       true,
+	"worktree-path-unreadable":  true,
+	"worktree-path-unusable":    true,
 }
 
 // nodeFailure is one refusal a managed node reported: the reason code it sent
@@ -81,6 +83,10 @@ func sentinelForCode(code string) error {
 	// ErrPathRefused.
 	case nodeagent.CodeBadRequest, nodeagent.CodePathRefused, nodeagent.CodePathNotEmpty:
 		return gitops.ErrPathRefused
+	// A worktree with uncommitted or untracked changes is not cleaned: the
+	// scene is kept and the dispatcher sees the same refusal gitops makes.
+	case nodeagent.CodeWorktreeDirty:
+		return gitops.ErrWorktreeDirty
 	// A scene that did not verify is kept, never deleted, and is not a path
 	// refusal.
 	case nodeagent.CodeHeadMismatch, nodeagent.CodeDirDirty, nodeagent.CodeOwnership:

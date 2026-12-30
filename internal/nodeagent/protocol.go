@@ -24,13 +24,16 @@
 //	{"action":"residual","root":"/srv/luwu","path":"<worktree>","at":"<rfc3339>"}
 //	→ {"status":{...gitops.WorktreeStatus}}
 //
+//	{"action":"cleanup","cleanup":{...gitops.CleanupRequest}}
+//	→ {"cleaned":{...gitops.CleanupResult},"evidence":[...]}
+//
 // 两条读法上的约定，中央必须按它们来：
 //
 //   - 响应永远是一个 JSON 文档写在 stdout 上（一行，行尾换行），无论成败。
 //     失败时 Response.Error 是"原因码: 说明"，Response.Code 是那个原因码，两个都
 //     有；进程退出码只是 0 或 1（1 表示响应里带了 Error），不承载别的含义。
-//   - Prepared 与 Status 两个嵌套结构在 JSON 里总是出现（零值即"这一项与本动作
-//     无关"）。它们没有 omitempty：一个总是出现的字段比"有时不在"更容易核对。
+//   - Prepared、Status 与 Cleaned 三个嵌套结构在 JSON 里总是出现（零值即"这一项与
+//     本动作无关"）。它们没有 omitempty：一个总是出现的字段比"有时不在"更容易核对。
 //
 // 顶层字段名统一 snake_case，与 gitops 里同等意义的字段同名，不另起一套叫法。
 //
@@ -59,7 +62,7 @@ import (
 // AgentVersion 是这个代理自身的版本，随 inventory 报告。
 const AgentVersion = "0.2.4"
 
-// 动作名。请求里的 Action 只能是这五个之一。
+// 动作名。请求里的 Action 只能是这六个之一。
 const (
 	// ActionInventory 报告这台机器的 OS/架构、受管工具与本地认证检查。
 	ActionInventory = "inventory"
@@ -71,6 +74,8 @@ const (
 	ActionPrepare = "prepare"
 	// ActionResidual 读一次尝试工作树的残留改动（gitops.CheckResidualWrites）。
 	ActionResidual = "residual"
+	// ActionCleanup 在一次尝试结束后清理它的工作树（gitops.CleanupWorktree）。
+	ActionCleanup = "cleanup"
 )
 
 // 安装负载的两种形态。请求里不写 Format 时按包决定（见 defaultFormat）。
@@ -86,7 +91,7 @@ const (
 //
 // 码是给机器分支用的，Response.Error 里那段说明是给人读的：判定不许去解析说明。
 const (
-	// CodeUnknownAction 请求里的 action 不在本包承认的五个之内。
+	// CodeUnknownAction 请求里的 action 不在本包承认的六个之内。
 	CodeUnknownAction = "unknown-action"
 	// CodeBadRequest 请求缺字段、字段不是绝对路径、带点段、或不是合法值。
 	CodeBadRequest = "bad-request"
@@ -116,6 +121,8 @@ const (
 	CodeHeadMismatch = "head-mismatch"
 	// CodeDirDirty 目录在，但工作区有未提交或未跟踪的东西。
 	CodeDirDirty = "dir-dirty"
+	// CodeWorktreeDirty 待清理的工作树有未提交或未跟踪的东西：现场保留，不清理。
+	CodeWorktreeDirty = "worktree-dirty"
 	// CodeOwnership 目录在，但不是本次分发建立的那个仓库（或它是别人的工作树）。
 	CodeOwnership = "ownership-mismatch"
 	// CodeBundleInvalid 负载不是可用的 bundle，或其中没有指向该 OID 的分支头。
@@ -138,7 +145,7 @@ func CodePathCode(err error, fallback string) string {
 
 // Request 是一次节点侧请求。字段按用途分组，用不到的留空即可。
 type Request struct {
-	// Action 是 inventory / install / distribute / prepare / residual 之一。
+	// Action 是 inventory / install / distribute / prepare / residual / cleanup 之一。
 	Action string `json:"action"`
 	// Root 是这台节点的 allowed_root。distribute 与 residual 用它判断目标路径
 	// 是否在授权范围内；prepare 用它自己的 Prepare.AllowedRoot。
@@ -158,6 +165,8 @@ type Request struct {
 	SHA256 string `json:"sha256,omitempty"`
 	// Prepare 是 prepare 动作交给 gitops 的那一份请求，逐字段原样使用。
 	Prepare gitops.PrepareRequest `json:"prepare"`
+	// Cleanup 是 cleanup 动作交给 gitops 的那一份请求，逐字段原样使用。
+	Cleanup gitops.CleanupRequest `json:"cleanup,omitempty"`
 	// At 是观测时刻：residual 用它标注 WorktreeStatus.ObservedAt，空则用本机当前
 	// 时间。它只是一个时间戳，不参与任何判定。
 	At time.Time `json:"at,omitempty"`
@@ -180,10 +189,11 @@ type Response struct {
 	Dirty bool   `json:"dirty"`
 	// Tools 是受管工具清单（inventory 填；install 之后也带上，便于中央刷新）。
 	Tools []Tool `json:"tools,omitempty"`
-	// Prepared 与 Status 是 gitops 的原样结论。它们在 JSON 里总是出现，零值表示
-	// 与本动作无关。
+	// Prepared、Status 与 Cleaned 是 gitops 的原样结论。它们在 JSON 里总是出现，
+	// 零值表示与本动作无关。
 	Prepared gitops.Prepared       `json:"prepared"`
 	Status   gitops.WorktreeStatus `json:"status"`
+	Cleaned  gitops.CleanupResult  `json:"cleaned"`
 	// Evidence 是判定依据的行（key=value），失败时同样给出：拒绝也要说清看到了
 	// 什么。
 	Evidence []string `json:"evidence,omitempty"`
@@ -208,7 +218,7 @@ type Response struct {
 
 // Tool 是一个受管工具的观测。
 type Tool struct {
-	// Name 是 hc / git / codex / luwu-node 之一。
+	// Name 是 hc / git / codex / claude / pi / luwu-node 之一。
 	Name string `json:"name"`
 	// Version 是能确证的版本；确证不了就留空，并让 Detail 说明原因。
 	Version string `json:"version,omitempty"`
@@ -221,16 +231,17 @@ type Tool struct {
 // AuthCheck 是一次本地认证检查。它只看凭据"在不在、权限对不对"，不读内容，
 // 更不把任何凭据内容写进响应。
 //
-// 三种检查名，每次观测都出现（不存在也出现，Present 为假），顺序固定：
+// 四种检查名，每次观测都出现（不存在也出现，Present 为假），顺序固定：
 //
-//	codex-auth   ~/.codex/auth.json 这个凭据文件在不在、权限位是否只给所有者
-//	codex-login  工具自己报的登录状态（codex login status 的成败），只报成败
-//	git-ssh-key  ~/.ssh 下的私钥在不在、权限位是否只给所有者
+//	codex-login 工具自己报的登录状态（codex login status 的成败），只报成败
+//	codex-auth  ~/.codex/auth.json 这个凭据文件在不在、权限位是否只给所有者
+//	claude-auth ~/.claude/.credentials.json 这个凭据文件在不在、权限位是否只给所有者
+//	pi-auth     ~/.pi/agent/auth.json 这个凭据文件在不在、权限位是否只给所有者
 //
 // 前两个分开报，因为它们回答的不是同一个问题：凭据文件在，不代表它还能用；
-// 只问工具，又分不清"没有凭据"和"有凭据但没登录"。三者都不读内容。
+// 只问工具，又分不清"没有凭据"和"有凭据但没登录"。四者都不读内容。
 type AuthCheck struct {
-	// Name 是检查名：codex-auth / codex-login / git-ssh-key。
+	// Name 是检查名：codex-login / codex-auth / claude-auth / pi-auth。
 	Name string `json:"name"`
 	// Present 报告这台机器上有没有这份凭据，或这个工具是否自报已登录。
 	Present bool `json:"present"`

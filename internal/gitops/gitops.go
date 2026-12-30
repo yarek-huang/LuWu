@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // WorktreeContainer 是允许根目录下承载各次尝试工作树的受管子目录。它必须在主副本
@@ -50,6 +51,9 @@ var (
 	// ErrVerificationFailed means the scene did not verify as the worktree this
 	// attempt created; the scene is kept, never deleted.
 	ErrVerificationFailed = errors.New("gitops: worktree verification failed")
+	// ErrWorktreeDirty means the worktree still holds uncommitted or untracked
+	// changes: it is not cleaned and the scene is kept as it is.
+	ErrWorktreeDirty = errors.New("gitops: worktree has uncommitted or untracked changes")
 	// ErrGitUnavailable means the git binary could not be started.
 	ErrGitUnavailable = errors.New("gitops: git is unavailable")
 )
@@ -249,6 +253,21 @@ func git(ctx context.Context, r Runner, dir string, argv ...string) (Result, err
 		return res, fmt.Errorf("gitops: git %s: %s", strings.Join(argv, " "), oneLine(res.Stderr))
 	}
 	return res, nil
+}
+
+// subjectLine is the single-line commit subject read from git log: surrounding
+// whitespace and any line break are trimmed, and a very long subject is cut by
+// runes so a multi-byte character is never split in half.
+func subjectLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = s[:i]
+	}
+	const maxSubject = 200
+	if utf8.RuneCountInString(s) > maxSubject {
+		s = string([]rune(s)[:maxSubject])
+	}
+	return s
 }
 
 func oneLine(s string) string {
@@ -564,13 +583,17 @@ func VerifyWorktree(ctx context.Context, r Runner, mainPath string,
 // WorktreeStatus is the residual-write check of one worktree: what is modified,
 // staged, untracked or ignored inside the attempt's own directory.
 type WorktreeStatus struct {
-	Path       string    `json:"path,omitempty"`
-	Branch     string    `json:"branch,omitempty"`
-	HeadOID    string    `json:"head_oid,omitempty"`
-	Dirty      bool      `json:"dirty,omitempty"`
-	Entries    []string  `json:"entries,omitempty"`
-	Checked    bool      `json:"checked,omitempty"`
-	ObservedAt time.Time `json:"observed_at,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Branch  string `json:"branch,omitempty"`
+	HeadOID string `json:"head_oid,omitempty"`
+	// HeadSubject is the one-line subject of the commit HEAD points at. It is
+	// an observation for the record: a failure to read it leaves it empty and
+	// does not make the status unchecked.
+	HeadSubject string    `json:"head_subject,omitempty"`
+	Dirty       bool      `json:"dirty,omitempty"`
+	Entries     []string  `json:"entries,omitempty"`
+	Checked     bool      `json:"checked,omitempty"`
+	ObservedAt  time.Time `json:"observed_at,omitempty"`
 }
 
 // CheckResidualWrites reads the attempt's worktree without changing it. A
@@ -596,11 +619,248 @@ func CheckResidualWrites(ctx context.Context, r Runner, path string, now time.Ti
 	status.Dirty = len(status.Entries) > 0
 	if head, herr := r.Run(ctx, path, []string{"rev-parse", "--verify", "HEAD^{commit}"}); herr == nil && head.ExitCode == 0 {
 		status.HeadOID = strings.TrimSpace(head.Stdout)
+		if status.HeadOID != "" {
+			// The subject is recorded beside the OID so a person reading the
+			// evidence can tell which commit an attempt stopped at. A failed
+			// read leaves it empty: it is an observation, not a verdict.
+			if sub, serr := r.Run(ctx, path, []string{"log", "-1", "--format=%s", "HEAD"}); serr == nil && sub.ExitCode == 0 {
+				status.HeadSubject = subjectLine(sub.Stdout)
+			}
+		}
 	}
 	if branch, berr := r.Run(ctx, path, []string{"symbolic-ref", "--short", "HEAD"}); berr == nil && branch.ExitCode == 0 {
 		status.Branch = strings.TrimSpace(branch.Stdout)
 	}
 	return status, nil
+}
+
+// CleanupRequest is one worktree to clean up: the attempt's own directory,
+// after its outcome has been decided. Every field is checked again before
+// anything is removed — the cleanup trusts the request no more than prepare did.
+type CleanupRequest struct {
+	// NodeOS selects the case folding rule of the path comparisons, as in
+	// PrepareRequest. The allowed-root authorization stays exact.
+	NodeOS string `json:"node_os,omitempty"`
+	// AllowedRoot is the node's allowed root directory.
+	AllowedRoot string `json:"allowed_root"`
+	// MainPath is the canonical path of the main copy (a binding).
+	MainPath string `json:"main_path"`
+	// WorktreePath is the worktree directory to remove.
+	WorktreePath string `json:"worktree_path"`
+	// Branch is the branch the attempt ran on.
+	Branch string `json:"branch"`
+	// BaselineOID is the commit the attempt started from, when known. Only a
+	// worktree still standing on it has its branch removed.
+	BaselineOID string `json:"baseline_oid,omitempty"`
+	// BaselineAlgorithm is sha1 or sha256, matching the baseline length.
+	BaselineAlgorithm string `json:"baseline_algorithm,omitempty"`
+}
+
+// CleanupResult is what a cleanup observed and did. Removed is true both when
+// the directory was removed now and when it was already absent (the cleanup is
+// idempotent); AlreadyAbsent tells the two apart.
+type CleanupResult struct {
+	CanonicalPath string `json:"canonical_path"`
+	Branch        string `json:"branch"`
+	HeadOID       string `json:"head_oid,omitempty"`
+	Removed       bool   `json:"removed"`
+	AlreadyAbsent bool   `json:"already_absent,omitempty"`
+	BranchDeleted bool   `json:"branch_deleted,omitempty"`
+}
+
+// CleanupWorktree removes one attempt's worktree after the attempt is over.
+//
+// It is the only operation in this package that deletes a directory, so every
+// check is a refusal first: the directory has to sit inside the allowed root,
+// inside the worktree container (.luwu), clear of the main copy and the
+// repository around it; it has to be a real directory (not a symlink); it has
+// to belong to the same repository as the main copy and stand on the branch
+// the request names; and it has to be clean — any staged, unstaged or untracked
+// entry keeps the scene with ErrWorktreeDirty. Nothing is ever removed with
+// --force, and a scene that does not verify is kept, never deleted.
+//
+// The branch is removed only when the attempt produced no commit of its own
+// (its HEAD is still the baseline): a commit that was recorded as a delivery
+// must stay reachable through its branch, or git gc could collect it.
+func CleanupWorktree(ctx context.Context, r Runner, req CleanupRequest) (CleanupResult, []string, error) {
+	var result CleanupResult
+	var evidence []string
+	add := func(lines ...string) { evidence = append(evidence, lines...) }
+
+	if err := validateCleanup(req); err != nil {
+		return result, evidence, err
+	}
+	main, err := InspectMain(ctx, r, req.MainPath)
+	if err != nil {
+		return result, evidence, err
+	}
+	add("main_head="+main.HeadOID, "main_branch="+main.Branch)
+	if main.CommonDir != "" {
+		add("common_dir=" + main.CommonDir)
+	}
+	// The main copy has to be inside the allowed root: a cleanup request must
+	// not be a way to reach a repository nobody authorized.
+	if _, _, perr := AllowedDirPath(req.NodeOS, req.AllowedRoot, req.MainPath); perr != nil {
+		add("main_path_refused=" + problemCode(perr))
+		return result, evidence, perr
+	}
+	if main.TopLevel != "" {
+		root, rerr := resolveExisting(req.AllowedRoot)
+		if rerr != nil {
+			return result, evidence, refused("allowed-root-unresolved", "allowed root %q cannot be resolved: %v",
+				req.AllowedRoot, rerr)
+		}
+		if !withinExact(root, main.TopLevel) {
+			add("main_top_level_refused=" + main.TopLevel)
+			return result, evidence, refused("outside-allowed-root",
+				"the repository %q is outside the allowed root", main.TopLevel)
+		}
+	}
+
+	// The worktree directory must be strictly inside the allowed root, must not
+	// overlap the main copy or the repository around it, and must live inside
+	// the worktree container: a directory without .luwu in its components is
+	// refused, so a mistaken request can never remove someone's main copy.
+	target, err := checkDirPath(osPathView{}, PrepareRequest{
+		NodeOS: req.NodeOS, AllowedRoot: req.AllowedRoot, MainPath: req.MainPath,
+		WorktreePath: req.WorktreePath,
+	}, main.TopLevel)
+	if err != nil {
+		add("worktree_path_refused=" + problemCode(err))
+		return result, evidence, err
+	}
+	if !hasPathComponent(target.Canonical, WorktreeContainer) {
+		add("worktree_path_refused=not-in-worktree-container")
+		return result, evidence, refused("not-in-worktree-container",
+			"%q is not inside a %s worktree directory", req.WorktreePath, WorktreeContainer)
+	}
+	result.CanonicalPath = target.Canonical
+	result.Branch = req.Branch
+	add("worktree_path=" + target.Canonical)
+
+	info, lerr := os.Lstat(target.Canonical)
+	switch {
+	case os.IsNotExist(lerr):
+		// The directory is already gone: prune the stale registration in the
+		// main copy and answer the same way a second time would. The branch is
+		// left alone: without the scene there is no proof of what it holds.
+		if _, perr := git(ctx, r, req.MainPath, "worktree", "prune"); perr != nil {
+			add("worktree_prune_failed=" + oneLine(perr.Error()))
+			return result, evidence, perr
+		}
+		result.Removed = true
+		result.AlreadyAbsent = true
+		add("worktree_absent=true", "worktree_pruned=true")
+		return result, evidence, nil
+	case lerr != nil:
+		return result, evidence, refused("worktree-path-unreadable", "%q cannot be examined: %v", target.Canonical, lerr)
+	case info.Mode()&os.ModeSymlink != 0:
+		add("worktree_path_refused=symlink")
+		return result, evidence, refused("worktree-is-symlink", "%q is a symbolic link", req.WorktreePath)
+	case !info.IsDir():
+		add("worktree_path_refused=exists-not-a-directory")
+		return result, evidence, refused("exists-not-a-directory", "%q exists and is not a directory", target.Canonical)
+	}
+
+	// Ownership: the directory must be a worktree of the very repository the
+	// main copy belongs to, standing on the branch this attempt ran on.
+	commonRes, err := r.Run(ctx, target.Canonical, []string{"rev-parse", "--path-format=absolute", "--git-common-dir"})
+	if err != nil {
+		return result, evidence, err
+	}
+	if commonRes.ExitCode != 0 {
+		add("worktree_common_dir_missing")
+		return result, evidence, fmt.Errorf("%w: the directory is not a worktree", ErrVerificationFailed)
+	}
+	common := strings.TrimSpace(commonRes.Stdout)
+	if common != main.CommonDir {
+		add("worktree_common_dir=" + common)
+		return result, evidence, fmt.Errorf("%w: the directory belongs to another repository", ErrVerificationFailed)
+	}
+	branchRes, err := r.Run(ctx, target.Canonical, []string{"symbolic-ref", "--short", "HEAD"})
+	if err != nil {
+		return result, evidence, err
+	}
+	if branchRes.ExitCode == 0 {
+		branch := strings.TrimSpace(branchRes.Stdout)
+		if branch != "" && branch != req.Branch {
+			add("worktree_branch=" + branch)
+			return result, evidence, fmt.Errorf("%w: the worktree is on another branch", ErrVerificationFailed)
+		}
+	}
+
+	// Cleanliness: anything left behind — staged, unstaged or untracked — keeps
+	// the scene. The status is also the source of the HEAD the branch decision
+	// below is made from.
+	status, serr := CheckResidualWrites(ctx, r, target.Canonical, time.Now().UTC())
+	if serr != nil {
+		add("worktree_status_failed=" + oneLine(serr.Error()))
+		return result, evidence, serr
+	}
+	if !status.Checked {
+		add("worktree_status_unchecked=true")
+		return result, evidence, fmt.Errorf("%w: the worktree status was not read", ErrVerificationFailed)
+	}
+	if status.Dirty {
+		add("worktree_dirty=true", "worktree_entries="+fmt.Sprint(len(status.Entries)))
+		return result, evidence, fmt.Errorf("%w: %d entries left behind", ErrWorktreeDirty, len(status.Entries))
+	}
+	result.HeadOID = status.HeadOID
+	add("worktree_head="+status.HeadOID, "worktree_dirty=false")
+
+	// Never --force: the directory was verified clean above, and git itself
+	// refuses anything else.
+	if _, err := git(ctx, r, req.MainPath, "worktree", "remove", target.Canonical); err != nil {
+		add("worktree_remove_failed=" + oneLine(err.Error()))
+		return result, evidence, err
+	}
+	result.Removed = true
+	add("worktree_removed=true")
+
+	if req.BaselineOID != "" && status.HeadOID == req.BaselineOID {
+		// No new commit was made on this branch: deleting it loses nothing.
+		if _, berr := git(ctx, r, req.MainPath, "branch", "-d", req.Branch); berr != nil {
+			// The worktree is gone; a branch that could not be removed stays
+			// and is reported, not hidden.
+			add("branch_delete_failed=" + oneLine(berr.Error()))
+		} else {
+			result.BranchDeleted = true
+			add("branch_deleted=true")
+		}
+	} else if status.HeadOID != "" {
+		// The attempt committed on its branch: the branch stays so the commit
+		// a delivery recorded cannot be collected.
+		add("branch_kept=" + status.HeadOID)
+	}
+	return result, evidence, nil
+}
+
+// validateCleanup refuses an incomplete cleanup request before anything is
+// asked of git or the disk.
+func validateCleanup(req CleanupRequest) error {
+	switch {
+	case strings.TrimSpace(req.MainPath) == "":
+		return refused("no-main-copy", "no main copy given")
+	case strings.TrimSpace(req.AllowedRoot) == "":
+		return refused("no-allowed-root", "no allowed root given")
+	case strings.TrimSpace(req.WorktreePath) == "":
+		return refused("no-worktree-directory", "no worktree directory given")
+	case strings.TrimSpace(req.Branch) == "":
+		return refused("no-branch", "no branch given")
+	case !validBranch(req.Branch):
+		return refused("branch-name", "%q is not a usable branch name (%s)", req.Branch, branchProblem(req.Branch))
+	}
+	return nil
+}
+
+// hasPathComponent reports whether one component of a canonical path is name.
+func hasPathComponent(p, name string) bool {
+	for _, c := range pathComponents(p) {
+		if c == name {
+			return true
+		}
+	}
+	return false
 }
 
 // CommitExists reports whether a complete commit object exists in a repository,
