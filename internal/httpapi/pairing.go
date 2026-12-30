@@ -68,6 +68,10 @@ func (s *Server) handleIssuePairingCredential(w http.ResponseWriter, r *http.Req
 	expiresAt := now + s.deps.PairingTTL.Milliseconds()
 
 	err := s.deps.Store.WriteTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// 恢复只读模式不签发任何新凭据：它是写入，与其它写入口同样先拒绝。
+		if apiErr := s.requireWritable(ctx, tx); apiErr != nil {
+			return apiErr
+		}
 		// One live credential per session: the previous one is retired first,
 		// in the same transaction that inserts its replacement.
 		if _, err := s.deps.Store.RevokeOpenPairingCredentials(ctx, tx, sc.session.ID, now, "superseded"); err != nil {
@@ -94,6 +98,11 @@ func (s *Server) handleIssuePairingCredential(w http.ResponseWriter, r *http.Req
 		}, now)
 	})
 	if err != nil {
+		var apiErr *apiError
+		if errors.As(err, &apiErr) {
+			writeError(w, r, apiErr)
+			return
+		}
 		writeError(w, r, storeError(err))
 		return
 	}

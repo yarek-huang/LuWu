@@ -1072,12 +1072,7 @@ func (s *Server) handleCandidateAvailabilityCheck(w http.ResponseWriter, r *http
 		}
 		return result{
 			status: http.StatusCreated,
-			data: map[string]any{"availability_check": map[string]any{
-				"id": check.ID, "candidate_id": candidate.ID, "target_node_id": req.TargetNodeID,
-				"commit_algorithm": candidate.CommitAlgorithm, "commit_oid": candidate.CommitOID,
-				"method": method, "result": checkResult, "source": source, "checked_at": now,
-				"proves_availability": source == sqlite.SourceNodeObserved && checkResult == sqlite.AvailabilityAvailable,
-			}},
+			data:   map[string]any{"availability_check": viewOfAvailabilityCheck(check)},
 		}, nil
 	})
 }
@@ -2112,6 +2107,11 @@ func (s *Server) handleAcceptanceReview(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, storeError(err))
 		return
 	}
+	checks, apiErr := s.availabilityChecksOfTask(ctx, q, task.ID)
+	if apiErr != nil {
+		writeError(w, r, apiErr)
+		return
+	}
 	revision := task.Revision
 	s.writeResult(w, r, result{
 		status: http.StatusOK,
@@ -2132,6 +2132,9 @@ func (s *Server) handleAcceptanceReview(w http.ResponseWriter, r *http.Request) 
 			"candidates":     acceptanceReviewCandidates(facts),
 			"evidence":       acceptanceReviewEvidence(facts),
 			"open_conflicts": acceptanceReviewOpenConflicts(facts),
+			// 任务关联的可用性检查（挂在任务下交付或候选上的）：与 POST
+			// availability-checks 的回执同形，没有则空数组。
+			"availability_checks": checks,
 		},
 		revision: &revision,
 	}, false)

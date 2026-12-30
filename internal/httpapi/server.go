@@ -445,6 +445,33 @@ func requestScheme(r *http.Request) string {
 	return "http"
 }
 
+// decodeOptionalBody reads a bounded JSON body where an empty body is allowed:
+// a read-only POST that takes no input accepts both no body and `{}`. Unknown
+// fields are still refused, so a typo cannot silently drop an input.
+func (s *Server) decodeOptionalBody(w http.ResponseWriter, r *http.Request, dst any) *apiError {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.deps.MaxBodyBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return newError(http.StatusRequestEntityTooLarge, CodeInvalidBody, "请求体超过大小上限")
+		}
+		return newError(http.StatusBadRequest, CodeInvalidRequest, "无法读取请求体")
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return newError(http.StatusUnprocessableEntity, CodeInvalidBody, "请求体不是合法 JSON 或含有未知字段")
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return newError(http.StatusUnprocessableEntity, CodeInvalidBody, "请求体只能包含一个 JSON 对象")
+	}
+	return nil
+}
+
 // decodeBody reads a bounded JSON body. Unknown fields are refused so a typo
 // cannot silently drop an input.
 func (s *Server) decodeBody(w http.ResponseWriter, r *http.Request, dst any) ([]byte, *apiError) {
