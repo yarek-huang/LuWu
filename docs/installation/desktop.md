@@ -21,12 +21,12 @@
 
 ```bash
 # macOS：把文件名换成实际下载的那一件
-awk -v file="LuWu-0.1.0-mac-arm64.dmg" '$2 == file {print}' SHA256SUMS | shasum -a 256 --check --strict -
+awk -v file="LuWu-0.2.5-mac-arm64.dmg" '$2 == file {print}' SHA256SUMS | shasum -a 256 --check --strict -
 ```
 
 ```powershell
 # Windows
-$pkg = 'LuWu-0.1.0-win-x64.exe'
+$pkg = 'LuWu-0.2.5-win-x64.exe'
 $want = (Select-String -Path .\SHA256SUMS -SimpleMatch $pkg).Line.Split(' ')[0]
 (Get-FileHash -Algorithm SHA256 $pkg).Hash -eq $want
 ```
@@ -39,7 +39,7 @@ $want = (Select-String -Path .\SHA256SUMS -SimpleMatch $pkg).Line.Split(' ')[0]
 | --- | --- | --- |
 | macOS | Gatekeeper 提示无法验证开发者 | 在「访达」里右键应用选「打开」，或在「系统设置 → 隐私与安全性」按提示放行 |
 | Windows | SmartScreen 提示未知发布者 | 对话框右侧「更多信息 → 仍要运行」 |
-| Linux | 没有可信发行源签名 | AppImage 需要 `chmod +x` 后自行执行；deb 用 `sudo apt install ./LuWu-0.1.0-linux-x64.deb`。AppImage 依赖 FUSE，缺 FUSE 时改用 deb |
+| Linux | 没有可信发行源签名 | AppImage 需要 `chmod +x` 后自行执行；deb 用 `sudo apt install ./LuWu-0.2.5-linux-x64.deb`。AppImage 依赖 FUSE，缺 FUSE 时改用 deb |
 
 必须清楚的三点：
 
@@ -63,13 +63,13 @@ $want = (Select-String -Path .\SHA256SUMS -SimpleMatch $pkg).Line.Split(' ')[0]
 
 ## 5. 登录与配对
 
-桌面端窗口里出现的输入框与服务端契约一致：粘贴**一次性引导凭据**，或由**已登录的一端**签发的一次性配对凭据。
+桌面端窗口里出现的输入框与服务端契约一致：粘贴**一次性引导凭据**（首次安装的启动凭据「首次登录前有效」；`luwu bootstrap` 按需签发的是 30 分钟、单次使用），或由**已登录的一端**签发的一次性配对凭据。
 
 1. 先在浏览器完成引导登录（见 [浏览器使用](web.md)）。
 2. 在已登录页面点「生成配对凭据」，把显示出来的那串值复制到桌面端的输入框。
 3. 配对凭据 5 分钟有效、只能用一次；同一个会话再次生成会让上一个未用的配对凭据作废；签发它的那一端点「退出本端」时，未用的配对凭据立即失效。
 4. 每一端是独立会话：桌面端可以单独「退出本端」，浏览器照常可用。桌面端不共享、不代理任何 Cookie。
-5. 服务重启后所有会话（含桌面端）失效，需要用新打印的引导凭据重新登录。
+5. 普通重启服务不会让已登录的会话（含桌面端）失效：会话密钥保存在数据目录的 `session.key` 里；重启只重新打印引导凭据并作废旧凭据。要从备份恢复出来的副本、或执行了 `luwu session revoke-all` 之后，旧会话才失效，届时用新签发的引导凭据重新登录。
 
 ## 6. 离线页与重试
 

@@ -8,13 +8,13 @@
 
 运行 `uname -m`。`x86_64` 选 `linux-amd64`，`aarch64` 或 `arm64` 选 `linux-arm64`。其他输出请先确认支持情况。可用 `df -h "$HOME"` 检查本地空间。准备 `curl`、`tar`、`sha256sum`，远程连接还需已配置好的 SSH 登录。
 
-按 [选包表](README.md) 下载并解开外层 ZIP。推荐从同一次构建的合集取出服务压缩包和 `SHA256SUMS`，用 SFTP 传到服务器上同一空目录。在该目录打开终端。以下示例以 0.1.0 为准。
+按 [选包表](README.md) 下载并解开外层 ZIP。推荐从同一次构建的合集取出服务压缩包和 `SHA256SUMS`，用 SFTP 传到服务器上同一空目录。在该目录打开终端。以下示例以 0.2.5 为准。
 
 ```bash
 uname -m
-pkg=luwu-0.1.0-linux-amd64.tar.gz
+pkg=luwu-0.2.5-linux-amd64.tar.gz
 # ARM64 请改用下一行
-# pkg=luwu-0.1.0-linux-arm64.tar.gz
+# pkg=luwu-0.2.5-linux-arm64.tar.gz
 awk -v file="$pkg" '$2 == file {print}' SHA256SUMS | sha256sum --check --strict -
 ```
 
@@ -26,7 +26,7 @@ ls -l luwu LICENSE
 ./luwu version
 ```
 
-目录已存在时另建空目录，避免覆盖旧文件。后续安装命令在含 `luwu` 的目录执行。当前开发二进制可能显示 `0.1.0-dev`，用构建提交和校验值确认来源。
+目录已存在时另建空目录，避免覆盖旧文件。后续安装命令在含 `luwu` 的目录执行。开发构建的 `version` 可能带 `-dev` 后缀（如 `0.2.5-dev`），用构建提交和校验值确认来源。
 
 **下面 A、B 选其一**。只想看界面用 A。计划长期保留测试数据用 B。两者是不同的数据目录；从 A 改成 B 不会自动迁移。不要同时占用同一个端口或让两个实例共写同一目录。
 
@@ -38,7 +38,7 @@ mkdir -p "$HOME/luwu-data"
 ./luwu serve --data-dir "$HOME/luwu-data" --listen 127.0.0.1:7777
 ```
 
-第一次启动会创建 `luwu.db` 并执行迁移。保持终端打开，记住一次性引导凭据显示的位置。请勿将输出粘贴到聊天、工单或共享日志。直接跳到第 3 节。按 `Ctrl+C` 正常停止，以相同命令和目录重启。
+第一次启动会创建 `luwu.db`、`session.key` 并执行迁移。保持终端打开，记住一次性引导凭据显示的位置。请勿将输出粘贴到聊天、工单或共享日志。直接跳到第 3 节。按 `Ctrl+C` 正常停止，以相同命令和目录重启。
 
 ## 2B. 用 systemd 常驻
 
@@ -110,7 +110,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7777:127.0.0.1:7777 your-user@yo
 
 保持这个窗口开启。在客户端访问 `http://127.0.0.1:7777/api/v1/health`，对比第 3 节的 `installation_id`，再打开 `http://127.0.0.1:7777/`。不必开放服务器防火墙的 7777 端口。端口占用见 [SSH 说明](ssh.md)。
 
-A 方案从启动窗口取凭据。B 方案只在可信的服务器终端执行 `sudo cat /run/luwu/bootstrap`。只复制引导凭据的值，在页面点击「换取会话」。有效期默认 30 分钟，使用一次即失效。登录后可在已登录端点击「生成配对凭据」接入 [桌面端](desktop.md)。若已无有效会话或凭据，安排重启并重新登录；重启会让原有登录会话失效。
+A 方案从启动窗口取凭据。B 方案只在可信的服务器终端执行 `sudo cat /run/luwu/bootstrap`。只复制引导凭据的值，在页面点击「换取会话」。首次安装的启动凭据是「首次登录前有效、单次使用」，在第一张会话建立时作废；按需 `luwu bootstrap --data-dir /var/lib/luwu` 签发的凭据 30 分钟内有效、单次使用（免重启）。登录后可在已登录端点击「生成配对凭据」接入 [桌面端](desktop.md)。普通重启不会让已登录的会话失效（会话密钥在数据目录的 `session.key`）；要作废全部会话用 `luwu session revoke-all --data-dir /var/lib/luwu`。
 
 ## 5. 停止、重启和卸载
 

@@ -9,7 +9,7 @@
 把服务包和同次构建的 `SHA256SUMS` 放进同一个空目录，在该目录打开 PowerShell。
 
 ```powershell
-$pkg = 'luwu-0.1.0-windows-amd64.zip'
+$pkg = 'luwu-0.2.5-windows-amd64.zip'
 $want = (Select-String -Path .\SHA256SUMS -SimpleMatch $pkg).Line.Split(' ')[0]
 (Get-FileHash -Algorithm SHA256 $pkg).Hash -eq $want
 ```
@@ -33,9 +33,9 @@ New-Item -ItemType Directory -Force "$env:USERPROFILE\luwu-data" | Out-Null
 .\luwu.exe serve --data-dir "$env:USERPROFILE\luwu-data" --listen 127.0.0.1:7777
 ```
 
-第一次启动会创建 `luwu.db`、`install.id`、`.luwu.lock` 和 `blobs\` 并执行迁移。这个 PowerShell 窗口里会打印：
+第一次启动会创建 `luwu.db`、`install.id`、`.luwu.lock`、`session.key` 和 `blobs\` 并执行迁移。这个 PowerShell 窗口里会打印：
 
-- `LuWu 控制服务已就绪 …` 和一行 `一次性引导凭据（有效期 30m0s…）: <值>`。**只在这个窗口里**，不要贴到聊天、工单或截图。
+- `LuWu 控制服务已就绪 …` 和一行引导凭据：库里没有存活会话时是 `一次性引导凭据（首次登录前有效，单次使用…）: <值>`，否则是 `一次性引导凭据（有效期 30m0s…）: <值>`。**只在这个窗口里**，不要贴到聊天、工单或截图。
 - 其余是 JSON 日志，访问日志不含 Cookie、查询串和请求体。
 
 按 `Ctrl+C` 正常停止，服务会等已开始的短事务结束并释放目录锁。用同样命令和目录重启。
@@ -73,9 +73,9 @@ Get-NetTCPConnection -LocalPort 7777 -State Listen | Select-Object LocalAddress,
 - 2A：看启动窗口里的那一行。
 - 2B：`Get-Content "$env:LOCALAPPDATA\luwu\bootstrap.txt"`，只复制凭据的值。
 
-在同一台机器的浏览器打开 `http://127.0.0.1:7777/`，粘贴凭据后点「换取会话」。默认 30 分钟有效，用一次即失效。之后见 [浏览器使用](web.md)；接桌面端见 [桌面客户端](desktop.md)。从别的电脑访问见 [SSH 隧道](ssh.md)，Windows 自带 `ssh` 客户端，命令相同。
+在同一台机器的浏览器打开 `http://127.0.0.1:7777/`，粘贴凭据后点「换取会话」。首次安装的启动凭据是「首次登录前有效、单次使用」，在第一张会话建立时作废；按需 `luwu.exe bootstrap --data-dir "$env:USERPROFILE\luwu-data"` 签发的凭据 30 分钟内有效、单次使用（免重启）。之后见 [浏览器使用](web.md)；接桌面端见 [桌面客户端](desktop.md)。从别的电脑访问见 [SSH 隧道](ssh.md)，Windows 自带 `ssh` 客户端，命令相同。
 
-**重启服务会让已经登录的会话全部失效，同时作废旧的一次性凭据并打印新的。**忘掉凭据或所有会话都过期时，重启一次取新凭据即可。
+**普通重启不会让已登录的会话失效**（会话密钥保存在数据目录的 `session.key`）；重启只作废旧的一次性引导凭据并打印新的。忘掉凭据时用 `luwu bootstrap` 现取一张，或按需重启。
 
 ## 5. 停止、重启与卸载
 

@@ -9,8 +9,8 @@
 把服务包和同次构建的 `SHA256SUMS` 放进同一个空目录，在该目录打开终端。Apple 芯片用 `darwin-arm64`，Intel 机器用 `darwin-amd64`。
 
 ```bash
-pkg=luwu-0.1.0-darwin-arm64.tar.gz
-# Intel 机器把上一行换成：pkg=luwu-0.1.0-darwin-amd64.tar.gz
+pkg=luwu-0.2.5-darwin-arm64.tar.gz
+# Intel 机器把上一行换成：pkg=luwu-0.2.5-darwin-amd64.tar.gz
 awk -v file="$pkg" '$2 == file {print}' SHA256SUMS | shasum -a 256 --check --strict -
 ```
 
@@ -34,9 +34,9 @@ mkdir -p "$HOME/luwu-data"
 ./luwu serve --data-dir "$HOME/luwu-data" --listen 127.0.0.1:7777
 ```
 
-第一次启动会创建 `luwu.db`、`install.id`、`.luwu.lock` 和 `blobs/` 并执行迁移。保持在同一个终端窗口里：
+第一次启动会创建 `luwu.db`、`install.id`、`.luwu.lock`、`session.key` 和 `blobs/` 并执行迁移。保持在同一个终端窗口里：
 
-- 标准输出打印 `LuWu 控制服务已就绪 …` 和一行 `一次性引导凭据（有效期 30m0s…）: <值>`。**只在这个终端里**，不要贴到聊天、工单或截图。
+- 标准输出打印 `LuWu 控制服务已就绪 …` 和一行引导凭据：库里没有存活会话时是 `一次性引导凭据（首次登录前有效，单次使用…）: <值>`，否则是 `一次性引导凭据（有效期 30m0s…）: <值>`。**只在这个终端里**，不要贴到聊天、工单或截图。
 - 标准错误是 JSON 日志，访问日志不带 Cookie、查询串和请求体。
 
 按 `Ctrl+C` 正常停止（会等已开始的短事务结束并释放目录锁），用同样命令和目录重启。
@@ -98,9 +98,9 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7777/
 - 2A：直接看启动窗口里的那一行。
 - 2B：`cat "$HOME/.luwu/bootstrap.txt"`，只复制凭据的值。
 
-在浏览器打开 `http://127.0.0.1:7777/`，把凭据粘贴进输入框，点「换取会话」。默认 30 分钟有效，用一次即失效。之后的做法见 [浏览器使用](web.md)；要接桌面端见 [桌面客户端](desktop.md)。
+在浏览器打开 `http://127.0.0.1:7777/`，把凭据粘贴进输入框，点「换取会话」。首次安装的启动凭据是「首次登录前有效、单次使用」，在第一张会话建立时作废；按需 `luwu bootstrap --data-dir "$HOME/luwu-data"` 签发的凭据 30 分钟内有效、单次使用（免重启）。之后的做法见 [浏览器使用](web.md)；要接桌面端见 [桌面客户端](desktop.md)。
 
-**重启服务会让已经登录的会话全部失效，同时作废旧的一次性凭据并打印新的**（会话凭据由每个进程自己的密钥派生，重启后对不上）。所以忘了凭据、或所有会话都失效时，安排一次重启重新取凭据即可。
+**普通重启不会让已登录的会话失效**（会话密钥保存在数据目录的 `session.key`）；重启只作废旧的一次性引导凭据并打印新的。忘了凭据时用 `luwu bootstrap` 现取一张，或按需重启。
 
 ## 5. 停止、重启与卸载
 

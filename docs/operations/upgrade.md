@@ -33,7 +33,7 @@ curl -fsS http://127.0.0.1:7777/api/v1/health
 curl -fsS -o /dev/null -w '%{http_code} %{content_type}\n' http://127.0.0.1:7777/
 ```
 
-服务应为 `active`，状态为 `ok`，安装 ID 与原值一致，首页为 `200 text/html`。记录新的结构版本。按 Linux 安装页取本次启动的凭据重新登录，抽查数据和配对，再恢复日常操作。重启会使旧会话失效。
+服务应为 `active`，状态为 `ok`，安装 ID 与原值一致，首页为 `200 text/html`。记录新的结构版本。普通重启与升级不会让已登录的会话失效（会话密钥在数据目录的 `session.key`），如已掉线则用本次启动打印的凭据或 `luwu bootstrap` 取的新凭据登录；抽查数据和配对，再恢复日常操作。
 
 ## 失败时如何回退
 
