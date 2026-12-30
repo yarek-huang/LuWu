@@ -56,9 +56,11 @@ export function TaskDetailPage(props: TaskDetailPageProps): JSX.Element {
       if (ticket !== loadRef.current) return;
       setTask(loaded);
       // 归档项目下的既有任务同样只读（#89）：读不到项目清单就按未归档处理，不误伤写入口。
+      // 必须带 include_archived（#90）：不带参时后端只返回未归档项目，归档项目永远查不到，
+      // owner?.archived_at 恒为 null，写入口就收不起来。
       if (typeof client.listProjects === "function") {
         try {
-          const page = await client.listProjects();
+          const page = await client.listProjects(true);
           if (ticket !== loadRef.current) return;
           const owner = (page?.projects ?? []).find((item) => item.id === loaded.project_id);
           setProjectArchived(owner?.archived_at != null);

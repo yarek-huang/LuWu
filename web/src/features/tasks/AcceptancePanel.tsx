@@ -325,7 +325,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
   const candidates = view?.candidates ?? [];
   const evidenceList = view?.evidence ?? [];
   const openConflicts = view?.open_conflicts ?? [];
-  // 归档任务 = 逻辑删除（#88）：验收视图只读，通过 / 打回 / 证据 / 候选版本 / 冲突裁决都收起。
+  // 归档任务 = 逻辑删除（#88）：验收视图只读，通过 / 打回 / 重开 / 证据 / 候选版本 / 冲突裁决都收起。
   // 归档判据统一用父组件传下来的布尔（state === "archived" || archived_at != null，#89），
   // 没传时才退回验收视图里的任务状态；归档项目下的既有任务同样只读。
   const archivedTask = props.taskArchived ?? effectiveState === "archived";
@@ -684,8 +684,8 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
       {!canDecideAcceptance && (
         <p className="label section__note" role="note">
           {archivedTask
-            ? "任务已归档：验收视图只读，恢复任务后才能验收通过、打回或追加证据。"
-            : "项目已归档：验收视图只读，恢复项目后才能验收通过、打回或追加证据。"}
+            ? "任务已归档：验收视图只读，恢复任务后才能验收通过、打回、重开或追加证据。"
+            : "项目已归档：验收视图只读，恢复项目后才能验收通过、打回、重开或追加证据。"}
         </p>
       )}
       {canDecideAcceptance && (
@@ -788,7 +788,8 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
         </ul>
       )}
 
-      {(taskState === "accepted" || taskState === "rejected") && (
+      {/* 显式重开也是写入口（#90）：归档任务 / 归档项目下不渲染，恢复之后才有得重开。 */}
+      {(taskState === "accepted" || taskState === "rejected") && !writesClosed && (
         <form
           className="form-row"
           onSubmit={(ev) => {

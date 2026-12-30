@@ -488,16 +488,33 @@ async function openAcceptanceTab(panel: HTMLElement): Promise<HTMLElement> {
 }
 
 describe("归档项目下的既有任务 = 逻辑删除（#89）：写入口跟着项目收起", () => {
-  const archivedProject = () =>
-    vi.fn(async () => ({ projects: [project({ archived_at: ARCHIVED_AT })], workspaceId: "ws-1" }));
+  // 真实契约（#90）：不带 include_archived 时后端只返回未归档项目。mock 按参数返回，
+  // 前端一旦退回 listProjects()，归档项目就读不到，下面的只读断言会立刻失败。
+  const liveProject = () => project({ id: "proj-2", name: "联调项目" });
+  const archivedProject = () => project({ id: "proj-1", name: "控制面（旧）", archived_at: ARCHIVED_AT });
+  const olderArchived = () => project({ id: "proj-9", name: "更早的项目", archived_at: ARCHIVED_AT });
+  const listProjectsByParam = () =>
+    vi.fn(async (includeArchived?: boolean) => ({
+      projects: includeArchived ? [liveProject(), archivedProject(), olderArchived()] : [liveProject()],
+      workspaceId: "ws-1",
+    }));
 
-  it("工作台、分工与验收都只读，「新建任务」不出现（任务本身并未归档）", async () => {
-    const client = makeClient({ listProjects: archivedProject() });
-    render(<TasksPage client={client} />);
+  it("当前项目已归档：工作台、分工与验收都只读，「新建任务」不出现（任务本身并未归档）", async () => {
+    const client = makeClient({ listProjects: listProjectsByParam() });
+    render(<TasksPage client={client} initialProjectId="proj-1" />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
 
+    // #90：项目清单必须带 include_archived，否则真实后端根本不返回归档项目，projectArchived 恒为 false。
+    expect(client.listProjects).toHaveBeenCalledWith(true);
     expect(screen.getByText(/当前项目已归档/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "新建任务" })).toBeNull();
+
+    // 项目选择器：只列未归档项目 + 当前这个归档项目（带「已归档」标注），别的归档项目不进下拉。
+    const select = screen.getByLabelText("任务所属项目") as HTMLSelectElement;
+    const options = within(select).getAllByRole("option") as HTMLOptionElement[];
+    expect(options.map((option) => option.value)).toEqual(["proj-2", "proj-1"]);
+    expect(options.map((option) => option.textContent)).toEqual(["联调项目", "控制面（旧）（已归档）"]);
+    expect(within(select.parentElement as HTMLElement).getByText("已归档")).toBeTruthy();
 
     fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
     const panel = await screen.findByLabelText("任务 把派发做成人工确认");
@@ -530,10 +547,10 @@ describe("归档项目下的既有任务 = 逻辑删除（#89）：写入口跟�
 
   it("归档项目下验收阻塞不给「去裁决冲突」「去复核交付」", async () => {
     const client = makeClient({
-      listProjects: archivedProject(),
+      listProjects: listProjectsByParam(),
       acceptanceReview: vi.fn(async () => blockedReview("draft")),
     });
-    render(<TasksPage client={client} />);
+    render(<TasksPage client={client} initialProjectId="proj-1" />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
     fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
     const panel = await screen.findByLabelText("任务 把派发做成人工确认");
@@ -544,14 +561,52 @@ describe("归档项目下的既有任务 = 逻辑删除（#89）：写入口跟�
     expect(within(view).queryByRole("button", { name: "去复核交付" })).toBeNull();
   });
 
+  it("归档项目下已验收的任务不出现「显式重开」（重开也是写入口）", async () => {
+    const client = makeClient({
+      listProjects: listProjectsByParam(),
+      listTasks: vi.fn(async () => [task({ state: "accepted", revision: 7 })]),
+      getTask: vi.fn(async () => task({ state: "accepted", revision: 7 })),
+      acceptanceReview: vi.fn(async () => blockedReview("accepted")),
+      reopenTask: vi.fn(async () => ({ task: task({ state: "draft", revision: 8 }), preservedSnapshotIds: [] })),
+    });
+    render(<TasksPage client={client} initialProjectId="proj-1" />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    await openAcceptanceTab(panel);
+
+    expect(within(panel).queryByRole("button", { name: "显式重开" })).toBeNull();
+    expect(within(panel).queryByLabelText("重开原因")).toBeNull();
+  });
+
+  it("未归档项目的已验收任务照旧有「显式重开」", async () => {
+    const client = makeClient({
+      listProjects: listProjectsByParam(),
+      listTasks: vi.fn(async () => [task({ state: "accepted", revision: 7 })]),
+      getTask: vi.fn(async () => task({ state: "accepted", revision: 7 })),
+      acceptanceReview: vi.fn(async () => blockedReview("accepted")),
+      reopenTask: vi.fn(async () => ({ task: task({ state: "draft", revision: 8 }), preservedSnapshotIds: [] })),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    fireEvent.click(await screen.findByRole("button", { name: "管理工作台" }));
+    const panel = await screen.findByLabelText("任务 把派发做成人工确认");
+    await openAcceptanceTab(panel);
+
+    expect(within(panel).getByRole("button", { name: "显式重开" })).toBeTruthy();
+  });
+
   it("未归档项目的既有任务照旧有「新建任务」与工作台写入口", async () => {
     const client = makeClient({
+      listProjects: listProjectsByParam(),
       updateTask: vi.fn(async () => task()),
       updateAssignment: vi.fn(async () => ({ id: "asg-1" })),
     });
     render(<TasksPage client={client} />);
     await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
 
+    // 没指定当前项目时默认选第一个未归档项目，不替人挑归档项目。
+    expect((screen.getByLabelText("任务所属项目") as HTMLSelectElement).value).toBe("proj-2");
     expect(screen.queryByText(/当前项目已归档/)).toBeNull();
     expect(screen.getByRole("button", { name: "新建任务" })).toBeTruthy();
 

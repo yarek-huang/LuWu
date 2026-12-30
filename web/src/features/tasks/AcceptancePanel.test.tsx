@@ -1039,3 +1039,43 @@ describe("盲审修复（二）#72：验收面板的脏表单守卫与无障碍�
     expect(client.reviewEvidenceConflict).not.toHaveBeenCalled();
   });
 });
+
+// ---------------------------------------------------------------- #90：重开写入口
+
+describe("显式重开也是写入口（#90）：归档任务 / 归档项目下不渲染", () => {
+  const acceptedView = (): AcceptanceReviewView => {
+    const view = baseReview();
+    view.task_state = "accepted";
+    return view;
+  };
+
+  it("未归档的已验收任务照旧有「显式重开」", async () => {
+    const client = makeClient({ acceptanceReview: vi.fn(async () => acceptedView()) });
+    renderPanel(client, { taskState: "accepted" });
+    await screen.findByText("仍有阻塞，不能通过");
+
+    expect(screen.getByRole("button", { name: "显式重开" })).toBeTruthy();
+    expect(screen.getByLabelText("重开原因")).toBeTruthy();
+  });
+
+  it("归档项目下的已验收任务不渲染「显式重开」，改为只读说明", async () => {
+    const client = makeClient({ acceptanceReview: vi.fn(async () => acceptedView()) });
+    renderPanel(client, { taskState: "accepted", projectArchived: true });
+    await screen.findByText("仍有阻塞，不能通过");
+
+    expect(screen.queryByRole("button", { name: "显式重开" })).toBeNull();
+    expect(screen.queryByLabelText("重开原因")).toBeNull();
+    expect(screen.getByText(/项目已归档：验收视图只读/)).toBeTruthy();
+  });
+
+  it("已打回且任务本身归档时也不渲染「显式重开」", async () => {
+    const view = baseReview();
+    view.task_state = "rejected";
+    const client = makeClient({ acceptanceReview: vi.fn(async () => view) });
+    renderPanel(client, { taskState: "rejected", taskArchived: true });
+    await screen.findByText("仍有阻塞，不能通过");
+
+    expect(screen.queryByRole("button", { name: "显式重开" })).toBeNull();
+    expect(screen.getByText(/任务已归档：验收视图只读/)).toBeTruthy();
+  });
+});
