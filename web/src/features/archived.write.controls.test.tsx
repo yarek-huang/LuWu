@@ -226,10 +226,9 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
-/** openNodeDetail 进入第一个节点的详情（主从双栏默认不自动选中）。 */
+/** openNodeDetail 等第一个节点的详情（#103 起列表加载后默认自动选中第一台机器）。 */
 async function openNodeDetail() {
-  fireEvent.click(screen.getByRole("button", { name: "查看节点" }));
-  await screen.findByLabelText("端点");
+  await screen.findByLabelText("机器地址");
 }
 
 /** openProject 进入第一个项目的详情。 */
@@ -239,48 +238,44 @@ async function openProject() {
 }
 
 describe("归档节点 = 逻辑删除（#88）：节点详情的写控件收起", () => {
-  it("归档节点的端点与检查区不出现「追加端点」「发起检查」，只留只读端点清单", async () => {
+  it("归档节点的机器地址与检查区不出现「追加机器地址」「一键检查并修复」，只留只读机器地址清单", async () => {
     const client = makeClient({ listNodes: vi.fn(async () => [node({ archived_at: ARCHIVED_AT })]) });
     render(<NodesPage client={client} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "查看节点" })).toBeTruthy());
     await openNodeDetail();
 
-    expect(screen.getByText(/节点已归档：端点与检查都只读/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "追加端点" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "发起检查" })).toBeNull();
-    // 只读清单还在：两条端点照旧列出来。
+    expect(screen.getByText(/节点已归档：机器地址与检查都只读/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "追加机器地址" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "一键检查并修复" })).toBeNull();
+    // 只读清单还在：两条机器地址照旧列出来。
     expect(screen.getByText("tcp://10.0.0.2:7000")).toBeTruthy();
   });
 
-  it("未归档节点的端点与检查区照旧有「追加端点」「发起检查」", async () => {
+  it("未归档节点的机器地址与检查区照旧有「追加机器地址」「一键检查并修复」", async () => {
     const client = makeClient();
     render(<NodesPage client={client} />);
-    await waitFor(() => expect(screen.getByRole("button", { name: "查看节点" })).toBeTruthy());
     await openNodeDetail();
 
-    expect(screen.getByRole("button", { name: "追加端点" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "发起检查" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "追加机器地址" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "一键检查并修复" })).toBeTruthy();
   });
 
-  it("归档节点的托管画像行不出现「更换凭据」「重新装配」", async () => {
+  it("归档节点的详情不出现「更换凭据」「重新装配」（已托管机器的写入口）", async () => {
     const client = makeClient({ listNodes: vi.fn(async () => [node({ archived_at: ARCHIVED_AT })]) });
     render(<NodesPage client={client} />);
-    const managed = await screen.findByLabelText("托管接入");
-    const row = within(managed).getByText("已托管").closest("li")!;
+    await openNodeDetail();
+    await waitFor(() => expect(client.getManagedNodes).toHaveBeenCalled());
 
-    expect(row.textContent).toContain("10.0.0.2:22");
-    expect(within(row).queryByRole("button", { name: "更换凭据" })).toBeNull();
-    expect(within(row).queryByRole("button", { name: "重新装配" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "更换凭据" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "重新装配" })).toBeNull();
   });
 
-  it("未归档节点的托管画像行照旧有「更换凭据」「重新装配」", async () => {
+  it("未归档节点的详情照旧有「更换凭据」「重新装配」", async () => {
     const client = makeClient();
     render(<NodesPage client={client} />);
-    const managed = await screen.findByLabelText("托管接入");
-    const row = within(managed).getByText("已托管").closest("li")!;
+    await openNodeDetail();
 
-    expect(within(row).getByRole("button", { name: "更换凭据" })).toBeTruthy();
-    expect(within(row).getByRole("button", { name: "重新装配" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "更换凭据" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "重新装配" })).toBeTruthy();
   });
 });
 

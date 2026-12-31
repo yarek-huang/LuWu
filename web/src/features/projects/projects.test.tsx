@@ -919,8 +919,8 @@ const material = (over: Partial<MaterialView> = {}): MaterialView => ({
   ...over,
 });
 
-describe("项目就绪跑道（#68）", () => {
-  it("四步全缺时默认展开：给出计数摘要、刻度与就地动作按钮，可一键收起再展开", async () => {
+describe("项目就绪跑道（#68 / #103）：节点移出项目跑道，只剩两步", () => {
+  it("两步全缺时默认展开：给出计数摘要、刻度与就地动作按钮，可一键收起再展开", async () => {
     const client = makeClient({
       listNodes: vi.fn(async () => [node]),
       listRepositories: vi.fn(async () => [] as RepositoryView[]),
@@ -932,29 +932,25 @@ describe("项目就绪跑道（#68）", () => {
     await openFirstProject();
 
     const section = await screen.findByLabelText("项目就绪进度");
-    await waitFor(() => expect(within(section).getByText("已完成 0/4 步")).toBeTruthy());
+    await waitFor(() => expect(within(section).getByText("已完成 0/2 步")).toBeTruthy());
     const steps = within(section).getByRole("list", { name: "就绪步骤" });
     const items = within(steps).getAllByRole("listitem");
-    expect(items).toHaveLength(4);
-    expect(steps.querySelectorAll(".tick--pending")).toHaveLength(4);
+    expect(items).toHaveLength(2);
+    expect(steps.querySelectorAll(".tick--pending")).toHaveLength(2);
     expect(steps.querySelectorAll(".tick--ok")).toHaveLength(0);
 
-    // 每一步都有计数摘要与可执行的就地动作 / 提示。
-    expect(within(steps).getByText("0/1 台节点身份已确认")).toBeTruthy();
-    expect(
-      within(steps).getByText("到「节点」页发起观测检查并确认身份后，再刷新这里。"),
-    ).toBeTruthy();
-    expect(within(steps).getByText("还没有登记逻辑仓库")).toBeTruthy();
-    expect(within(steps).getByText("还没有仓库绑定")).toBeTruthy();
-    expect(within(steps).getByText("还没有 Bot")).toBeTruthy();
+    // 两步是人话步骤：仓库（含绑定）与 Agent 预设；「可信节点」不再是项目的步骤。
+    expect(within(steps).getByText("仓库（含绑定）")).toBeTruthy();
+    expect(within(steps).getByText("Agent 预设")).toBeTruthy();
+    expect(within(steps).queryByText("可信节点")).toBeNull();
+    expect(within(steps).queryByText(/节点身份已确认/)).toBeNull();
+    expect(within(steps).getByText("还没有登记仓库")).toBeTruthy();
+    expect(within(steps).getByText("还没有 Agent 预设")).toBeTruthy();
 
     // 一键就地动作：直接切到对应子页签。
     fireEvent.click(within(steps).getByRole("button", { name: "去登记仓库" }));
     expect(screen.getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(within(steps).getByRole("button", { name: "去确认绑定" }));
-    expect(screen.getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByLabelText("仓库绑定")).toBeTruthy();
-    fireEvent.click(within(steps).getByRole("button", { name: "去准备 Bot" }));
+    fireEvent.click(within(steps).getByRole("button", { name: "去准备 Agent 预设" }));
     expect(screen.getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByLabelText("Bot 成员")).toBeTruthy();
 
@@ -969,29 +965,30 @@ describe("项目就绪跑道（#68）", () => {
     expect(within(section).getByRole("list", { name: "就绪步骤" })).toBeTruthy();
   });
 
-  it("有节点但尚未观测确认时给出刷新动作，刷新会重新读取节点", async () => {
-    let identity: string = "unverified";
-    const listNodes = vi.fn(async () => [{ ...node, identity_state: identity }]);
-    const client = makeClient({ listNodes });
-    render(<ProjectsPage client={client} />);
+  it("全空间没有已确认机器时，以提示条引导去节点页，而不是作为一个跑道步骤", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [{ ...node, identity_state: "unverified" }]),
+      listRepositories: vi.fn(async () => [] as RepositoryView[]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+      listBots: vi.fn(async () => [] as BotView[]),
+    });
+    const onOpenNodes = vi.fn();
+    render(<ProjectsPage client={client} onOpenNodes={onOpenNodes} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
 
     const section = await screen.findByLabelText("项目就绪进度");
-    const steps = await within(section).findByRole("list", { name: "就绪步骤" });
-    expect(within(steps).getByText("0/1 台节点身份已确认")).toBeTruthy();
-    expect(
-      within(steps).getByText("到「节点」页发起观测检查并确认身份后，再刷新这里。"),
-    ).toBeTruthy();
-
-    identity = "confirmed";
-    const before = listNodes.mock.calls.length;
-    fireEvent.click(within(steps).getByRole("button", { name: "刷新就绪状态" }));
-    await waitFor(() => expect(listNodes.mock.calls.length).toBeGreaterThan(before));
-    await waitFor(() => expect(within(section).getByText("1/1 台节点身份已确认")).toBeTruthy());
+    const hint = await waitFor(() => section.querySelector<HTMLElement>("[data-runway-node-hint]"));
+    expect(hint?.textContent).toContain("还没有已确认的机器");
+    expect(hint?.textContent).toContain("去「节点」页");
+    // 提示条不在步骤清单里。
+    const steps = within(section).getByRole("list", { name: "就绪步骤" });
+    expect(steps.textContent).not.toContain("节点");
+    fireEvent.click(within(section).getByRole("button", { name: "去节点页接入机器" }));
+    expect(onOpenNodes).toHaveBeenCalled();
   });
 
-  it("四步全齐时默认浓缩为一行带 .tick--ok 的摘要，可展开逐项查看", async () => {
+  it("两步全齐时默认浓缩为一行带 .tick--ok 的摘要，可展开逐项查看", async () => {
     const client = makeClient({
       listNodes: vi.fn(async () => [{ ...node, identity_state: "confirmed" }]),
       listRepositories: vi.fn(async () => [repository()]),
@@ -1004,7 +1001,7 @@ describe("项目就绪跑道（#68）", () => {
 
     const section = await screen.findByLabelText("项目就绪进度");
     await waitFor(() =>
-      expect(within(section).getByText(/四步就绪：可信节点、逻辑仓库、已确认绑定、可用 Bot 均已就绪/)).toBeTruthy(),
+      expect(within(section).getByText(/两步就绪：仓库（含绑定）与 Agent 预设均已就绪/)).toBeTruthy(),
     );
     // 默认收起为一行摘要：带 .tick--ok，不展开步骤清单。
     expect(section.querySelector(".tick--ok")).toBeTruthy();
@@ -1014,11 +1011,13 @@ describe("项目就绪跑道（#68）", () => {
 
     fireEvent.click(expand);
     const steps = within(section).getByRole("list", { name: "就绪步骤" });
-    expect(within(steps).getAllByRole("listitem")).toHaveLength(4);
-    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(4);
+    expect(within(steps).getAllByRole("listitem")).toHaveLength(2);
+    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(2);
     expect(within(steps).queryByRole("button", { name: "去登记仓库" })).toBeNull();
-    expect(within(steps).getByText("已确认 1/1 条绑定")).toBeTruthy();
-    expect(within(steps).getByText("可用 Bot 1/1 个")).toBeTruthy();
+    expect(within(steps).getByText("已登记 1 个仓库、已确认 1 条绑定")).toBeTruthy();
+    expect(within(steps).getByText("可用 Agent 预设 1/1 个")).toBeTruthy();
+    // 有已确认机器时不给节点提示条。
+    expect(section.querySelector("[data-runway-node-hint]")).toBeNull();
   });
 
   it("只有部分就绪时展示已完成计数与未完成步骤的刻度", async () => {
@@ -1033,11 +1032,11 @@ describe("项目就绪跑道（#68）", () => {
     await openFirstProject();
 
     const section = await screen.findByLabelText("项目就绪进度");
-    await waitFor(() => expect(within(section).getByText("已完成 3/4 步")).toBeTruthy());
+    await waitFor(() => expect(within(section).getByText("已完成 1/2 步")).toBeTruthy());
     const steps = within(section).getByRole("list", { name: "就绪步骤" });
-    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(3);
+    expect(steps.querySelectorAll(".tick--ok")).toHaveLength(1);
     expect(steps.querySelectorAll(".tick--pending")).toHaveLength(1);
-    expect(within(steps).getByText("已确认 0/1 条绑定")).toBeTruthy();
+    expect(within(steps).getByText("已登记 1 个仓库，还没有确认绑定")).toBeTruthy();
     expect(within(steps).getByRole("button", { name: "去确认绑定" })).toBeTruthy();
   });
 });

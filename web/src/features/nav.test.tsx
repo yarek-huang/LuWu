@@ -1244,3 +1244,60 @@ describe("外壳无障碍：skip link 与同步刻度播报（#71）", () => {
     expect(statusTexts().some((text) => text.includes("重连中"))).toBe(false);
   });
 });
+
+describe("节点是全局机器：侧栏分组与 ?node= 直达（#103）", () => {
+  const machineNode = (id: string, name: string) => ({
+    id,
+    workspace_id: "ws-1",
+    display_name: name,
+    identity_state: "confirmed",
+    os: "linux",
+    allowed_root: "/srv/luwu",
+    trusted_capability_snapshot_id: null,
+    revision: 1,
+    created_at: 1,
+    updated_at: 1,
+    endpoints: [{ id: `ep-${id}`, connection_ref: `ssh://root@10.0.0.${id === "node-a" ? "1" : "2"}:22`, state: "verified", revision: 1 }],
+  });
+
+  it("侧栏分成「全局机器（接入一次，所有项目共享）」+「本项目就绪（2 步）」+「日常」，节点不在项目就绪里", async () => {
+    const client = shellClient();
+    render(<App client={client} />);
+    const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
+    const groups = Array.from(nav.querySelectorAll(".sidenav__group")).map((group) => ({
+      title: group.querySelector(".sidenav__group-title")?.textContent ?? "",
+      labels: Array.from(group.querySelectorAll(".nav-item__label")).map((label) => label.textContent),
+    }));
+    expect(groups.map((group) => group.title)).toEqual([
+      "全局机器（接入一次，所有项目共享）",
+      "本项目就绪（2 步）",
+      "日常",
+    ]);
+    expect(groups[0]!.labels).toEqual(["节点"]);
+    expect(groups[1]!.labels).not.toContain("节点");
+    expect(groups[1]!.labels).not.toContain("可信节点");
+    expect(groups[2]!.labels).toEqual(["任务", "收件箱", "终端"]);
+  });
+
+  it("?view=nodes&node=… 直达目标机器并高亮；点另一行把当前节点写回地址栏", async () => {
+    window.history.replaceState({}, "", "/?view=nodes&node=node-b");
+    const listNodes = vi.fn(async () => [machineNode("node-a", "机器甲"), machineNode("node-b", "机器乙")]);
+    const client = shellClient({ listNodes, listNodeCapabilities: vi.fn(async () => []) });
+    render(<App client={client} />);
+
+    await waitFor(() => expect(screen.getByRole("heading", { name: "机器乙" })).toBeTruthy());
+    const list = screen.getByLabelText("节点列表");
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows[1]!.className).toContain("row--selected");
+    expect(rows[1]!.getAttribute("data-located")).toBe("true");
+
+    // 点另一行：详情跟随，地址栏的 node 参数跟着换，view 仍是 nodes。
+    fireEvent.click(within(rows[0]!).getByText("机器甲"));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "机器甲" })).toBeTruthy());
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("view")).toBe("nodes");
+      expect(params.get("node")).toBe("node-a");
+    });
+  });
+});

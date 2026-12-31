@@ -71,7 +71,7 @@ export type ProjectTab = "repos" | "bindings" | "bots" | "materials";
 export type Route =
   | { name: "inbox" }
   | { name: "projects"; tab?: ProjectTab }
-  | { name: "nodes" }
+  | { name: "nodes"; nodeId?: string }
   | { name: "tasks"; projectId?: string }
   | { name: "task"; taskId: string; sessionId?: string }
   | { name: "terminals" };
@@ -142,6 +142,8 @@ function routeToUrl(route: Route, activeProjectId: string): string {
     params.set("view", route.name);
     if (activeProjectId) params.set("project", activeProjectId);
     if (route.name === "projects" && route.tab) params.set("tab", route.tab);
+    // 节点页支持带节点参数直达（?view=nodes&node=…）：预检阻断的「发起节点观测」等跳转用。
+    if (route.name === "nodes" && route.nodeId) params.set("node", route.nodeId);
   }
   const search = params.toString();
   return search ? `${base}?${search}` : base;
@@ -174,8 +176,11 @@ function parseLocation(search: string): { route: Route; projectId?: string } | n
       const route: Route = isProjectTab(tab) ? { name: "projects", tab } : { name: "projects" };
       return { route, ...(projectId ? { projectId } : {}) };
     }
-    case "nodes":
-      return { route: { name: "nodes" }, ...(projectId ? { projectId } : {}) };
+    case "nodes": {
+      const nodeId = params.get("node");
+      const route: Route = nodeId ? { name: "nodes", nodeId } : { name: "nodes" };
+      return { route, ...(projectId ? { projectId } : {}) };
+    }
     case "tasks": {
       const route: Route = projectId ? { name: "tasks", projectId } : { name: "tasks" };
       return { route, ...(projectId ? { projectId } : {}) };
@@ -449,7 +454,10 @@ export function App(props: {
 
   const goInbox = useCallback(() => commit({ name: "inbox" }, { back: null }), [commit]);
 
-  const goNodes = useCallback(() => commit({ name: "nodes" }, { back: null }), [commit]);
+  const goNodes = useCallback(
+    (nodeId?: string) => commit(nodeId ? { name: "nodes", nodeId } : { name: "nodes" }, { back: null }),
+    [commit],
+  );
 
   const goTerminals = useCallback(() => commit({ name: "terminals" }, { back: null }), [commit]);
 
@@ -934,50 +942,24 @@ export function App(props: {
         </div>
 
         <nav className="sidenav" aria-label="主导航">
+          {/* 节点是 workspace 级全局机器（#103）：接入一次，所有项目共享，不属于任何项目的就绪跑道。 */}
           <div className="sidenav__group">
-            <p className="sidenav__group-title">全局值班</p>
-            <button
-              type="button"
-              className={`nav-item${route.name === "inbox" ? " nav-item--current" : ""}`}
-              aria-label="收件箱"
-              title="收件箱"
-              aria-current={route.name === "inbox" ? "page" : undefined}
-              onClick={goInbox}
-            >
-              <IconInbox size={16} />
-              <span className="nav-item__label">收件箱</span>
-              {pendingCount > 0 && (
-                <span className="nav-item__badge" aria-hidden="true">
-                  {pendingCount}
-                </span>
-              )}
-            </button>
+            <p className="sidenav__group-title">全局机器（接入一次，所有项目共享）</p>
             <button
               type="button"
               className={`nav-item${route.name === "nodes" ? " nav-item--current" : ""}`}
               aria-label="节点"
               title="节点"
               aria-current={route.name === "nodes" ? "page" : undefined}
-              onClick={goNodes}
+              onClick={() => goNodes()}
             >
               <IconServer size={16} />
               <span className="nav-item__label">节点</span>
             </button>
-            <button
-              type="button"
-              className={`nav-item${route.name === "terminals" ? " nav-item--current" : ""}`}
-              aria-label="终端"
-              title="终端"
-              aria-current={route.name === "terminals" ? "page" : undefined}
-              onClick={goTerminals}
-            >
-              <IconTerminal size={16} />
-              <span className="nav-item__label">终端</span>
-            </button>
           </div>
 
           <div className="sidenav__group">
-            <p className="sidenav__group-title">项目空间</p>
+            <p className="sidenav__group-title">本项目就绪（2 步）</p>
 
             {projects.length > 0 ? (
               <div className="project-switcher">
@@ -1022,31 +1004,6 @@ export function App(props: {
               </div>
             )}
 
-            <button
-              type="button"
-              className={navItemClass(route.name === "tasks" || route.name === "task")}
-              aria-label="任务"
-              title="任务"
-              aria-current={route.name === "tasks" ? "page" : undefined}
-              onClick={() => openTasks(route.name === "tasks" ? tasksActive || undefined : undefined)}
-            >
-              <IconCheckSquare size={16} />
-              <span className="nav-item__label">任务</span>
-            </button>
-
-            {route.name === "task" && (
-              <button
-                type="button"
-                className={navItemClass(true, true)}
-                aria-label="任务详情"
-                title="任务详情"
-                aria-current="page"
-              >
-                <IconListChecks size={14} />
-                <span className="nav-item__label">任务详情</span>
-              </button>
-            )}
-
             {activeProjectId !== "" && (
               <>
                 <button
@@ -1059,6 +1016,9 @@ export function App(props: {
                 >
                   <IconGitBranch size={14} />
                   <span className="nav-item__label">逻辑仓库</span>
+                  <span className="nav-item__badge" aria-hidden="true">
+                    1
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1081,6 +1041,9 @@ export function App(props: {
                 >
                   <IconBot size={14} />
                   <span className="nav-item__label">Bot 成员</span>
+                  <span className="nav-item__badge" aria-hidden="true">
+                    2
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -1106,6 +1069,62 @@ export function App(props: {
             >
               <IconFolder size={16} />
               <span className="nav-item__label">项目</span>
+            </button>
+          </div>
+
+          <div className="sidenav__group">
+            <p className="sidenav__group-title">日常</p>
+            <button
+              type="button"
+              className={navItemClass(route.name === "tasks" || route.name === "task")}
+              aria-label="任务"
+              title="任务"
+              aria-current={route.name === "tasks" ? "page" : undefined}
+              onClick={() => openTasks(route.name === "tasks" ? tasksActive || undefined : undefined)}
+            >
+              <IconCheckSquare size={16} />
+              <span className="nav-item__label">任务</span>
+            </button>
+
+            {route.name === "task" && (
+              <button
+                type="button"
+                className={navItemClass(true, true)}
+                aria-label="任务详情"
+                title="任务详情"
+                aria-current="page"
+              >
+                <IconListChecks size={14} />
+                <span className="nav-item__label">任务详情</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={`nav-item${route.name === "inbox" ? " nav-item--current" : ""}`}
+              aria-label="收件箱"
+              title="收件箱"
+              aria-current={route.name === "inbox" ? "page" : undefined}
+              onClick={goInbox}
+            >
+              <IconInbox size={16} />
+              <span className="nav-item__label">收件箱</span>
+              {pendingCount > 0 && (
+                <span className="nav-item__badge" aria-hidden="true">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`nav-item${route.name === "terminals" ? " nav-item--current" : ""}`}
+              aria-label="终端"
+              title="终端"
+              aria-current={route.name === "terminals" ? "page" : undefined}
+              onClick={goTerminals}
+            >
+              <IconTerminal size={16} />
+              <span className="nav-item__label">终端</span>
             </button>
           </div>
         </nav>
@@ -1250,9 +1269,27 @@ export function App(props: {
               onSelectProject={applyActiveProject}
               onProjectsChanged={refreshProjects}
               onOpenTasks={openTasksFromProject}
+              onOpenNodes={() =>
+                commit(
+                  { name: "nodes" },
+                  {
+                    back: {
+                      route: { name: "projects", tab: projectTabRef.current ?? undefined },
+                      label: "项目",
+                    },
+                  },
+                )
+              }
             />
           )}
-          {route.name === "nodes" && <NodesPage client={client} />}
+          {route.name === "nodes" && (
+            <NodesPage
+              client={client}
+              initialNodeId={route.nodeId}
+              // 选中节点写回地址栏（?view=nodes&node=…），但不重置顶栏的返回来源。
+              onNodeFocus={(nodeId) => commit({ name: "nodes", nodeId }, {})}
+            />
+          )}
           {route.name === "tasks" && (
             <TasksPage
               client={client}
