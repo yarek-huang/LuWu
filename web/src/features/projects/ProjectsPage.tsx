@@ -221,56 +221,47 @@ const DIST_CREDENTIAL_INFO: InfoContent = {
 };
 
 const BOT_NAME_INFO: InfoContent = {
-  summary: "Bot 在项目里的显示名。",
-  examples: [{ value: "实现 Bot" }],
+  summary: "Agent 预设在项目里的显示名。",
+  examples: [{ value: "通用开发 · pi" }],
 };
 
 const BOT_CONCURRENCY_INFO: InfoContent = {
-  summary: "同一个 Bot 同时派发的执行数上限，默认 1。",
+  summary: "同一个预设同时派发的执行数上限，默认 1。",
   constraints: ["正整数"],
   examples: [{ value: "1" }],
 };
 
 const BOT_ROLE_INFO: InfoContent = {
-  summary: "Bot 承担的角色，会写进装配上下文。",
-  examples: [{ value: "实现工程师" }],
+  summary: "预设承担的角色，会写进装配上下文。",
+  examples: [{ value: "通用开发工程师" }],
 };
 
-const BOT_CONVENTIONS_INFO: InfoContent = {
-  summary: "写进上下文的角色交付约定，可选。",
-  examples: [{ value: "交付前先补测试" }],
+const BOT_SOUL_INFO: InfoContent = {
+  summary: "写进每次任务上下文的行为设定（Soul），多行 Markdown，原名「约定」，可留空。",
+  examples: [
+    {
+      label: "Markdown 示例",
+      value: "## 做事原则\n- 先读懂任务与验收标准，再动手",
+    },
+  ],
 };
 
 const BOT_TOOL_INFO: InfoContent = {
-  summary: "节点上已安装的编程工具名。",
-  constraints: ["与节点上实际安装的工具名一致"],
-  examples: [{ value: "codex" }, { value: "claude" }, { value: "pi" }],
+  summary: "预设使用的编程工具；只列已确认机器上实际探测到的可用工具。",
+  constraints: [
+    "只列可信能力快照里 available=true 的工具",
+    "仅填写工具名，不写启动参数；派活的目标节点也必须装着这个工具",
+  ],
 };
 
 const BOT_ALLOWED_TOOLS_INFO: InfoContent = {
-  summary: "允许这个 Bot 选用的工具清单，逗号分隔；留空时按工具名填入。",
+  summary: "允许这个预设选用的工具清单，逗号分隔；留空时按工具名填入。",
   constraints: ["只能在其内选用"],
-  examples: [{ value: "codex, claude" }],
 };
 
 const BOT_SCOPE_INFO: InfoContent = {
-  summary: "Bot 可改动的仓库相对路径，逗号分隔。",
+  summary: "预设可改动的仓库相对路径，逗号分隔。",
   examples: [{ value: "." }, { value: "src, web" }],
-};
-
-const BOT_INPUT_LIMIT_INFO: InfoContent = {
-  summary: "一次装配允许的输入字节预算，默认 200000。",
-  examples: [{ value: "200000" }],
-};
-
-const BOT_RESERVED_OUTPUT_INFO: InfoContent = {
-  summary: "一次装配为输出预留的字节预算，默认 40000。",
-  examples: [{ value: "40000" }],
-};
-
-const BOT_RESERVED_SYSTEM_INFO: InfoContent = {
-  summary: "一次装配为系统提示预留的字节预算，默认 20000。",
-  examples: [{ value: "20000" }],
 };
 
 const BOT_COST_INFO: InfoContent = {
@@ -328,15 +319,49 @@ function isProjectTab(value: string | undefined): value is ProjectTab {
   return value !== undefined && (PROJECT_TABS as readonly string[]).includes(value);
 }
 
-/** 常见编程工具预设：节点能力快照读不到时也能一键点选，不用手敲。 */
-const DEFAULT_TOOL_PRESETS = ["codex", "claude", "pi"];
+/** 一键选用 / 新建 Agent 预设时预填的 Soul 默认模板（多行 Markdown）。 */
+const DEFAULT_SOUL = [
+  "## 做事原则",
+  "- 先读懂任务与验收标准，再动手",
+  "- 改动前先跑测试，交付前说明改了什么、为什么",
+  "- 遇到不确定的地方先问，不要硬猜",
+].join("\n");
 
-/** 合并探测到的工具名与预设工具名，保持顺序并去重。 */
-function mergeToolNames(detected: string[]): string[] {
-  const out: string[] = [];
-  for (const raw of [...detected, ...DEFAULT_TOOL_PRESETS]) {
-    const name = raw.trim();
-    if (name !== "" && !out.includes(name)) out.push(name);
+/** 一键选用已安装工具时自动填的默认角色。 */
+const DEFAULT_PRESET_ROLE = "通用开发工程师";
+
+/**
+ * 上下文预算的三个字节数（#105）：用户不需要知情，界面不再展示任何字节输入；
+ * 提交时仍按既有默认值附带，满足后端「必须为正数」的校验。
+ */
+const BOT_BUDGET_DEFAULTS = {
+  input_limit_bytes: 200000,
+  reserved_output_bytes: 40000,
+  reserved_system_bytes: 20000,
+} as const;
+
+/** InstalledTool 是从已确认机器的可信能力快照汇总出来的一种已安装编程工具。 */
+type InstalledTool = {
+  name: string;
+  version: string;
+  machines: string[];
+};
+
+/** groupInstalledTools 把各机器的工具观测按工具名归组并列出可用机器（保持首次出现的顺序）。 */
+function groupInstalledTools(
+  observations: { tool: string; version: string; machine: string }[],
+): InstalledTool[] {
+  const out: InstalledTool[] = [];
+  for (const obs of observations) {
+    const name = obs.tool.trim();
+    if (name === "") continue;
+    let found = out.find((item) => item.name === name);
+    if (!found) {
+      found = { name, version: obs.version, machines: [] };
+      out.push(found);
+    }
+    if (found.version === "" && obs.version !== "") found.version = obs.version;
+    if (!found.machines.includes(obs.machine)) found.machines.push(obs.machine);
   }
   return out;
 }
@@ -378,6 +403,84 @@ const ADVANCED_SUMMARY: CSSProperties = {
   fontSize: 12.5,
   fontWeight: 600,
   color: "var(--text-secondary)",
+};
+
+// Agent 预设（#105）：列表 + 详情、「更多 ▾」菜单、冷启动工具卡与 Soul 预览区。
+const PRESET_LAYOUT: CSSProperties = { display: "flex", flexDirection: "column", gap: 12 };
+const PRESET_DETAIL: CSSProperties = {
+  padding: "10px 12px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-card)",
+};
+const PRESET_DETAIL_HEAD: CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: 8,
+  flexWrap: "wrap",
+  marginBottom: 8,
+};
+const PRESET_MENU: CSSProperties = {
+  position: "absolute",
+  top: "100%",
+  right: 0,
+  zIndex: 5,
+  marginTop: 4,
+  minWidth: 168,
+  display: "flex",
+  flexDirection: "column",
+  gap: 4,
+  padding: 6,
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-card)",
+  boxShadow: "0 4px 12px rgba(0, 0, 0, 0.12)",
+};
+const PRESET_SOUL_BOX: CSSProperties = {
+  marginTop: 10,
+  padding: "10px 12px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-elevated)",
+};
+const COLD_START_BOX: CSSProperties = {
+  padding: "12px 14px",
+  border: "1px dashed var(--border-subtle)",
+  borderRadius: 6,
+  display: "flex",
+  flexDirection: "column",
+  gap: 6,
+};
+const TOOL_CARD_GRID: CSSProperties = {
+  display: "grid",
+  gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
+  gap: 10,
+};
+const TOOL_CARD: CSSProperties = {
+  padding: "12px 14px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-card)",
+  display: "flex",
+  flexDirection: "column",
+  gap: 4,
+};
+const SOUL_INPUT: CSSProperties = {
+  width: "100%",
+  minHeight: 132,
+  resize: "vertical",
+  fontFamily: "var(--font-mono, monospace)",
+  fontSize: 12.5,
+  lineHeight: 1.55,
+};
+const SOUL_PREVIEW: CSSProperties = {
+  marginTop: 8,
+  padding: "10px 12px",
+  border: "1px solid var(--border-subtle)",
+  borderRadius: 6,
+  background: "var(--surface-elevated)",
+  fontSize: 13,
 };
 
 export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
@@ -669,7 +772,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             ) : (
               <div className="empty">
                 <strong>从左侧选择一个项目</strong>
-                点一下项目这一行（或「查看项目」），在右侧查看逻辑仓库、仓库绑定与 Bot 成员。
+                点一下项目这一行（或「查看项目」），在右侧查看逻辑仓库、仓库绑定与 Agent 预设。
               </div>
             )}
           </div>
@@ -1031,7 +1134,7 @@ function ProjectDetail(props: {
       <Alert message={restoreProject.error} />
       {archivedProject && (
         <p className="label section__note" role="note">
-          项目已归档：各页签只读（仓库、绑定、Bot、材料与任务都不能新建或修改），恢复项目后才能继续操作。
+          项目已归档：各页签只读（仓库、绑定、Agent 预设、材料与任务都不能新建或修改），恢复项目后才能继续操作。
         </p>
       )}
 
@@ -1117,7 +1220,7 @@ function ProjectDetail(props: {
           options={[
             { value: "repos", label: "逻辑仓库", count: repositories?.length },
             { value: "bindings", label: "仓库绑定", count: bindings?.length },
-            { value: "bots", label: "Bot 成员", count: bots?.length },
+            { value: "bots", label: "Agent 预设", count: bots?.length },
             { value: "materials", label: "项目材料", count: materials?.length },
           ]}
         />
@@ -3604,18 +3707,26 @@ function BotSection(props: {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [maxConcurrency, setMaxConcurrency] = useState("1");
-  const [draft, setDraft] = useState<BotConfigDraft>(emptyDraft);
-  const [versioning, setVersioning] = useState<{ bot: BotView; draft: BotConfigDraft } | null>(null);
+  const [draft, setDraft] = useState<BotConfigDraft>(() => emptyDraft());
+  // 新建抽屉的初始草稿：用来判断「有没有改过」做脏表单守卫。
+  const [createBaseline, setCreateBaseline] = useState<BotConfigDraft>(() => emptyDraft());
+  // 编辑已有预设（#105）：改完即保存，后端仍按不可变版本落库；界面不再提「版本」。
+  const [editing, setEditing] = useState<{ bot: BotView; draft: BotConfigDraft } | null>(null);
   const [concurrencyTarget, setConcurrencyTarget] = useState<{ bot: BotView; value: string } | null>(
     null,
   );
-  // #84：Bot 改名 / 归档 / 恢复。
+  // #84：改名 / 归档 / 恢复；#105：收进「更多 ▾」菜单。
   const [renameTarget, setRenameTarget] = useState<{ bot: BotView; name: string } | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<BotView | null>(null);
-  // 编程工具快捷芯片：节点能力快照里观测到的可用工具在前，常见预设兜底在后。
-  const [toolSuggestions, setToolSuggestions] = useState<string[]>(() => mergeToolNames([]));
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // 已确认机器的可信能力快照汇总出的已安装工具；null 表示还在读。
+  const [installedTools, setInstalledTools] = useState<InstalledTool[] | null>(null);
+  // 正在一键创建的工具有哪个（给按钮 busy 状态用）。
+  const [quickTool, setQuickTool] = useState<string | null>(null);
   const create = useAction();
-  const version = useAction();
+  const edit = useAction();
+  const quick = useAction();
   const toggleAction = useAction();
   const concurrencyAction = useAction();
   const renameAction = useAction();
@@ -3624,47 +3735,84 @@ function BotSection(props: {
   // 归档项目 = 逻辑删除（#88）：写入口一律收起；「显示已归档」只看客户端能力。
   const canToggleArchived = hasClientMethod(client, "archiveBot");
   const canCreateBot = !projectArchived;
-  const canCreateVersion = !projectArchived;
+  const canEditPreset = hasClientMethod(client, "createBotVersion") && !projectArchived;
   const canUpdateBot = hasClientMethod(client, "updateBot") && !projectArchived;
   const canArchiveBot = hasClientMethod(client, "archiveBot") && !projectArchived;
   const canRestoreBot = hasClientMethod(client, "restoreBot") && !projectArchived;
 
-  // 只读有可信快照的节点的工具观测；读不到就退回预设，不编造工具名。
-  const snapshotKey = nodes
+  // 工具候选只来自「已确认机器」的可信能力快照（#105）：不再拼固定预设兜底，
+  // 没装在某台已确认机器上的工具不会出现在可选项里。
+  const confirmedNodes = nodes.filter((node) => node.identity_state === "confirmed");
+  const snapshotEntries = confirmedNodes
     .filter((node) => Boolean(node.trusted_capability_snapshot_id))
-    .map((node) => `${node.id}|${node.trusted_capability_snapshot_id}`)
-    .join(",");
+    .map((node) => ({ id: node.id, machine: node.display_name }));
+  const snapshotKey = JSON.stringify(snapshotEntries);
 
   useEffect(() => {
-    if (!hasClientMethod(client, "listNodeCapabilities") || snapshotKey === "") {
-      setToolSuggestions(mergeToolNames([]));
+    if (!hasClientMethod(client, "listNodeCapabilities") || snapshotKey === "[]") {
+      setInstalledTools([]);
       return;
     }
     let cancelled = false;
+    const entries = JSON.parse(snapshotKey) as { id: string; machine: string }[];
     void (async () => {
-      const detected: string[] = [];
-      for (const entry of snapshotKey.split(",")) {
-        const nodeId = entry.split("|")[0] ?? "";
-        if (nodeId === "") continue;
+      const observations: { tool: string; version: string; machine: string }[] = [];
+      for (const entry of entries) {
         try {
-          const caps = await client.listNodeCapabilities(nodeId);
+          const caps = await client.listNodeCapabilities(entry.id);
           for (const cap of caps ?? []) {
             if (!cap.trusted) continue;
             for (const tool of cap.tools ?? []) {
-              if (tool.available && tool.name) detected.push(tool.name);
+              if (tool.available && tool.name) {
+                observations.push({
+                  tool: tool.name,
+                  version: tool.version ?? "",
+                  machine: entry.machine,
+                });
+              }
             }
           }
         } catch {
-          // 单个节点的能力读不到不影响其它节点与预设工具名。
+          // 单台机器的能力读不到不影响其它机器；读不到就不编造工具名。
         }
       }
       if (cancelled) return;
-      setToolSuggestions(mergeToolNames(detected));
+      setInstalledTools(groupInstalledTools(observations));
     })();
     return () => {
       cancelled = true;
     };
   }, [client, snapshotKey]);
+
+  const tools = installedTools ?? [];
+  const installedByName = new Map(tools.map((tool) => [tool.name, tool]));
+  const botList = bots ?? [];
+  // 选中项：默认第一个未归档预设；刷新后选中项不在了就回落到第一个。
+  const selected =
+    botList.find((bot) => bot.id === selectedId) ??
+    botList.find((bot) => !bot.archived_at) ??
+    botList[0] ??
+    null;
+  const selectBot = (id: string) => {
+    setSelectedId(id);
+    setMenuOpen(false);
+  };
+  // 状态胶囊：可用 = 启用中 + 工具在已确认机器上探测到；否则「无机器可用」（#105）。
+  const statusOf = (bot: BotView): { label: string; className: string } => {
+    if (bot.archived_at) return { label: "已归档", className: "badge badge--warning" };
+    if (!bot.enabled) return { label: "已停用", className: "badge" };
+    const toolName = bot.current_version?.config.tool?.name ?? "";
+    if (toolName !== "" && installedByName.has(toolName)) {
+      return { label: "● 可用", className: "badge badge--ok" };
+    }
+    return { label: "● 无机器可用", className: "badge badge--warning" };
+  };
+  const installedNote = (toolName: string): string => {
+    const found = toolName !== "" ? installedByName.get(toolName) : undefined;
+    if (found) return `已安装在：${found.machines.join("、")}`;
+    if (confirmedNodes.length === 0) return "还没有已确认的机器";
+    return "目前没有已确认的机器安装了这个工具";
+  };
 
   const toggleEnabled = async (bot: BotView) => {
     if (!canUpdateBot) return;
@@ -3746,12 +3894,20 @@ function BotSection(props: {
     });
   };
 
+  // 新建预设的默认草稿：工具预选第一个已安装工具（没有就留空），Soul 预填默认模板。
+  const freshPresetDraft = (): BotConfigDraft => ({
+    ...emptyDraft(tools[0]?.name ?? ""),
+    soul: DEFAULT_SOUL,
+  });
   const openCreate = () => {
     create.clear();
-    setVersioning(null);
+    setEditing(null);
+    setMenuOpen(false);
     setName("");
     setMaxConcurrency("1");
-    setDraft(emptyDraft());
+    const initial = freshPresetDraft();
+    setDraft(initial);
+    setCreateBaseline(initial);
     setCreating(true);
   };
   const closeCreate = () => {
@@ -3762,9 +3918,11 @@ function BotSection(props: {
     setDraft(emptyDraft());
     create.clear();
   };
+  const canSubmitCreate =
+    name.trim() !== "" && draft.role.trim() !== "" && draft.toolName.trim() !== "";
   const submitCreate = async () => {
     const botName = name.trim();
-    if (!botName) return;
+    if (!botName || !canSubmitCreate) return;
     const ok = await create.run(async () => {
       await client.createBot(projectId, {
         name: botName,
@@ -3780,36 +3938,62 @@ function BotSection(props: {
     }
   };
 
-  const openVersion = (bot: BotView) => {
-    version.clear();
+  // 一键选用已安装工具（方案 B）：建出「通用开发 · <tool>」，角色与 Soul 用默认值。
+  const createFromTool = async (tool: InstalledTool) => {
+    if (!canCreateBot || quick.busy) return;
+    setQuickTool(tool.name);
+    await quick.run(async () => {
+      await client.createBot(projectId, {
+        name: `通用开发 · ${tool.name}`,
+        max_concurrency: 1,
+        enabled: true,
+        config: draftToConfig({
+          ...emptyDraft(tool.name, DEFAULT_SOUL),
+          role: DEFAULT_PRESET_ROLE,
+        }),
+      });
+      await onChanged();
+    });
+    setQuickTool(null);
+  };
+
+  const openEdit = (bot: BotView) => {
+    edit.clear();
     setCreating(false);
-    setVersioning({ bot, draft: draftFromBot(bot) });
+    setMenuOpen(false);
+    setEditing({ bot, draft: draftFromBot(bot) });
   };
-  const closeVersion = () => {
-    if (version.busy) return;
-    setVersioning(null);
-    version.clear();
+  const closeEdit = () => {
+    if (edit.busy) return;
+    setEditing(null);
+    edit.clear();
   };
-  const submitVersion = async () => {
-    if (!versioning) return;
-    const ok = await version.run(async () => {
-      await client.createBotVersion(
-        versioning.bot.id,
-        draftToConfig(versioning.draft),
-        versioning.bot.revision,
-      );
+  const canSubmitEdit =
+    editing !== null &&
+    editing.draft.role.trim() !== "" &&
+    editing.draft.toolName.trim() !== "";
+  const submitEdit = async () => {
+    if (!editing || !canSubmitEdit) return;
+    const target = editing.bot;
+    const ok = await edit.run(async () => {
+      await client.createBotVersion(target.id, draftToConfig(editing.draft), target.revision);
       await onChanged();
     });
     if (ok) {
-      setVersioning(null);
-      version.clear();
+      setEditing(null);
+      edit.clear();
     }
   };
 
+  const selectedConfig = selected?.current_version?.config;
+  const selectedToolName = selectedConfig?.tool?.name ?? "";
+  const selectedSoul = selectedConfig?.conventions ?? "";
+  const selectedStatus = selected ? statusOf(selected) : null;
+
   return (
-    <section aria-label="Bot 成员">
+    <section aria-label="Agent 预设">
       <div className="panel__head">
-        <h4 className="section__title">Bot 成员</h4>
+        <h4 className="section__title">Agent 预设</h4>
         <div className="row__actions">
           {canToggleArchived && (
             <button
@@ -3824,125 +4008,260 @@ function BotSection(props: {
           {canCreateBot && (
             <button type="button" className="button button--sm" onClick={openCreate}>
               <IconPlus size={14} />
-              创建 Bot
+              新建预设
             </button>
           )}
         </div>
       </div>
       <p className="label section__note">
-        Bot 的改动永远是新增一个不可变版本：已有预检仍指向它当初装配的版本，不会在用户脚下换掉。
+        每个预设 = 角色 + 一个已安装的 Agent 工具 + Soul（行为设定）；派活时选一个预设。改完即生效，已派出的任务不受影响。
       </p>
       <Alert message={restoreAction.error} />
 
-      {bots === null && <p className="label loading-line">正在读取 Bot……</p>}
-      {bots !== null && bots.length === 0 && <p className="label">这个项目还没有 Bot。</p>}
-      {bots !== null && bots.length > 0 && (
-        <ul className="rows">
-          {bots.map((bot) => {
-            const archived = Boolean(bot.archived_at);
-            return (
-            <li className="row" key={bot.id}>
-              <div>
-                <div className="row__headline">
-                  <span className="row__title">{bot.name}</span>
-                  <span className="badge">{bot.enabled ? "已启用" : "已停用"}</span>
-                  {archived && <span className="badge badge--warning">已归档</span>}
-                  <span className="badge">修订 {bot.revision}</span>
+      {bots === null && <p className="label loading-line">正在读取 Agent 预设……</p>}
+
+      {bots !== null && bots.length === 0 &&
+        (projectArchived ? (
+          <p className="label">这个项目还没有 Agent 预设。</p>
+        ) : confirmedNodes.length === 0 ? (
+          <div style={COLD_START_BOX}>
+            <h5 style={{ margin: 0 }}>还没有可用机器</h5>
+            <p className="label" style={{ margin: 0 }}>
+              先到「节点」页接入一台机器、发起观测检查并确认身份，才能看到它上面已经装了哪些 Agent。
+            </p>
+          </div>
+        ) : tools.length === 0 ? (
+          <div style={COLD_START_BOX}>
+            <h5 style={{ margin: 0 }}>机器上还没探测到可用的 Agent 工具</h5>
+            <p className="label" style={{ margin: 0 }}>
+              先到「节点」页对机器点一次「重新检查」，确认机器上装了 Agent 工具，再回来一键选用。
+            </p>
+          </div>
+        ) : (
+          <>
+            <p className="label section__note">
+              选一个机器上已经装好的 Agent，点一下就能就绪。以后要拆多个角色，再「新建预设」。
+            </p>
+            <div style={TOOL_CARD_GRID} role="list" aria-label="已安装的 Agent 工具">
+              {tools.map((tool) => (
+                <div key={tool.name} role="listitem" style={TOOL_CARD}>
+                  <div className="row__headline" style={{ justifyContent: "space-between" }}>
+                    <span className="row__title mono">{tool.name}</span>
+                    <span className="badge badge--ok">已安装</span>
+                  </div>
+                  <p className="label" style={{ margin: 0 }}>
+                    版本 {tool.version || "未报告"}
+                  </p>
+                  <p className="label" style={{ margin: 0 }}>
+                    可用机器：{tool.machines.join("、")}
+                  </p>
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="button button--sm button--primary"
+                      disabled={quick.busy}
+                      onClick={() => void createFromTool(tool)}
+                    >
+                      {quick.busy && quickTool === tool.name
+                        ? `正在创建 ${tool.name} 预设……`
+                        : `就用 ${tool.name} 开始`}
+                    </button>
+                  </div>
                 </div>
+              ))}
+            </div>
+            <Alert message={quick.error} />
+          </>
+        ))}
+
+      {bots !== null && bots.length > 0 && (
+        <div style={PRESET_LAYOUT}>
+          <ul className="rows" aria-label="Agent 预设列表">
+            {bots.map((bot) => {
+              const status = statusOf(bot);
+              const role = bot.current_version?.config.role ?? "";
+              const toolName = bot.current_version?.config.tool?.name ?? "";
+              const active = selected?.id === bot.id;
+              return (
+                <li
+                  key={bot.id}
+                  className={`row row--selectable${active ? " row--selected" : ""}`}
+                  tabIndex={0}
+                  data-selectable-row="true"
+                  onClick={(ev) => handleSelectableRowClick(ev, () => selectBot(bot.id))}
+                  onKeyDown={(ev) => handleSelectableRowKeyDown(ev, () => selectBot(bot.id))}
+                >
+                  <div>
+                    <div className="row__headline">
+                      <span className="row__title">{bot.name}</span>
+                      <span className={status.className}>{status.label}</span>
+                    </div>
+                    <p className="label" style={{ margin: 0 }}>
+                      {role || "未设角色"} · <span className="mono">{toolName || "未设工具"}</span>
+                    </p>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {selected !== null && selectedStatus !== null && (
+            <div style={PRESET_DETAIL} aria-label={`预设详情：${selected.name}`}>
+              <div style={PRESET_DETAIL_HEAD}>
+                <div className="row__headline">
+                  <span className="row__title">{selected.name}</span>
+                  <span className={selectedStatus.className}>{selectedStatus.label}</span>
+                </div>
+                <div className="row__actions">
+                  {!selected.archived_at && canEditPreset && (
+                    <button
+                      type="button"
+                      className="button button--sm button--primary"
+                      onClick={() => openEdit(selected)}
+                    >
+                      编辑
+                    </button>
+                  )}
+                  {!selected.archived_at && (canUpdateBot || canArchiveBot) && (
+                    <div style={{ position: "relative", display: "inline-flex" }}>
+                      <button
+                        type="button"
+                        className="button button--sm"
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
+                        onClick={() => setMenuOpen((open) => !open)}
+                      >
+                        更多 ▾
+                      </button>
+                      {menuOpen && (
+                        <div role="menu" aria-label="预设维护" style={PRESET_MENU}>
+                          {canUpdateBot && (
+                            <>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="button button--sm button--quiet"
+                                disabled={toggleAction.busy}
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  void toggleEnabled(selected);
+                                }}
+                              >
+                                {selected.enabled ? "停用" : "启用"}
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="button button--sm button--quiet"
+                                disabled={concurrencyAction.busy}
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  openConcurrency(selected);
+                                }}
+                              >
+                                调整并发名额上限
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="button button--sm button--quiet"
+                                onClick={() => {
+                                  setMenuOpen(false);
+                                  openRename(selected);
+                                }}
+                              >
+                                改名
+                              </button>
+                            </>
+                          )}
+                          {canArchiveBot && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="button button--sm button--quiet"
+                              onClick={() => {
+                                setMenuOpen(false);
+                                archiveAction.clear();
+                                setArchiveTarget(selected);
+                              }}
+                            >
+                              归档预设
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {selected.archived_at && canRestoreBot && (
+                    <button
+                      type="button"
+                      className="button button--sm button--primary"
+                      disabled={restoreAction.busy}
+                      onClick={() => void submitRestore(selected)}
+                    >
+                      恢复预设
+                    </button>
+                  )}
+                </div>
+              </div>
+              <Facts
+                rows={[
+                  ["角色", selectedConfig?.role || "—"],
+                  [
+                    "编程工具",
+                    <span>
+                      <span className="mono">{selectedToolName || "—"}</span>
+                      {selectedToolName !== "" && (
+                        <>
+                          {" "}
+                          <span className="label" style={{ margin: 0 }}>
+                            {installedNote(selectedToolName)}
+                          </span>
+                        </>
+                      )}
+                    </span>,
+                  ],
+                ]}
+              />
+              <div style={PRESET_SOUL_BOX}>
+                <div className="row__headline" style={{ justifyContent: "space-between" }}>
+                  <span style={{ fontWeight: 600 }}>Soul（行为设定）</span>
+                  <span className="label" style={{ margin: 0 }}>
+                    写进每次任务上下文 · 支持 Markdown
+                  </span>
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  {selectedSoul.trim() !== "" ? (
+                    <SoulMarkdown source={selectedSoul} />
+                  ) : (
+                    <span className="label">还没有 Soul 内容</span>
+                  )}
+                </div>
+              </div>
+              <details style={ADVANCED_DETAILS}>
+                <summary style={ADVANCED_SUMMARY}>技术详情（预设 ID、并发名额上限）</summary>
                 <Facts
                   rows={[
-                    ["Bot ID", <CopyableValue value={bot.id} label="复制 Bot ID" />],
-                    ["并发名额上限", <span className="mono">{bot.max_concurrency}</span>],
-                    [
-                      "当前版本",
-                      bot.current_version
-                        ? `第 ${bot.current_version.number} 版 · ${bot.current_version.config.role || "—"} · ${
-                            bot.current_version.config.tool?.name || "—"
-                          }`
-                        : "还没有版本",
-                    ],
-                    [
-                      "版本摘要",
-                      bot.current_version ? (
-                        <span className="mono">{bot.current_version.content_digest.slice(0, 16)}</span>
-                      ) : (
-                        "—"
-                      ),
-                    ],
+                    ["预设 ID", <CopyableValue value={selected.id} label="复制预设 ID" />],
+                    ["并发名额上限", <span className="mono">{selected.max_concurrency}</span>],
                   ]}
                 />
-              </div>
-              <div className="row__actions">
-                {!archived && canUpdateBot && (
-                  <>
-                    <button
-                      type="button"
-                      className="button button--sm"
-                      onClick={() => void toggleEnabled(bot)}
-                      disabled={toggleAction.busy}
-                    >
-                      {bot.enabled ? "停用" : "启用"}
-                    </button>
-                    <button
-                      type="button"
-                      className="button button--sm"
-                      onClick={() => openConcurrency(bot)}
-                      disabled={concurrencyAction.busy}
-                    >
-                      调整并发
-                    </button>
-                    <button
-                      type="button"
-                      className="button button--sm"
-                      onClick={() => openRename(bot)}
-                    >
-                      改名
-                    </button>
-                  </>
-                )}
-                {!archived && canCreateVersion && (
-                  <button type="button" className="button button--sm" onClick={() => openVersion(bot)}>
-                    新增版本
-                  </button>
-                )}
-                {!archived && canArchiveBot && (
-                  <button
-                    type="button"
-                    className="button button--sm button--danger"
-                    onClick={() => {
-                      archiveAction.clear();
-                      setArchiveTarget(bot);
-                    }}
-                  >
-                    归档 Bot
-                  </button>
-                )}
-                {archived && canRestoreBot && (
-                  <button
-                    type="button"
-                    className="button button--sm button--primary"
-                    disabled={restoreAction.busy}
-                    onClick={() => void submitRestore(bot)}
-                  >
-                    恢复 Bot
-                  </button>
-                )}
-              </div>
-            </li>
-            );
-          })}
-        </ul>
+              </details>
+            </div>
+          )}
+        </div>
       )}
       <Alert message={toggleAction.error} />
 
       <Drawer
         open={creating}
         width="lg"
-        title="创建 Bot"
-        subtitle="先填名字、角色与编程工具三项核心；并发、作用域与预算已设推荐默认值，需要时展开高级设置。"
+        title="新建 Agent 预设"
+        subtitle="给这个 Agent 起个名字、定个角色，选一个已安装的编程工具，再写它的 Soul（行为设定）。"
         onClose={closeCreate}
         dirty={
-          name !== "" || maxConcurrency !== "1" || JSON.stringify(draft) !== JSON.stringify(emptyDraft())
+          name !== "" ||
+          maxConcurrency !== "1" ||
+          JSON.stringify(draft) !== JSON.stringify(createBaseline)
         }
         footer={
           <>
@@ -3958,9 +4277,9 @@ function BotSection(props: {
               type="button"
               className="button button--primary"
               onClick={() => void submitCreate()}
-              disabled={create.busy || !name.trim()}
+              disabled={create.busy || !canSubmitCreate}
             >
-              创建 Bot
+              创建预设
             </button>
           </>
         }
@@ -3974,7 +4293,7 @@ function BotSection(props: {
           <BotConfigGroups
             draft={draft}
             onChange={setDraft}
-            toolSuggestions={toolSuggestions}
+            installedTools={tools}
             identity={{
               name,
               onNameChange: setName,
@@ -3987,32 +4306,32 @@ function BotSection(props: {
       </Drawer>
 
       <Drawer
-        open={versioning !== null}
+        open={editing !== null}
         width="lg"
-        title={versioning ? `${versioning.bot.name} · 新增不可变版本` : "新增不可变版本"}
-        subtitle="改动会追加一个不可变版本，并带上页面读到的 Bot 修订。"
-        onClose={closeVersion}
+        title={editing ? `${editing.bot.name} · 编辑预设` : "编辑预设"}
+        subtitle="改完点保存即可；后端会把它记成一个新版本，已经派出去的任务不受影响。"
+        onClose={closeEdit}
         dirty={
-          versioning !== null &&
-          JSON.stringify(versioning.draft) !== JSON.stringify(draftFromBot(versioning.bot))
+          editing !== null &&
+          JSON.stringify(editing.draft) !== JSON.stringify(draftFromBot(editing.bot))
         }
         footer={
           <>
             <button
               type="button"
               className="button button--quiet"
-              onClick={closeVersion}
-              disabled={version.busy}
+              onClick={closeEdit}
+              disabled={edit.busy}
             >
               取消
             </button>
             <button
               type="button"
               className="button button--primary"
-              onClick={() => void submitVersion()}
-              disabled={version.busy}
+              onClick={() => void submitEdit()}
+              disabled={edit.busy || !canSubmitEdit}
             >
-              保存新版本
+              保存
             </button>
           </>
         }
@@ -4020,17 +4339,16 @@ function BotSection(props: {
         <form
           onSubmit={(ev) => {
             ev.preventDefault();
-            void submitVersion();
+            void submitEdit();
           }}
         >
           <BotConfigGroups
-            draft={versioning?.draft ?? emptyDraft()}
-            onChange={(next) => setVersioning((cur) => (cur ? { ...cur, draft: next } : cur))}
-            toolSuggestions={toolSuggestions}
-            advancedOpen
+            draft={editing?.draft ?? emptyDraft()}
+            onChange={(next) => setEditing((cur) => (cur ? { ...cur, draft: next } : cur))}
+            installedTools={tools}
           />
         </form>
-        <Alert message={version.error} />
+        <Alert message={edit.error} />
       </Drawer>
 
       <ModalDialog
@@ -4092,8 +4410,8 @@ function BotSection(props: {
 
       <ModalDialog
         open={renameTarget !== null}
-        title="修改 Bot 名字"
-        subtitle="只改 Bot 的显示名，不改它已有的不可变版本；保存会带上页面读到的 Bot 修订。"
+        title="修改预设名字"
+        subtitle="只改预设的显示名，不改它的角色、工具与 Soul；保存会带上页面读到的修订。"
         onClose={closeRename}
         dirty={renameDirty}
         footer={
@@ -4124,11 +4442,11 @@ function BotSection(props: {
             void submitRename();
           }}
         >
-          <Field label="Bot 名字" info={BOT_NAME_INFO}>
+          <Field label="预设名字" info={BOT_NAME_INFO}>
             <TextInput
-              aria-label="新的 Bot 名字"
+              aria-label="新的预设名字"
               value={renameTarget?.name ?? ""}
-              placeholder="例如：实现 Bot"
+              placeholder="例如：通用开发 · pi"
               onChange={(ev) =>
                 setRenameTarget((cur) => (cur ? { ...cur, name: ev.target.value } : cur))
               }
@@ -4141,11 +4459,11 @@ function BotSection(props: {
       <ConfirmDialog
         open={archiveTarget !== null}
         danger
-        title="归档 Bot"
+        title="归档预设"
         description={
           archiveTarget
-            ? `归档 Bot「${archiveTarget.name}」后，它不再出现在默认清单与派发选择里；已有执行与不可变版本保持不变，可随时恢复。`
-            : "归档后 Bot 不再出现在默认清单与派发选择里；已有执行与不可变版本保持不变，可随时恢复。"
+            ? `归档预设「${archiveTarget.name}」后，它不再出现在默认清单与派发选择里；已有执行与配置保持不变，可随时恢复。`
+            : "归档后预设不再出现在默认清单与派发选择里；已有执行与配置保持不变，可随时恢复。"
         }
         confirmLabel="确认归档"
         cancelLabel="先不归档"
@@ -4163,30 +4481,108 @@ function BotSection(props: {
   );
 }
 
-/** BotConfigDraft 是配置表单的原始输入：数字与列表都先按文本收，提交时才转换。 */
+/** renderSoulInline 渲染 Soul 预览里的行内 Markdown：**粗体** 与 `行内代码`。 */
+function renderSoulInline(text: string, keyPrefix: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0;
+  let index = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > last) nodes.push(text.slice(last, match.index));
+    const token = match[0];
+    const key = `${keyPrefix}-${index}`;
+    if (token.startsWith("**")) {
+      nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
+    } else {
+      nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
+    }
+    last = match.index + token.length;
+    index += 1;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+/**
+ * SoulMarkdown 把 Soul 的多行 Markdown 渲染成只读预览（#105）：
+ * 支持 `# / ## / ###` 标题、`- ` 列表、`**粗体**` 与行内代码；其余按普通段落。
+ */
+function SoulMarkdown(props: { source: string }): JSX.Element {
+  const blocks: JSX.Element[] = [];
+  let listItems: string[] = [];
+  const flushList = () => {
+    if (listItems.length === 0) return;
+    const items = listItems;
+    listItems = [];
+    const key = `ul-${blocks.length}`;
+    blocks.push(
+      <ul key={key} style={{ margin: "4px 0 8px 18px", padding: 0 }}>
+        {items.map((item, itemIndex) => (
+          <li key={`${key}-${itemIndex}`}>{renderSoulInline(item, `${key}-${itemIndex}`)}</li>
+        ))}
+      </ul>,
+    );
+  };
+  for (const raw of props.source.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("- ")) {
+      listItems.push(line.slice(2));
+      continue;
+    }
+    flushList();
+    if (line === "") continue;
+    const key = `block-${blocks.length}`;
+    if (line.startsWith("### ")) {
+      blocks.push(
+        <h4 key={key} style={{ margin: "10px 0 4px", fontSize: 13 }}>
+          {renderSoulInline(line.slice(4), key)}
+        </h4>,
+      );
+    } else if (line.startsWith("## ")) {
+      blocks.push(
+        <h3 key={key} style={{ margin: "12px 0 6px", fontSize: 14 }}>
+          {renderSoulInline(line.slice(3), key)}
+        </h3>,
+      );
+    } else if (line.startsWith("# ")) {
+      blocks.push(
+        <h2 key={key} style={{ margin: "12px 0 6px", fontSize: 15 }}>
+          {renderSoulInline(line.slice(2), key)}
+        </h2>,
+      );
+    } else {
+      blocks.push(
+        <p key={key} style={{ margin: "4px 0" }}>
+          {renderSoulInline(line, key)}
+        </p>,
+      );
+    }
+  }
+  flushList();
+  if (blocks.length === 0) return <span className="label">（还没有 Soul 内容）</span>;
+  return <div>{blocks}</div>;
+}
+
+/** BotConfigDraft 是 Agent 预设表单的原始输入：列表先按文本收，提交时才转换。 */
 type BotConfigDraft = {
   role: string;
   toolName: string;
   allowedTools: string;
   scope: string;
-  inputLimit: string;
-  reservedOutput: string;
-  reservedSystem: string;
   costCategory: string;
-  conventions: string;
+  /** Soul（行为设定）：多行 Markdown，提交到 config.conventions。 */
+  soul: string;
 };
 
-function emptyDraft(): BotConfigDraft {
+function emptyDraft(toolName = "", soul = ""): BotConfigDraft {
   return {
     role: "",
-    toolName: "",
+    toolName,
     allowedTools: "",
     scope: "",
-    inputLimit: "200000",
-    reservedOutput: "40000",
-    reservedSystem: "20000",
     costCategory: "unknown",
-    conventions: "",
+    soul,
   };
 }
 
@@ -4198,15 +4594,15 @@ function draftFromBot(bot: BotView): BotConfigDraft {
     toolName: config.tool?.name ?? "",
     allowedTools: (config.allowed_tools ?? []).join(", "),
     scope: (config.scope ?? []).join(", "),
-    inputLimit: String(config.budget?.input_limit_bytes ?? ""),
-    reservedOutput: String(config.budget?.reserved_output_bytes ?? ""),
-    reservedSystem: String(config.budget?.reserved_system_bytes ?? ""),
     costCategory: config.cost_source?.category ?? "unknown",
-    conventions: config.conventions ?? "",
+    soul: config.conventions ?? "",
   };
 }
 
-/** draftToConfig 只把表单里的字面值搬成请求体，不做补全：缺什么由服务端拒绝。 */
+/**
+ * draftToConfig 只把表单里的字面值搬成请求体，不做补全：缺什么由服务端拒绝。
+ * 三个上下文预算字节数界面不再提供输入（#105），这里按既有默认值附带。
+ */
 function draftToConfig(draft: BotConfigDraft): BotConfigView {
   const toolName = draft.toolName.trim();
   const allowed = splitList(draft.allowedTools);
@@ -4216,14 +4612,10 @@ function draftToConfig(draft: BotConfigDraft): BotConfigView {
     tool: { name: toolName, mode: "interactive-pty" },
     allowed_tools: allowed.length > 0 ? allowed : toolName ? [toolName] : [],
     cost_source: { category: draft.costCategory, known: draft.costCategory !== "unknown" },
-    budget: {
-      input_limit_bytes: Number(draft.inputLimit),
-      reserved_output_bytes: Number(draft.reservedOutput),
-      reserved_system_bytes: Number(draft.reservedSystem),
-    },
+    budget: { ...BOT_BUDGET_DEFAULTS },
     materials: [],
   };
-  if (draft.conventions.trim() !== "") config.conventions = draft.conventions.trim();
+  if (draft.soul.trim() !== "") config.conventions = draft.soul.trim();
   return config;
 }
 
@@ -4235,11 +4627,13 @@ function splitList(raw: string): string[] {
 }
 
 /**
- * BotConfigGroups 把配置项分三组排布（身份与调度 / 编程工具与作用域 / 上下文预算与成本）。
- * 渐进式披露（Issue #68）：首屏只突出「Bot 名字、角色、编程工具名」三项核心，
- * 低频高级项（并发名额、约定、允许的工具、作用域、上下文预算与成本）收进语义化
- * `<details>`；控件始终留在 DOM 中，既有按 aria-label 查找的用法照常可用。
- * 创建 Bot 时额外带上只属于 Bot 本体的两项：名字与并发名额上限。
+ * BotConfigGroups 是 Agent 预设的表单（#105）：
+ *   - 身份：预设名字（仅新建）/ 角色；
+ *   - 编程工具：下拉只列已确认机器上探测到的已安装工具，并标注可用机器；
+ *   - Soul（行为设定）：多行 Markdown 文本框 + 「预览 Markdown」；
+ *   - 高级设置折叠区：并发名额上限（仅新建，属于预设本体）与成本来源；
+ *     允许的工具与作用域另收在一个折叠区里。
+ * 三个上下文预算字节数已从界面移除，提交时按默认值附带。
  */
 function BotConfigGroups(props: {
   draft: BotConfigDraft;
@@ -4250,29 +4644,32 @@ function BotConfigGroups(props: {
     maxConcurrency: string;
     onMaxConcurrencyChange: (value: string) => void;
   };
-  /** 候选编程工具名（探测到的可用工具 + 常见预设），点一下就填入工具名。 */
-  toolSuggestions?: string[];
-  /** 高级项是否默认展开：新建时收起，追加版本时展开看全量配置。 */
+  /** 已确认机器上探测到的可用工具（可信快照汇总）：只列这些做可选项（#105）。 */
+  installedTools?: InstalledTool[];
+  /** 高级项是否默认展开。 */
   advancedOpen?: boolean;
 }): JSX.Element {
   const { draft, identity, onChange } = props;
   const set = (patch: Partial<BotConfigDraft>) => onChange({ ...draft, ...patch });
-  const tools = props.toolSuggestions ?? mergeToolNames([]);
+  const installed = props.installedTools ?? [];
   const [schedulingOpen, setSchedulingOpen] = useState(props.advancedOpen === true);
   const [toolScopeOpen, setToolScopeOpen] = useState(props.advancedOpen === true);
-  const [budgetOpen, setBudgetOpen] = useState(props.advancedOpen === true);
+  const [soulPreviewOpen, setSoulPreviewOpen] = useState(false);
+  const toolValue = draft.toolName.trim();
+  // 编辑一个工具当前没装在已确认机器上的预设时，保留原值供保存，不偷偷换成别的工具。
+  const staleTool = toolValue !== "" && !installed.some((tool) => tool.name === toolValue);
   return (
     <>
       <fieldset className="itemset">
-        <legend style={GROUP_LEGEND}>身份与调度</legend>
+        <legend style={GROUP_LEGEND}>身份</legend>
         <div style={GROUP_GRID}>
           {identity && (
-            <Field label="Bot 名字" info={BOT_NAME_INFO}>
+            <Field label="预设名字" info={BOT_NAME_INFO}>
               <TextInput
-                aria-label="Bot 名字"
+                aria-label="预设名字"
                 value={identity.name}
                 onChange={(ev) => identity.onNameChange(ev.target.value)}
-                placeholder="例如：实现 Bot"
+                placeholder="例如：通用开发 · pi"
               />
             </Field>
           )}
@@ -4281,79 +4678,38 @@ function BotConfigGroups(props: {
               aria-label="角色"
               value={draft.role}
               onChange={(ev) => set({ role: ev.target.value })}
-              placeholder="例如：实现工程师"
+              placeholder="例如：通用开发工程师"
             />
           </Field>
         </div>
-        <details style={ADVANCED_DETAILS} open={schedulingOpen}>
-          <summary
-            style={ADVANCED_SUMMARY}
-            onClick={(ev) => {
-              ev.preventDefault();
-              setSchedulingOpen((open) => !open);
-            }}
-          >
-            {identity
-              ? "高级调度：并发名额上限 · 约定（已设推荐默认值）"
-              : "高级：约定（可选）"}
-          </summary>
-          <div style={GROUP_GRID}>
-            {identity && (
-              <Field label="并发名额上限" info={BOT_CONCURRENCY_INFO}>
-                <TextInput
-                  aria-label="并发名额上限"
-                  mono
-                  placeholder="例如：1"
-                  value={identity.maxConcurrency}
-                  onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
-                />
-              </Field>
-            )}
-            <Field label="约定（可选）" info={BOT_CONVENTIONS_INFO}>
-              <TextInput
-                aria-label="约定（可选）"
-                value={draft.conventions}
-                onChange={(ev) => set({ conventions: ev.target.value })}
-                placeholder="例如：交付前先补测试"
-              />
-            </Field>
-          </div>
-        </details>
       </fieldset>
 
       <fieldset className="itemset">
-        <legend style={GROUP_LEGEND}>编程工具与作用域</legend>
+        <legend style={GROUP_LEGEND}>编程工具</legend>
         <div style={GROUP_GRID}>
-          <Field label="编程工具名" info={BOT_TOOL_INFO}>
-            <TextInput
-              aria-label="编程工具名"
-              mono
-              placeholder="例如：codex"
-              value={draft.toolName}
+          <Field label="编程工具" hint="只列已确认机器上已安装的工具" info={BOT_TOOL_INFO}>
+            <Select
+              aria-label="编程工具"
+              value={toolValue}
               onChange={(ev) => set({ toolName: ev.target.value })}
-            />
+            >
+              {toolValue === "" && <option value="">（还没有已安装的工具可选）</option>}
+              {staleTool && (
+                <option value={toolValue}>
+                  {toolValue}（当前预设用 · 未在任何已确认机器上探测到）
+                </option>
+              )}
+              {installed.map((tool) => (
+                <option key={tool.name} value={tool.name}>
+                  {tool.name}（已安装在 {tool.machines.join("、")}）
+                </option>
+              ))}
+            </Select>
           </Field>
         </div>
-        {tools.length > 0 && (
-          <div
-            className="chip-row"
-            role="group"
-            aria-label="候选编程工具"
-            style={ADVANCED_DETAILS}
-          >
-            {tools.map((tool) => (
-              <button
-                key={tool}
-                type="button"
-                className="chip"
-                aria-pressed={draft.toolName.trim() === tool}
-                onClick={() => set({ toolName: tool })}
-              >
-                {tool}
-              </button>
-            ))}
-          </div>
-        )}
+        <p className="label" style={{ margin: "6px 0 0" }}>
+          没装在这台机器上的工具不会出现在这里，避免选完派活才发现用不了。
+        </p>
         <details style={ADVANCED_DETAILS} open={toolScopeOpen}>
           <summary
             style={ADVANCED_SUMMARY}
@@ -4369,7 +4725,7 @@ function BotConfigGroups(props: {
               <TextInput
                 aria-label="允许的工具"
                 mono
-                placeholder="例如：codex, claude"
+                placeholder="留空即只用这一个工具"
                 value={draft.allowedTools}
                 onChange={(ev) => set({ allowedTools: ev.target.value })}
               />
@@ -4388,45 +4744,62 @@ function BotConfigGroups(props: {
       </fieldset>
 
       <fieldset className="itemset">
-        <legend style={GROUP_LEGEND}>上下文预算与成本</legend>
-        <details style={ADVANCED_DETAILS} open={budgetOpen}>
+        <legend style={GROUP_LEGEND}>Soul（行为设定）</legend>
+        <Field
+          label="Soul（行为设定）"
+          hint="写进每次任务的上下文，告诉 Agent 该怎么做事、交付前要遵守什么。原名「约定」，支持 Markdown。"
+          info={BOT_SOUL_INFO}
+        >
+          <TextArea
+            aria-label="Soul（行为设定）"
+            rows={7}
+            style={SOUL_INPUT}
+            value={draft.soul}
+            onChange={(ev) => set({ soul: ev.target.value })}
+            placeholder={"## 做事原则\n- 先读懂任务与验收标准，再动手\n- 交付前说明改了什么、为什么"}
+          />
+        </Field>
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+          <button
+            type="button"
+            className="button button--sm button--quiet"
+            aria-expanded={soulPreviewOpen}
+            onClick={() => setSoulPreviewOpen((open) => !open)}
+          >
+            {soulPreviewOpen ? "收起预览" : "预览 Markdown"}
+          </button>
+        </div>
+        {soulPreviewOpen && (
+          <div style={SOUL_PREVIEW} aria-label="Soul Markdown 预览">
+            <SoulMarkdown source={draft.soul} />
+          </div>
+        )}
+      </fieldset>
+
+      <fieldset className="itemset">
+        <legend style={GROUP_LEGEND}>高级设置</legend>
+        <details style={ADVANCED_DETAILS} open={schedulingOpen}>
           <summary
             style={ADVANCED_SUMMARY}
             onClick={(ev) => {
               ev.preventDefault();
-              setBudgetOpen((open) => !open);
+              setSchedulingOpen((open) => !open);
             }}
           >
-            高级：上下文预算与成本（已设推荐默认值 200000 / 40000 / 20000）
+            高级设置（一般不用改）：{identity ? "并发名额上限 · " : ""}成本来源
           </summary>
           <div style={GROUP_GRID}>
-            <Field label="输入上限（字节）" info={BOT_INPUT_LIMIT_INFO}>
-              <TextInput
-                aria-label="输入上限（字节）"
-                mono
-                placeholder="200000"
-                value={draft.inputLimit}
-                onChange={(ev) => set({ inputLimit: ev.target.value })}
-              />
-            </Field>
-            <Field label="预留输出（字节）" info={BOT_RESERVED_OUTPUT_INFO}>
-              <TextInput
-                aria-label="预留输出（字节）"
-                mono
-                placeholder="40000"
-                value={draft.reservedOutput}
-                onChange={(ev) => set({ reservedOutput: ev.target.value })}
-              />
-            </Field>
-            <Field label="预留系统（字节）" info={BOT_RESERVED_SYSTEM_INFO}>
-              <TextInput
-                aria-label="预留系统（字节）"
-                mono
-                placeholder="20000"
-                value={draft.reservedSystem}
-                onChange={(ev) => set({ reservedSystem: ev.target.value })}
-              />
-            </Field>
+            {identity && (
+              <Field label="并发名额上限" info={BOT_CONCURRENCY_INFO}>
+                <TextInput
+                  aria-label="并发名额上限"
+                  mono
+                  placeholder="例如：1"
+                  value={identity.maxConcurrency}
+                  onChange={(ev) => identity.onMaxConcurrencyChange(ev.target.value)}
+                />
+              </Field>
+            )}
             <Field label="成本来源" info={BOT_COST_INFO}>
               <Select
                 aria-label="成本来源"

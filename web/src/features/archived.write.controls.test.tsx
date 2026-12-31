@@ -324,13 +324,13 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     render(<ProjectsPage client={client} />);
     await openProject();
 
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const botSection = await screen.findByLabelText("Bot 成员");
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const botSection = await screen.findByLabelText("Agent 预设");
     expect(within(botSection).getByRole("button", { name: "显示已归档" })).toBeTruthy();
-    expect(within(botSection).queryByRole("button", { name: /创建 Bot/ })).toBeNull();
-    expect(within(botSection).queryByRole("button", { name: "新增版本" })).toBeNull();
-    expect(within(botSection).queryByRole("button", { name: "归档 Bot" })).toBeNull();
-    expect(within(botSection).getByText("实现 Bot")).toBeTruthy();
+    expect(within(botSection).queryByRole("button", { name: /新建预设/ })).toBeNull();
+    expect(within(botSection).queryByRole("button", { name: "编辑" })).toBeNull();
+    expect(within(botSection).queryByRole("button", { name: "更多 ▾" })).toBeNull();
+    expect(within(botSection).getAllByText("实现 Bot")[0]!).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /项目材料/ }));
     const materialSection = await screen.findByLabelText("项目材料");
@@ -358,10 +358,10 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     expect(within(bindingsSection).getByRole("button", { name: "确认绑定" })).toBeTruthy();
     expect(within(bindingsSection).getByRole("button", { name: "解除绑定" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const botSection = await screen.findByLabelText("Bot 成员");
-    expect(within(botSection).getByRole("button", { name: /创建 Bot/ })).toBeTruthy();
-    expect(within(botSection).getByRole("button", { name: "新增版本" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const botSection = await screen.findByLabelText("Agent 预设");
+    expect(within(botSection).getByRole("button", { name: /新建预设/ })).toBeTruthy();
+    expect(within(botSection).getByRole("button", { name: "编辑" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /项目材料/ }));
     const materialSection = await screen.findByLabelText("项目材料");

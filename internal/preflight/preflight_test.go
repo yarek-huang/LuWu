@@ -249,6 +249,36 @@ func TestBuildProducesAReadyPlanWithEveryShownInput(t *testing.T) {
 	}
 }
 
+// #105: Soul（原「约定」/conventions）渲染成独立的 `# soul` 段落并按原样保留多行内容；
+// 没有 Soul 的文档不出现该段落，其它章节结构不变。
+func TestSoulRendersAsItsOwnMultiLineSection(t *testing.T) {
+	in := baseInput()
+	in.BotVersion.Conventions = "## 做事原则\n- 先读懂任务与验收标准，再动手\n- 交付前说明改了什么\n"
+	plan, snapshot := preflight.Build(in)
+	if !plan.Ready() {
+		t.Fatalf("verdict = %s, blockers = %v", plan.Verdict, blockerCodes(plan))
+	}
+	if plan.Bot.Conventions != in.BotVersion.Conventions {
+		t.Fatalf("plan bot conventions = %q", plan.Bot.Conventions)
+	}
+	body := string(snapshot.Rendered)
+	want := "\n# soul\n## 做事原则\n- 先读懂任务与验收标准，再动手\n- 交付前说明改了什么\n\n# tool\n"
+	if !strings.Contains(body, want) {
+		t.Fatalf("rendered context is missing the multi-line # soul section:\n%s", body)
+	}
+	if strings.Contains(body, "conventions:") {
+		t.Fatalf("the old inline conventions line must be gone:\n%s", body)
+	}
+
+	plain, plainSnapshot := preflight.Build(baseInput())
+	if !plain.Ready() {
+		t.Fatalf("verdict = %s, blockers = %v", plain.Verdict, blockerCodes(plain))
+	}
+	if strings.Contains(string(plainSnapshot.Rendered), "# soul") {
+		t.Fatalf("a bot without soul must not get a # soul section:\n%s", plainSnapshot.Rendered)
+	}
+}
+
 func TestClientSelfReportLeavesTheToolUnverified(t *testing.T) {
 	in := baseInput()
 	in.Node.Capability = nil

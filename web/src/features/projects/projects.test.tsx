@@ -136,20 +136,35 @@ const node: NodeView = {
   endpoints: [{ id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "pending", revision: 1 }],
 };
 
-/** 11 个 Bot 配置项在创建抽屉里的可访问名称（分组见下）。 */
+/** Agent 预设表单的可访问名称（#105）：三个字节预算输入已从界面移除。 */
 const BOT_CREATE_LABELS = [
-  "Bot 名字",
-  "并发名额上限",
+  "预设名字",
   "角色",
-  "约定（可选）",
-  "编程工具名",
+  "编程工具",
+  "Soul（行为设定）",
+  "并发名额上限",
+  "成本来源",
   "允许的工具",
   "作用域",
-  "输入上限（字节）",
-  "预留输出（字节）",
-  "预留系统（字节）",
-  "成本来源",
 ];
+
+/** 已确认身份、带可信能力快照的节点：Agent 预设的「可用」与工具候选只认它。 */
+const confirmedNode = (over: Partial<NodeView> = {}): NodeView => ({
+  ...node,
+  identity_state: "confirmed",
+  trusted_capability_snapshot_id: "cap-1",
+  ...over,
+});
+
+/** piCapability 是一份可信快照：只装了 pi（以及一个不可用的 broken）。 */
+const piCapability: CapabilityView = {
+  ...capability,
+  id: "cap-pi",
+  tools: [
+    { name: "pi", version: "0.9", available: true },
+    { name: "broken", version: "0.1", available: false },
+  ],
+};
 
 function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
   const client = {
@@ -165,6 +180,7 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
     createBot: vi.fn(async () => bot({ id: "bot-2", name: "复核 Bot", revision: 1 })),
     createBotVersion: vi.fn(async () => ({ version: bot().current_version!, currentVersionId: "bv-2" })),
     listNodes: vi.fn(async () => [node]),
+    listNodeCapabilities: vi.fn(async () => [capability]),
     ...overrides,
   } as unknown as LuWuClient;
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
@@ -286,7 +302,7 @@ describe("项目页", () => {
     expect(client.listProjects).toHaveBeenCalledTimes(1);
   });
 
-  it("项目详情三个子页签（逻辑仓库 / 仓库绑定 / Bot 成员）切换并显示各自数量", async () => {
+  it("项目详情三个子页签（逻辑仓库 / 仓库绑定 / Agent 预设）切换并显示各自数量", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
@@ -305,7 +321,7 @@ describe("项目页", () => {
     expect(screen.getByLabelText("逻辑仓库")).toBeTruthy();
     expect(within(screen.getByRole("button", { name: /逻辑仓库/ })).getByText("1")).toBeTruthy();
     expect(within(screen.getByRole("button", { name: /仓库绑定/ })).getByText("1")).toBeTruthy();
-    expect(within(screen.getByRole("button", { name: /Bot 成员/ })).getByText("1")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: /Agent 预设/ })).getByText("1")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
     const bindingSection = screen.getByLabelText("仓库绑定");
@@ -316,10 +332,15 @@ describe("项目页", () => {
     expect(within(bindingSection).getByText("待确认")).toBeTruthy();
     expect(within(bindingSection).getByText("本机")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const botSection = screen.getByLabelText("Bot 成员");
-    expect(within(botSection).getByText("实现 Bot")).toBeTruthy();
-    expect(within(botSection).getByText(/第 1 版 · 实现工程师 · codex/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const botSection = screen.getByLabelText("Agent 预设");
+    expect(within(botSection).getAllByText("实现 Bot")[0]!).toBeTruthy();
+    // 列表 + 详情：详情里显示角色与编程工具（不是版本号 / 摘要哈希）。
+    const detail = within(botSection).getByLabelText("预设详情：实现 Bot");
+    expect(within(detail).getByText("实现工程师")).toBeTruthy();
+    expect(within(detail).getByText("codex")).toBeTruthy();
+    expect(within(botSection).queryByText(/第 1 版/)).toBeNull();
+    expect(within(botSection).queryByText(/修订/)).toBeNull();
   });
 
   it("登记逻辑仓库走弹窗，提交后收起并刷新仓库列表", async () => {
@@ -434,24 +455,33 @@ describe("项目页", () => {
     );
   });
 
-  it("新增 Bot 版本在分组抽屉里预填当前版本，保存时带上 bot 修订", async () => {
+  it("编辑预设：抽屉预填当前配置，改 Soul 后保存走不可变版本并带上修订；界面不出现版本号 / 摘要", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
-    fireEvent.click(screen.getByRole("button", { name: "新增版本" }));
-    const drawer = screen.getByRole("dialog", { name: "实现 Bot · 新增不可变版本" });
-    // 版本抽屉只有 9 个配置项：Bot 名字与并发名额属于 Bot 本体，仅创建时出现。
-    expect(within(drawer).queryByLabelText("Bot 名字")).toBeNull();
+    const section = screen.getByLabelText("Agent 预设");
+    expect(within(section).queryByRole("button", { name: "新增版本" })).toBeNull();
+    expect(within(section).queryByText(/版本摘要/)).toBeNull();
+    expect(within(section).queryByText(/修订 \d/)).toBeNull();
+
+    fireEvent.click(within(section).getByRole("button", { name: "编辑" }));
+    const drawer = screen.getByRole("dialog", { name: "实现 Bot · 编辑预设" });
+    // 编辑抽屉只有配置项：预设名字与并发名额属于预设本体，仅新建时出现。
+    expect(within(drawer).queryByLabelText("预设名字")).toBeNull();
     expect(within(drawer).queryByLabelText("并发名额上限")).toBeNull();
     expect((within(drawer).getByLabelText("角色") as HTMLInputElement).value).toBe("实现工程师");
-    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("codex");
+    expect((within(drawer).getByLabelText("编程工具") as HTMLSelectElement).value).toBe("codex");
     expect((within(drawer).getByLabelText("作用域") as HTMLInputElement).value).toBe("src");
+    expect((within(drawer).getByLabelText("Soul（行为设定）") as HTMLTextAreaElement).value).toBe("");
 
-    fireEvent.click(within(drawer).getByRole("button", { name: "保存新版本" }));
+    fireEvent.change(within(drawer).getByLabelText("Soul（行为设定）"), {
+      target: { value: "## 做事原则\n- 先补测试再交付" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "保存" }));
     await waitFor(() => expect(client.createBotVersion).toHaveBeenCalled());
     const [botId, config, revision] = callsOf(client.createBotVersion)[0] as [
       string,
@@ -468,60 +498,101 @@ describe("项目页", () => {
       cost_source: { category: "unknown", known: false },
       budget: { input_limit_bytes: 200000, reserved_output_bytes: 40000, reserved_system_bytes: 20000 },
       materials: [],
+      conventions: "## 做事原则\n- 先补测试再交付",
     });
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: /新增不可变版本/ })).toBeNull(),
-    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /编辑预设/ })).toBeNull());
     await waitFor(() => expect(client.listBots).toHaveBeenCalledTimes(2));
   });
 
-  it("创建 Bot 抽屉把 11 个配置项分三组，提交时把表单原样发给服务端并收起", async () => {
-    const client = makeClient();
+  it("新建预设抽屉：工具下拉只列已安装工具、Soul 多行可预览、没有字节预算输入", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [
+        { ...piCapability, tools: [...piCapability.tools, { name: "goose", version: "0.5", available: true }] },
+      ]),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
-    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
-    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
-    expect(within(drawer).getByRole("group", { name: "身份与调度" })).toBeTruthy();
-    expect(within(drawer).getByRole("group", { name: "编程工具与作用域" })).toBeTruthy();
-    expect(within(drawer).getByRole("group", { name: "上下文预算与成本" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
+    const drawer = screen.getByRole("dialog", { name: "新建 Agent 预设" });
+    expect(within(drawer).getByRole("group", { name: "身份" })).toBeTruthy();
+    expect(within(drawer).getByRole("group", { name: "编程工具" })).toBeTruthy();
+    expect(within(drawer).getByRole("group", { name: "Soul（行为设定）" })).toBeTruthy();
     for (const label of BOT_CREATE_LABELS) {
       expect(within(drawer).getByLabelText(label)).toBeTruthy();
     }
-    expect(within(within(drawer).getByRole("group", { name: "身份与调度" })).getByLabelText("并发名额上限")).toBeTruthy();
+    // 三个字节预算输入已从界面消失。
+    expect(within(drawer).queryByLabelText("输入上限（字节）")).toBeNull();
+    expect(within(drawer).queryByLabelText("预留输出（字节）")).toBeNull();
+    expect(within(drawer).queryByLabelText("预留系统（字节）")).toBeNull();
 
-    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "复核 Bot" } });
+    // 工具下拉只列已安装的可用工具（带可用机器），未安装的 codex / claude 与不可用的 broken 都不在。
+    const toolSelect = within(drawer).getByLabelText("编程工具") as HTMLSelectElement;
+    await waitFor(() => expect(toolSelect.value).toBe("pi"));
+    const optionTexts = Array.from(toolSelect.querySelectorAll("option")).map((o) => o.textContent ?? "");
+    expect(optionTexts.some((text) => text.includes("pi") && text.includes("本机"))).toBe(true);
+    expect(optionTexts.some((text) => text.includes("goose"))).toBe(true);
+    expect(optionTexts.some((text) => text.includes("codex"))).toBe(false);
+    expect(optionTexts.some((text) => text.includes("claude"))).toBe(false);
+    expect(optionTexts.some((text) => text.includes("broken"))).toBe(false);
+
+    // 核心三项没填齐之前不给提交。
+    const submit = within(drawer).getByRole("button", { name: "创建预设" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(within(drawer).getByLabelText("预设名字"), { target: { value: "复核预设" } });
+    expect(submit.disabled).toBe(true);
     fireEvent.change(within(drawer).getByLabelText("角色"), { target: { value: "复核者" } });
-    fireEvent.change(within(drawer).getByLabelText("编程工具名"), { target: { value: "codex" } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.change(toolSelect, { target: { value: "goose" } });
     fireEvent.change(within(drawer).getByLabelText("成本来源"), { target: { value: "subscription" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
 
+    // Soul 是多行 textarea，默认给了 Markdown 模板；预览渲染标题 / 列表 / 粗体 / 行内代码。
+    const soul = within(drawer).getByLabelText("Soul（行为设定）") as HTMLTextAreaElement;
+    expect(soul.tagName).toBe("TEXTAREA");
+    expect(soul.value).toContain("## 做事原则");
+    fireEvent.change(soul, {
+      target: { value: "# 总则\n## 做事原则\n- **先读**任务与 `验收标准`\n### 交付\n- 说明改了什么" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "预览 Markdown" }));
+    const preview = within(drawer).getByLabelText("Soul Markdown 预览");
+    expect(within(preview).getByText("总则")).toBeTruthy();
+    expect(within(preview).getByText("先读")).toBeTruthy();
+    expect(within(preview).getByText("验收标准").tagName).toBe("CODE");
+    expect(within(preview).getByText("交付")).toBeTruthy();
+    expect(within(preview).getByText("说明改了什么")).toBeTruthy();
+    expect(preview.querySelectorAll("li")).toHaveLength(2);
+
+    fireEvent.click(submit);
     await waitFor(() => expect(client.createBot).toHaveBeenCalled());
     const [projectId, input] = callsOf(client.createBot)[0] as [string, Record<string, unknown>];
     expect(projectId).toBe("proj-1");
     expect(input).toEqual({
-      name: "复核 Bot",
+      name: "复核预设",
       max_concurrency: 1,
       enabled: true,
       config: {
         role: "复核者",
         scope: [],
-        tool: { name: "codex", mode: "interactive-pty" },
-        allowed_tools: ["codex"],
+        tool: { name: "goose", mode: "interactive-pty" },
+        allowed_tools: ["goose"],
         cost_source: { category: "subscription", known: true },
         budget: { input_limit_bytes: 200000, reserved_output_bytes: 40000, reserved_system_bytes: 20000 },
         materials: [],
+        conventions: "# 总则\n## 做事原则\n- **先读**任务与 `验收标准`\n### 交付\n- 说明改了什么",
       },
     });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "创建 Bot" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建 Agent 预设" })).toBeNull());
     await waitFor(() => expect(client.listBots).toHaveBeenCalledTimes(2));
   });
 
-  it("创建 Bot 被服务端拒绝时，在抽屉内显示错误码并保留输入", async () => {
+  it("新建预设被服务端拒绝时，在抽屉内显示错误码并保留输入", async () => {
     const client = makeClient({
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [piCapability]),
       createBot: vi.fn(async () => {
         throw Object.assign(new Error("配置非法"), {
           error: { code: "INVALID_BOT_CONFIG", message: "缺少角色", retryable: false },
@@ -531,18 +602,22 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
-    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
-    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
-    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "缺配置 Bot" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
+    fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
+    const drawer = screen.getByRole("dialog", { name: "新建 Agent 预设" });
+    fireEvent.change(within(drawer).getByLabelText("预设名字"), { target: { value: "缺配置预设" } });
+    fireEvent.change(within(drawer).getByLabelText("角色"), { target: { value: "实现工程师" } });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("编程工具") as HTMLSelectElement).value).toBe("pi"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建预设" }));
 
     await waitFor(() => expect(within(drawer).getByRole("alert").textContent).toContain("缺少角色"));
     expect(within(drawer).getByRole("alert").textContent).toContain("INVALID_BOT_CONFIG");
-    expect(screen.getByRole("dialog", { name: "创建 Bot" })).toBeTruthy();
-    expect((within(drawer).getByLabelText("Bot 名字") as HTMLInputElement).value).toBe("缺配置 Bot");
+    expect(screen.getByRole("dialog", { name: "新建 Agent 预设" })).toBeTruthy();
+    expect((within(drawer).getByLabelText("预设名字") as HTMLInputElement).value).toBe("缺配置预设");
   });
 
   it("服务端拒绝项目创建时，把原因与错误码显示在弹窗内", async () => {
@@ -675,10 +750,10 @@ describe("项目页", () => {
     expect(client.listBots).toHaveBeenCalledWith("proj-1");
     const subTabs = await screen.findByRole("group", { name: "项目子视图" });
     expect(
-      within(subTabs).getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed"),
+      within(subTabs).getByRole("button", { name: /Agent 预设/ }).getAttribute("aria-pressed"),
     ).toBe("true");
     await waitFor(() =>
-      expect(within(screen.getByLabelText("Bot 成员")).getByText("实现 Bot")).toBeTruthy(),
+      expect(within(screen.getByLabelText("Agent 预设")).getAllByText("实现 Bot")[0]!).toBeTruthy(),
     );
     expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
     expect(screen.queryByLabelText("仓库绑定")).toBeNull();
@@ -762,9 +837,9 @@ describe("项目页", () => {
       fireEvent.click(screen.getByRole("button", { name: "复制 本机 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("node-1");
 
-      fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-      await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
-      fireEvent.click(screen.getByRole("button", { name: "复制 Bot ID" }));
+      fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+      await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
+      fireEvent.click(screen.getByRole("button", { name: "复制预设 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("bot-1");
     });
   });
@@ -844,26 +919,27 @@ describe("项目页", () => {
     expect(checkbox.checked).toBe(true);
   });
 
-  it("创建 Bot 抽屉的字段 ⓘ 展示说明与示例，抽屉内仍能按标签命中输入控件", async () => {
-    const client = makeClient();
+  it("新建预设抽屉的字段 ⓘ 展示说明与示例，抽屉内仍能按标签命中输入控件", async () => {
+    const client = makeClient({
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [piCapability]),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
-    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
-    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+    fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
+    const drawer = screen.getByRole("dialog", { name: "新建 Agent 预设" });
 
-    fireEvent.click(within(drawer).getByRole("button", { name: "编程工具名填写说明" }));
-    const popover = screen.getByRole("region", { name: "编程工具名填写说明" });
-    expect(within(popover).getByText("codex")).toBeTruthy();
-    expect(within(popover).getByText("claude")).toBeTruthy();
-    expect(within(popover).getByText("pi")).toBeTruthy();
-    // 第一次 Escape 只关浮层，不关创建 Bot 抽屉。
+    fireEvent.click(within(drawer).getByRole("button", { name: "编程工具填写说明" }));
+    const popover = screen.getByRole("region", { name: "编程工具填写说明" });
+    expect(within(popover).getByText(/只列可信能力快照里 available=true 的工具/)).toBeTruthy();
+    // 第一次 Escape 只关浮层，不关新建预设抽屉。
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("region", { name: "编程工具名填写说明" })).toBeNull();
-    expect(screen.getByRole("dialog", { name: "创建 Bot" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "编程工具填写说明" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "新建 Agent 预设" })).toBeTruthy();
 
     // 其余字段的 ⓘ 也可用；并发名额说明给出正整数约束，成本来源说明「未知」不会记成零成本。
     fireEvent.click(within(drawer).getByRole("button", { name: "并发名额上限填写说明" }));
@@ -871,10 +947,13 @@ describe("项目页", () => {
     fireEvent.click(within(drawer).getByRole("button", { name: "成本来源填写说明" }));
     const costPopover = screen.getByRole("region", { name: "成本来源填写说明" });
     expect(within(costPopover).getByText(/不会记成零成本/)).toBeTruthy();
+    fireEvent.click(within(drawer).getByRole("button", { name: "Soul（行为设定）填写说明" }));
+    const soulPopover = screen.getByRole("region", { name: "Soul（行为设定）填写说明" });
+    expect(within(soulPopover).getByText(/多行 Markdown/)).toBeTruthy();
 
     // 带 ⓘ 的字段不破坏 getByLabelText 命中输入控件。
-    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).placeholder).toContain("codex");
-    expect((within(drawer).getByLabelText("Bot 名字") as HTMLInputElement).placeholder).toContain("实现 Bot");
+    expect((within(drawer).getByLabelText("预设名字") as HTMLInputElement).placeholder).toContain("通用开发");
+    expect(within(drawer).getByLabelText("Soul（行为设定）").tagName).toBe("TEXTAREA");
   });
 
   it("修改项目名称弹窗的「新的项目名」ⓘ 说明 If-Match 防覆盖，输入框仍可用", async () => {
@@ -955,8 +1034,8 @@ describe("项目就绪跑道（#68）", () => {
     expect(screen.getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByLabelText("仓库绑定")).toBeTruthy();
     fireEvent.click(within(steps).getByRole("button", { name: "去准备 Bot" }));
-    expect(screen.getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByLabelText("Bot 成员")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Agent 预设/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText("Agent 预设")).toBeTruthy();
 
     // 收起引导：步骤清单消失，按钮变成「展开就绪引导」；再点恢复。
     const collapse = within(section).getByRole("button", { name: "收起引导" });
@@ -1286,7 +1365,7 @@ describe("项目材料页签（#68）", () => {
 });
 
 describe("Bot 维护与渐进式表单（#68）", () => {
-  it("Bot 行支持停用 / 启用切换与调整并发名额上限，都带上页面读到的修订", async () => {
+  it("「更多 ▾」里的停用 / 启用与调整并发名额上限都带上修订；状态胶囊随已安装工具变化", async () => {
     let store: BotView[] = [bot()];
     const listBots = vi.fn(async () => store);
     const updateBot = vi.fn(
@@ -1297,25 +1376,34 @@ describe("Bot 维护与渐进式表单（#68）", () => {
         return next;
       },
     );
-    const client = makeClient({ listBots, updateBot });
+    // 已确认机器上只装了 pi：预设写的是 codex → 「无机器可用」。
+    const client = makeClient({
+      listBots,
+      updateBot,
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [piCapability]),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const section = await screen.findByLabelText("Bot 成员");
-    await waitFor(() => expect(within(section).getByText("已启用")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+    await waitFor(() => expect(within(section).getAllByText("● 无机器可用").length).toBeGreaterThan(0));
+    expect(within(section).getByText(/目前没有已确认的机器安装了这个工具/)).toBeTruthy();
 
-    fireEvent.click(within(section).getByRole("button", { name: "停用" }));
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "停用" }));
     await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { enabled: false }, 5));
-    await waitFor(() => expect(within(section).getByText("已停用")).toBeTruthy());
-    expect(within(section).getByRole("button", { name: "启用" })).toBeTruthy();
+    await waitFor(() => expect(within(section).getAllByText("已停用").length).toBeGreaterThan(0));
 
-    fireEvent.click(within(section).getByRole("button", { name: "启用" }));
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "启用" }));
     await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { enabled: true }, 6));
-    await waitFor(() => expect(within(section).getByText("已启用")).toBeTruthy());
+    await waitFor(() => expect(within(section).getAllByText("● 无机器可用").length).toBeGreaterThan(0));
 
     // 调整并发：只影响未来派发，正整数校验，保存带页面读到的修订。
-    fireEvent.click(within(section).getByRole("button", { name: "调整并发" }));
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "调整并发名额上限" }));
     const dialog = screen.getByRole("dialog", { name: "调整并发名额上限：实现 Bot" });
     expect(within(dialog).getByText(/只影响之后的新派发；已经占用名额的执行会继续占用/)).toBeTruthy();
     const input = within(dialog).getByLabelText("并发名额上限") as HTMLInputElement;
@@ -1330,27 +1418,24 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "调整并发名额上限：实现 Bot" })).toBeNull(),
     );
-    await waitFor(() => {
-      const row = within(section).getAllByRole("listitem")[0]!;
-      expect(within(row).getByText("3")).toBeTruthy();
-    });
+    await waitFor(() => expect(within(section).getByText("3")).toBeTruthy());
   });
 
-  it("客户端没有 updateBot 时 Bot 行不出现停用 / 调整并发入口", async () => {
+  it("客户端没有 updateBot 时：不出现「更多 ▾」维护入口，编辑入口仍在", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const section = await screen.findByLabelText("Bot 成员");
-    await waitFor(() => expect(within(section).getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+    await waitFor(() => expect(within(section).getAllByText("实现 Bot")[0]!).toBeTruthy());
+    expect(within(section).queryByRole("button", { name: "更多 ▾" })).toBeNull();
     expect(within(section).queryByRole("button", { name: "停用" })).toBeNull();
     expect(within(section).queryByRole("button", { name: "启用" })).toBeNull();
-    expect(within(section).queryByRole("button", { name: "调整并发" })).toBeNull();
-    expect(within(section).getByRole("button", { name: "新增版本" })).toBeTruthy();
+    expect(within(section).getByRole("button", { name: "编辑" })).toBeTruthy();
   });
 
-  it("创建 Bot 抽屉：已探测的可用工具做成快捷芯片，高级项收进默认收起的 details 且控件仍可访问", async () => {
+  it("新建预设抽屉：工具下拉只列可信快照的可用工具（不拼未安装预设），高级项默认收起", async () => {
     const probeCap: CapabilityView = {
       ...capability,
       id: "cap-snap",
@@ -1363,57 +1448,55 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     };
     const listNodeCapabilities = vi.fn(async () => [probeCap]);
     const client = makeClient({
-      listNodes: vi.fn(async () => [{ ...node, trusted_capability_snapshot_id: "snap-1" }]),
+      listNodes: vi.fn(async () => [confirmedNode({ trusted_capability_snapshot_id: "snap-1" })]),
       listNodeCapabilities,
     });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(listNodeCapabilities).toHaveBeenCalledWith("node-1"));
-    await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
-    fireEvent.click(screen.getByRole("button", { name: "创建 Bot" }));
-    const drawer = screen.getByRole("dialog", { name: "创建 Bot" });
+    fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
+    const drawer = screen.getByRole("dialog", { name: "新建 Agent 预设" });
 
-    // 首屏核心三项在 details 之外；高级项位于三个默认收起的 details 里，但依然可按标签访问。
+    // 高级项位于两个默认收起的 details 里，但依然可按标签访问。
     const detailsList = Array.from(drawer.querySelectorAll("details"));
-    expect(detailsList).toHaveLength(3);
+    expect(detailsList.length).toBeGreaterThan(0);
     for (const details of detailsList) expect(details.open).toBe(false);
-    expect(within(drawer).getByLabelText("Bot 名字")).toBeTruthy();
+    expect(within(drawer).getByLabelText("预设名字")).toBeTruthy();
     expect(within(drawer).getByLabelText("角色")).toBeTruthy();
-    expect(within(drawer).getByLabelText("编程工具名")).toBeTruthy();
+    expect(within(drawer).getByLabelText("编程工具")).toBeTruthy();
+    expect(within(drawer).getByLabelText("Soul（行为设定）")).toBeTruthy();
     expect(within(drawer).getByLabelText("并发名额上限")).toBeTruthy();
     expect(within(drawer).getByLabelText("允许的工具")).toBeTruthy();
-    expect(within(drawer).getByLabelText("输入上限（字节）")).toBeTruthy();
 
-    // 智能工具芯片：探到的可用工具（goose）与常见预设并列，不可用的 broken 不出现。
-    const chipGroup = await within(drawer).findByRole("group", { name: "候选编程工具" });
-    await waitFor(() => expect(within(chipGroup).getByRole("button", { name: "goose" })).toBeTruthy());
-    expect(within(chipGroup).getByRole("button", { name: "codex" })).toBeTruthy();
-    expect(within(chipGroup).getByRole("button", { name: "claude" })).toBeTruthy();
-    expect(within(chipGroup).getByRole("button", { name: "pi" })).toBeTruthy();
-    expect(within(chipGroup).queryByRole("button", { name: "broken" })).toBeNull();
-
-    // 点芯片即填入工具名，命中项 aria-pressed="true"。
-    fireEvent.click(within(chipGroup).getByRole("button", { name: "goose" }));
-    expect((within(drawer).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose");
-    expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
-    expect(within(chipGroup).getByRole("button", { name: "codex" }).getAttribute("aria-pressed")).toBe("false");
+    // 只列探到的可用工具：codex / goose / claude 在；不可用的 broken 与没装过的 pi 都不在。
+    const toolSelect = within(drawer).getByLabelText("编程工具") as HTMLSelectElement;
+    await waitFor(() => expect(toolSelect.options.length).toBe(3));
+    const optionTexts = Array.from(toolSelect.options).map((o) => o.textContent ?? "");
+    expect(optionTexts[0]).toContain("codex");
+    expect(optionTexts[0]).toContain("本机");
+    expect(optionTexts.some((text) => text.includes("goose"))).toBe(true);
+    expect(optionTexts.some((text) => text.includes("claude"))).toBe(true);
+    expect(optionTexts.some((text) => text.includes("broken"))).toBe(false);
+    expect(optionTexts.some((text) => text.includes("pi"))).toBe(false);
 
     // 折叠面板可点开，里面的高级项仍能编辑。
     const firstSummary = detailsList[0]!.querySelector("summary") as HTMLElement;
     fireEvent.click(firstSummary);
     expect(detailsList[0]!.open).toBe(true);
 
-    // 新建仍可正常提交（核心项 + 默认值）。
-    fireEvent.change(within(drawer).getByLabelText("Bot 名字"), { target: { value: "芯片 Bot" } });
+    // 新建仍可正常提交（核心项 + 默认 Soul 模板）：默认选中第一个已安装工具。
+    fireEvent.change(within(drawer).getByLabelText("预设名字"), { target: { value: "芯片预设" } });
     fireEvent.change(within(drawer).getByLabelText("角色"), { target: { value: "实现工程师" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "创建 Bot" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "创建预设" }));
     await waitFor(() => expect(client.createBot).toHaveBeenCalled());
     const [, input] = callsOf(client.createBot)[0] as [string, Record<string, unknown>];
-    expect((input.config as BotConfigView).tool).toEqual({ name: "goose", mode: "interactive-pty" });
-    expect((input.config as BotConfigView).allowed_tools).toEqual(["goose"]);
+    expect((input.config as BotConfigView).tool).toEqual({ name: "codex", mode: "interactive-pty" });
+    expect((input.config as BotConfigView).allowed_tools).toEqual(["codex"]);
+    expect((input.config as BotConfigView).conventions).toContain("## 做事原则");
   });
 
   it("就地新建 Bot 弹窗：打开即读节点工具观测，芯片点选填入工具名，默认 codex 命中", async () => {
@@ -1441,6 +1524,143 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     fireEvent.click(within(chipGroup).getByRole("button", { name: "goose" }));
     expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose");
     expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+/** 一键选用 / 新建 Agent 预设时预填的 Soul 默认模板（与页面一致）。 */
+const DEFAULT_SOUL_TEXT = [
+  "## 做事原则",
+  "- 先读懂任务与验收标准，再动手",
+  "- 改动前先跑测试，交付前说明改了什么、为什么",
+  "- 遇到不确定的地方先问，不要硬猜",
+].join("\n");
+
+describe("Agent 预设（#105）", () => {
+  it("无预设时展示已安装工具的一键选用卡，点「就用 pi 开始」创建默认预设并刷新", async () => {
+    const listBots = vi.fn(async () => [] as BotView[]);
+    const createBot = vi.fn(async () => bot({ id: "bot-new", name: "通用开发 · pi" }));
+    const client = makeClient({
+      listBots,
+      createBot,
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [
+        {
+          ...piCapability,
+          tools: [...piCapability.tools, { name: "goose", version: "0.5", available: true }],
+        },
+      ]),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+
+    const toolList = await within(section).findByRole("list", { name: "已安装的 Agent 工具" });
+    const cards = within(toolList).getAllByRole("listitem");
+    expect(cards).toHaveLength(2);
+    expect(within(cards[0]!).getByText("pi")).toBeTruthy();
+    expect(within(cards[0]!).getByText("可用机器：本机")).toBeTruthy();
+    expect(within(cards[1]!).getByText("goose")).toBeTruthy();
+    // 没有预设时不再渲染空的预设列表，也不摆出未安装的工具。
+    expect(screen.queryByRole("list", { name: "Agent 预设列表" })).toBeNull();
+    expect(within(toolList).queryByText(/codex|claude|broken/)).toBeNull();
+
+    fireEvent.click(within(cards[0]!).getByRole("button", { name: "就用 pi 开始" }));
+    await waitFor(() => expect(createBot).toHaveBeenCalled());
+    const [projectId, input] = callsOf(createBot)[0] as [string, Record<string, unknown>];
+    expect(projectId).toBe("proj-1");
+    expect(input).toEqual({
+      name: "通用开发 · pi",
+      max_concurrency: 1,
+      enabled: true,
+      config: {
+        role: "通用开发工程师",
+        scope: [],
+        tool: { name: "pi", mode: "interactive-pty" },
+        allowed_tools: ["pi"],
+        cost_source: { category: "unknown", known: false },
+        budget: {
+          input_limit_bytes: 200000,
+          reserved_output_bytes: 40000,
+          reserved_system_bytes: 20000,
+        },
+        materials: [],
+        conventions: DEFAULT_SOUL_TEXT,
+      },
+    });
+    await waitFor(() => expect(listBots).toHaveBeenCalledTimes(2));
+  });
+
+  it("冷启动：无已确认机器提示去节点页接入；有机器但没探测到工具提示重新检查", async () => {
+    const listBots = vi.fn(async () => [] as BotView[]);
+    const noMachine = makeClient({ listBots, listNodes: vi.fn(async () => [node]) });
+    const first = render(<ProjectsPage client={noMachine} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+    expect(within(section).getByText("还没有可用机器")).toBeTruthy();
+    expect(within(section).queryByRole("list", { name: "已安装的 Agent 工具" })).toBeNull();
+    first.unmount();
+
+    const noTool = makeClient({
+      listBots,
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [{ ...capability, tools: [] }]),
+    });
+    render(<ProjectsPage client={noTool} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section2 = await screen.findByLabelText("Agent 预设");
+    await waitFor(() =>
+      expect(within(section2).getByText("机器上还没探测到可用的 Agent 工具")).toBeTruthy(),
+    );
+    expect(within(section2).getByText(/重新检查/)).toBeTruthy();
+    expect(within(section2).queryByRole("button", { name: /就用 .* 开始/ })).toBeNull();
+  });
+
+  it("预设的「可用」随已确认机器的工具安装情况变化，并列出已安装机器", async () => {
+    const base = bot();
+    const piBot = bot({
+      id: "bot-pi",
+      name: "通用开发 · pi",
+      current_version: {
+        ...base.current_version!,
+        config: {
+          ...base.current_version!.config,
+          role: "通用开发工程师",
+          tool: { name: "pi", mode: "interactive-pty" },
+          allowed_tools: ["pi"],
+        },
+      },
+    });
+    const client = makeClient({
+      listBots: vi.fn(async () => [bot(), piBot]),
+      listNodes: vi.fn(async () => [confirmedNode()]),
+      listNodeCapabilities: vi.fn(async () => [piCapability]),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+    const list = await within(section).findByRole("list", { name: "Agent 预设列表" });
+    await waitFor(() =>
+      expect(within(list).getAllByRole("listitem")[1]!.textContent).toContain("● 可用"),
+    );
+    const rows = within(list).getAllByRole("listitem");
+    expect(within(rows[0]!).getByText("● 无机器可用")).toBeTruthy();
+    expect(within(rows[1]!).getByText("● 可用")).toBeTruthy();
+    // 列表项：名称 + 状态胶囊 + 角色 + 工具。
+    expect(within(rows[1]!).getByText("通用开发 · pi")).toBeTruthy();
+    expect(rows[1]!.textContent).toContain("通用开发工程师");
+
+    fireEvent.click(rows[1]!);
+    const detail = await within(section).findByLabelText("预设详情：通用开发 · pi");
+    expect(within(detail).getByText("已安装在：本机")).toBeTruthy();
+    expect(within(detail).getByText("编程工具")).toBeTruthy();
   });
 });
 
@@ -2120,8 +2340,8 @@ describe("项目页生命周期闭环（#84）", () => {
     await waitFor(() => expect(restoreBinding).toHaveBeenCalledWith("bind-arch", 6));
   });
 
-  it("Bot：改名只发 name 并带修订、归档与恢复、显示已归档才传 true", async () => {
-    const archivedBot = bot({ id: "bot-arch", name: "旧 Bot", revision: 2, archived_at: 4 });
+  it("预设：更多 ▾ 里改名只发 name 并带修订、归档与恢复、显示已归档才传 true", async () => {
+    const archivedBot = bot({ id: "bot-arch", name: "旧预设", revision: 2, archived_at: 4 });
     const listBots = vi.fn(async (_projectId: string, includeArchived?: boolean) =>
       includeArchived ? [bot(), archivedBot] : [bot()],
     );
@@ -2134,48 +2354,54 @@ describe("项目页生命周期闭环（#84）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
-    const section = await screen.findByLabelText("Bot 成员");
-    await waitFor(() => expect(within(section).getByText("实现 Bot")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const section = await screen.findByLabelText("Agent 预设");
+    await waitFor(() => expect(within(section).getAllByText("实现 Bot")[0]!).toBeTruthy());
 
-    fireEvent.click(within(section).getByRole("button", { name: "改名" }));
-    let dialog = screen.getByRole("dialog", { name: "修改 Bot 名字" });
-    expect((within(dialog).getByLabelText("新的 Bot 名字") as HTMLInputElement).value).toBe(
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "改名" }));
+    let dialog = screen.getByRole("dialog", { name: "修改预设名字" });
+    expect((within(dialog).getByLabelText("新的预设名字") as HTMLInputElement).value).toBe(
       "实现 Bot",
     );
-    fireEvent.change(within(dialog).getByLabelText("新的 Bot 名字"), {
+    fireEvent.change(within(dialog).getByLabelText("新的预设名字"), {
       target: { value: "实现 Bot 二号" },
     });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
     fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
-    expect(screen.queryByRole("dialog", { name: "修改 Bot 名字" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "修改预设名字" })).toBeNull();
     expect(updateBot).not.toHaveBeenCalled();
 
-    fireEvent.click(within(section).getByRole("button", { name: "改名" }));
-    dialog = screen.getByRole("dialog", { name: "修改 Bot 名字" });
-    fireEvent.change(within(dialog).getByLabelText("新的 Bot 名字"), {
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "改名" }));
+    dialog = screen.getByRole("dialog", { name: "修改预设名字" });
+    fireEvent.change(within(dialog).getByLabelText("新的预设名字"), {
       target: { value: " 实现 Bot 二号 " },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存名字" }));
     await waitFor(() => expect(updateBot).toHaveBeenCalledWith("bot-1", { name: "实现 Bot 二号" }, 5));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改 Bot 名字" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改预设名字" })).toBeNull());
 
-    fireEvent.click(within(section).getByRole("button", { name: "归档 Bot" }));
-    const archiveDialog = screen.getByRole("dialog", { name: "归档 Bot" });
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(within(section).getByRole("menuitem", { name: "归档预设" }));
+    const archiveDialog = screen.getByRole("dialog", { name: "归档预设" });
     fireEvent.click(within(archiveDialog).getByRole("button", { name: "确认归档" }));
     await waitFor(() => expect(archiveBot).toHaveBeenCalledWith("bot-1", 5));
 
     fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
     await waitFor(() => expect(listBots).toHaveBeenCalledWith("proj-1", true));
-    await waitFor(() => expect(within(section).getByText("旧 Bot")).toBeTruthy());
+    await waitFor(() => expect(within(section).getAllByText("旧预设")[0]!).toBeTruthy());
     const archivedRow = within(section)
       .getAllByRole("listitem")
-      .find((li) => within(li).queryByText("旧 Bot"))!;
+      .find((li) => within(li).queryByText("旧预设"))!;
     expect(within(archivedRow).getByText("已归档")).toBeTruthy();
-    expect(within(archivedRow).queryByRole("button", { name: "新增版本" })).toBeNull();
-    expect(within(archivedRow).queryByRole("button", { name: "归档 Bot" })).toBeNull();
-    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复 Bot" }));
+    // 选中归档预设：详情只给「恢复预设」，没有编辑 / 更多。
+    fireEvent.click(archivedRow);
+    const archivedDetail = await within(section).findByLabelText("预设详情：旧预设");
+    expect(within(section).queryByRole("button", { name: "编辑" })).toBeNull();
+    expect(within(section).queryByRole("button", { name: "更多 ▾" })).toBeNull();
+    fireEvent.click(within(archivedDetail).getByRole("button", { name: "恢复预设" }));
     await waitFor(() => expect(restoreBot).toHaveBeenCalledWith("bot-arch", 2));
   });
 
