@@ -66,6 +66,8 @@ export type ProjectsPageProps = {
   client: LuWuClient;
   /** 从项目跳到任务页时带上这个项目的 id。 */
   onOpenTasks?: (projectId: string) => void;
+  /** 去「节点」页（全局机器）：项目跑道不再把节点当步骤，只在没有已确认机器时给一条提示。 */
+  onOpenNodes?: () => void;
   /** 外壳里当前选中的项目：配合 initialTab 打开时自动选中它。 */
   activeProjectId?: string;
   /** 从侧栏子入口进来时直接落到对应子页签（逻辑仓库 / 仓库绑定 / Bot 成员 / 项目材料）。 */
@@ -660,6 +662,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
                 initialTab={props.initialTab}
                 onRename={openRename}
                 onOpenTasks={props.onOpenTasks}
+                onOpenNodes={props.onOpenNodes}
                 onRemove={openRemoveProject}
                 onProjectChanged={async () => {
                   await refresh();
@@ -800,12 +803,13 @@ function ProjectDetail(props: {
   initialTab?: string;
   onRename: (project: ProjectView) => void;
   onOpenTasks?: (projectId: string) => void;
+  onOpenNodes?: () => void;
   /** 请求移除当前项目：确认弹窗由项目页统一持有（删除后详情会被卸载）。 */
   onRemove: (project: ProjectView) => void;
   /** 项目本身发生写操作（例如恢复归档）后刷新项目列表并通知外壳。 */
   onProjectChanged: () => Promise<void>;
 }): JSX.Element {
-  const { client, project, initialTab, onRename, onOpenTasks, onRemove, onProjectChanged } = props;
+  const { client, project, initialTab, onRename, onOpenTasks, onOpenNodes, onRemove, onProjectChanged } = props;
   const [tab, setTab] = useState<ProjectTab>(() => (isProjectTab(initialTab) ? initialTab : "repos"));
 
   useEffect(() => {
@@ -913,7 +917,9 @@ function ProjectDetail(props: {
     hasClientMethod(client, "distributeRepository") &&
     (managedEnabled === null || managedEnabled);
 
-  // 四步就绪跑道：只按当前已读到的 nodes / repositories / bindings / bots 计算，绝不编造状态。
+  // 两步就绪跑道（#103）：机器是 workspace 级全局资源，项目跑道只算「仓库（含绑定）」与
+  // 「Agent 预设」两步，节点不再是项目的一步。只按当前已读到的 repositories / bindings / bots
+  // 计算，绝不编造状态。
   const runwayLoading = repositories === null || bindings === null || bots === null;
   const confirmedNodes = nodes.filter((n) => n.identity_state === "confirmed").length;
   const repoCount = (repositories ?? []).filter((r) => !r.archived_at).length;
@@ -932,55 +938,43 @@ function ProjectDetail(props: {
     hint?: string;
   }[] = [
     {
-      key: "node",
-      label: "可信节点",
-      done: confirmedNodes > 0,
-      summary: nodes.length === 0 ? "还没有登记节点" : `${confirmedNodes}/${nodes.length} 台节点身份已确认`,
-      action:
-        confirmedNodes > 0
-          ? undefined
-          : { label: "刷新就绪状态", onClick: () => void refresh() },
-      hint:
-        confirmedNodes > 0
-          ? undefined
-          : nodes.length === 0
-            ? "先到「节点」页登记一台节点并发起观测检查。"
-            : "到「节点」页发起观测检查并确认身份后，再刷新这里。",
-    },
-    {
       key: "repo",
-      label: "逻辑仓库",
-      done: repoCount > 0,
-      summary: repoCount > 0 ? `已登记 ${repoCount} 个逻辑仓库` : "还没有登记逻辑仓库",
-      action: repoCount > 0 ? undefined : { label: "去登记仓库", onClick: () => setTab("repos") },
-    },
-    {
-      key: "binding",
-      label: "已确认绑定",
-      done: confirmedBindings > 0,
+      label: "仓库（含绑定）",
+      done: repoCount > 0 && confirmedBindings > 0,
       summary:
-        bindingRows.length === 0
-          ? "还没有仓库绑定"
-          : `已确认 ${confirmedBindings}/${bindingRows.length} 条绑定`,
+        repoCount === 0
+          ? "还没有登记仓库"
+          : confirmedBindings > 0
+            ? `已登记 ${repoCount} 个仓库、已确认 ${confirmedBindings} 条绑定`
+            : `已登记 ${repoCount} 个仓库，还没有确认绑定`,
       action:
-        confirmedBindings > 0
-          ? undefined
-          : { label: "去确认绑定", onClick: () => setTab("bindings") },
+        repoCount === 0
+          ? { label: "去登记仓库", onClick: () => setTab("repos") }
+          : confirmedBindings === 0
+            ? { label: "去确认绑定", onClick: () => setTab("bindings") }
+            : undefined,
     },
     {
       key: "bot",
-      label: "可用 Bot",
+      label: "Agent 预设",
       done: usableBots > 0,
       summary:
         botRows.length === 0
-          ? "还没有 Bot"
-          : `可用 Bot ${usableBots}/${botRows.length} 个`,
-      action: usableBots > 0 ? undefined : { label: "去准备 Bot", onClick: () => setTab("bots") },
+          ? "还没有 Agent 预设"
+          : `可用 Agent 预设 ${usableBots}/${botRows.length} 个`,
+      action: usableBots > 0 ? undefined : { label: "去准备 Agent 预设", onClick: () => setTab("bots") },
     },
   ];
   const readyCount = runwaySteps.filter((step) => step.done).length;
   const allReady = readyCount === runwaySteps.length;
   const runwayExpanded = runwayOverride ?? !allReady;
+  // 全局机器是共享资源：项目页不把节点当步骤，只在全空间没有已确认机器时给一条去节点页的提示。
+  const nodeHint =
+    confirmedNodes > 0
+      ? null
+      : nodes.length === 0
+        ? "还没有机器：先去「节点」页接入一台机器，接入一次所有项目共享。"
+        : "还没有已确认的机器：去「节点」页完成身份确认后，这个项目才能在机器上干活。";
 
   return (
     <>
@@ -1061,7 +1055,7 @@ function ProjectDetail(props: {
                 <span style={{ fontWeight: 600 }}>项目就绪跑道</span>
                 <span className="label" style={{ margin: 0 }}>
                   {allReady
-                    ? "四步就绪：可信节点、逻辑仓库、已确认绑定、可用 Bot 均已就绪"
+                    ? "两步就绪：仓库（含绑定）与 Agent 预设均已就绪"
                     : `已完成 ${readyCount}/${runwaySteps.length} 步`}
                 </span>
               </div>
@@ -1074,6 +1068,16 @@ function ProjectDetail(props: {
                 {runwayExpanded ? "收起引导" : "展开就绪引导"}
               </button>
             </div>
+            {nodeHint && (
+              <p className="label" role="note" style={{ margin: "8px 0 0" }} data-runway-node-hint="true">
+                {nodeHint}{" "}
+                {onOpenNodes && (
+                  <button type="button" className="button button--sm" onClick={onOpenNodes}>
+                    去节点页接入机器
+                  </button>
+                )}
+              </p>
+            )}
             {runwayExpanded && (
               <ol aria-label="就绪步骤" style={RUNWAY_LIST}>
                 {runwaySteps.map((step) => (
