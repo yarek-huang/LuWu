@@ -380,7 +380,7 @@ describe("两段式项目空间侧栏（#52）", () => {
     fireEvent.click(within(nav).getByRole("button", { name: "Bot 成员" }));
     await waitFor(() => expect(listBots).toHaveBeenCalledWith("proj-2"));
     subTabs = screen.getByRole("group", { name: "项目子视图" });
-    expect(within(subTabs).getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(subTabs).getByRole("button", { name: /Agent 预设/ }).getAttribute("aria-pressed")).toBe("true");
 
     // 折叠 / 展开侧栏：状态写入 localStorage。
     fireEvent.click(screen.getByRole("button", { name: "折叠侧边栏" }));

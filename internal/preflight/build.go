@@ -816,8 +816,11 @@ func renderFixed(plan Plan, in Input) []byte {
 	fmt.Fprintf(&b, "# bot\nid: %s\nname: %s\nrole: %s\nscope: %s\nallowed_tools: %s\n",
 		plan.Bot.BotID, plan.Bot.Name, plan.Bot.Role,
 		strings.Join(plan.Bot.Scope, ","), strings.Join(plan.Bot.AllowedTools, ","))
-	if plan.Bot.Conventions != "" {
-		fmt.Fprintf(&b, "conventions: %s\n", plan.Bot.Conventions)
+	// #105: Soul（原「约定」/conventions）渲染成独立的 `# soul` 段落，按原样输出
+	// 多行内容（保留 Markdown 的换行，只裁掉首尾空白）；没有 Soul 时整段省略，
+	// 其余章节的结构与不带 Soul 的文档保持字节一致。
+	if soul := strings.TrimSpace(strings.ReplaceAll(plan.Bot.Conventions, "\r\n", "\n")); soul != "" {
+		fmt.Fprintf(&b, "\n# soul\n%s\n", soul)
 	}
 	fmt.Fprintf(&b, "\n# tool\nname: %s\nmode: %s\navailability: %s\nsource: %s\n",
 		plan.Tool.Name, plan.Tool.Mode, plan.Tool.Availability, plan.Tool.Source)
