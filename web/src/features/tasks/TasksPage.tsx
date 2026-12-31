@@ -1,29 +1,32 @@
-// 任务页：按项目列任务、创建任务（含验收项），右侧主从工作台里推进选中任务。
+// 任务页：按项目列任务，右上角只有一个「+ 新建任务」主入口（#106）。
 //
-// 首屏不再常驻大表单：新建任务收进右上角按钮打开的抽屉。列表与工作台并排
-// （.master-detail），每条任务都能直接进「详情与终端」。任务的读写都不离开
-// 既有接口：创建必须至少有一个必需验收项（服务端会拒，这里把这条规则写在界面上，
-// 而不是等它报错）。
+// 在这张页面上只要做三件事：写清楚要做什么、看一眼确认卡、点头开始。选中一条任务后，
+// 右侧主从详情区默认是 <TaskFlow> 的一屏式流程（准备中 → 待确认 → 运行中 → 待验收 →
+// 已完成）；完整的「分工 / 派发确认 / 交付复核 / 证据 / 归档」仍收在详细工作台
+// （行上的「管理工作台」或流程里的「打开详细工作台」），不在主流程里露出。
+//
+// 任务列表保留项目与状态筛选、态势筛选与收起列表：它们不改变写入口，只是筛。
+// 新建任务抽屉（<NewTaskDrawer>）只填 标题 / 要做什么 / 在哪执行（自动带出）/ 验收标准；
+// 「快速运行」入口按 #106 移除（QuickRunDrawer 组件仍保留给复制任务结构等引用）。
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { InboxItem, LuWuClient, ProjectView, TaskView } from "../../api/client";
 import {
   Alert,
-  CheckField,
-  Drawer,
   Field,
   ModalDialog,
   Select,
-  TextArea,
   TextInput,
   describeError,
   handleSelectableRowClick,
   handleSelectableRowKeyDown,
   useAction,
 } from "../ui/controls";
-import { VERIFICATION_METHOD_LABELS, taskStateLabel } from "./AcceptancePanel";
-import { QuickRunDrawer } from "./QuickRunDrawer";
+import { IconPlus } from "../ui/icons";
+import { taskStateLabel } from "./AcceptancePanel";
+import { NewTaskDrawer } from "./NewTaskDrawer";
+import { TaskFlow } from "./TaskFlow";
 import { TaskWorkbench } from "./TaskWorkbench";
 
 export type TasksPageProps = {
@@ -40,14 +43,6 @@ export type TasksPageProps = {
   onProjectChange?: (projectId: string) => void;
   /** 待处理阻塞变化时通知外壳刷新角标。 */
   onPendingBlocksChanged?: () => void;
-};
-
-type ItemDraft = { stableKey: string; text: string; required: boolean; verificationMethod: string };
-
-const EMPTY_FORM = {
-  title: "",
-  goal: "",
-  items: [{ stableKey: "item-1", text: "", required: true, verificationMethod: "automated_test" }] as ItemDraft[],
 };
 
 const STATE_FILTERS: { value: string; label: string }[] = [
@@ -116,17 +111,14 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   const [tasks, setTasks] = useState<TaskView[] | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [title, setTitle] = useState(EMPTY_FORM.title);
-  const [goal, setGoal] = useState(EMPTY_FORM.goal);
-  const [items, setItems] = useState<ItemDraft[]>(EMPTY_FORM.items);
+  // 右侧详情区的两种视图：一屏式流程（默认）与详细工作台（完整的分工 / 证据 / 验收）。
+  const [detailView, setDetailView] = useState<"flow" | "advanced">("flow");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [projectCreateOpen, setProjectCreateOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState("");
-  const [quickOpen, setQuickOpen] = useState(false);
-  const create = useAction();
   const createProject = useAction();
   const loadRef = useRef(0);
-  // 快速运行建好任务后要选中的任务：可能同时切了项目，等新项目的任务列表加载完再落选。
+  // 新建任务建好后要选中的任务：可能同时切了项目，等新项目的任务列表加载完再落选。
   const pendingSelectRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -148,10 +140,21 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     })();
   }, [client, props.initialProjectId]);
 
-  /** 选中一条任务：记在本地并通知外壳记住（切页回来能恢复）。 */
+  /** 选中一条任务：记在本地并通知外壳记住（切页回来能恢复）；默认进入一屏式流程。 */
   const selectTask = useCallback(
     (taskId: string) => {
       setSelectedTaskId(taskId);
+      setDetailView("flow");
+      props.onSelectTask?.(taskId);
+    },
+    [props.onSelectTask],
+  );
+
+  /** 选中一条任务并打开详细工作台（完整的分工 / 验收面板）。 */
+  const openWorkbench = useCallback(
+    (taskId: string) => {
+      setSelectedTaskId(taskId);
+      setDetailView("advanced");
       props.onSelectTask?.(taskId);
     },
     [props.onSelectTask],
@@ -230,40 +233,24 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     }
   }, [props.initialTaskId, selectedTaskId, tasks]);
 
-  const resetCreateForm = useCallback(() => {
-    setTitle(EMPTY_FORM.title);
-    setGoal(EMPTY_FORM.goal);
-    setItems(EMPTY_FORM.items);
+  const openCreate = useCallback(() => {
+    setCreateOpen(true);
   }, []);
 
-  const openCreate = useCallback(() => {
-    create.clear();
-    resetCreateForm();
-    setCreateOpen(true);
-  }, [create, resetCreateForm]);
-
   const closeCreate = useCallback(() => {
-    if (create.busy) return;
-    // 显式放弃（或确认放弃更改）后把草稿复位，下次打开是干净的表单。
-    resetCreateForm();
     setCreateOpen(false);
-  }, [create.busy, resetCreateForm]);
+  }, []);
 
-  // 快速运行建好任务与分工后：切到目标项目（如需）并选中新任务（#98）。
-  const handleQuickRunCreated = useCallback(
-    async (created: TaskView, targetProjectId: string) => {
-      setQuickOpen(false);
-      if (targetProjectId !== projectId) {
-        pendingSelectRef.current = created.id;
-        setProjectId(targetProjectId);
-        props.onProjectChange?.(targetProjectId);
-        return;
-      }
+  // 新任务与默认执行安排都建好之后：关抽屉、选中新任务、进入一屏式流程（自动检查随后开始）。
+  const handleCreated = useCallback(
+    async (created: TaskView) => {
+      setCreateOpen(false);
       setSelectedTaskId(created.id);
+      setDetailView("flow");
       props.onSelectTask?.(created.id);
       await refreshTasks();
     },
-    [projectId, props.onProjectChange, props.onSelectTask, refreshTasks],
+    [props.onSelectTask, refreshTasks],
   );
 
   // 工作台里换了任务（复制任务结构后「打开新任务」）：选中它并刷新左列（#98）。
@@ -275,12 +262,6 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
     },
     [props.onSelectTask, refreshTasks],
   );
-
-  // 新建任务抽屉的脏态：任一输入偏离初始值（标题 / 目标 / 任一验收项字段）。
-  const createDirty =
-    title !== EMPTY_FORM.title ||
-    goal !== EMPTY_FORM.goal ||
-    JSON.stringify(items) !== JSON.stringify(EMPTY_FORM.items);
 
   const closeProjectCreate = useCallback(() => {
     if (createProject.busy) return;
@@ -325,12 +306,9 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
   // 「新建任务」随之收起；判据只看项目清单里的 archived_at，未归档项目行为不变。
   const projectArchived = allProjects.some((item) => item.id === projectId && item.archived_at != null);
 
-  // 当前项目归档后就地收起「新建任务」与「快速运行」抽屉：切到归档项目时不该继续往它里面写。
+  // 当前项目归档后就地收起「新建任务」抽屉：切到归档项目时不该继续往它里面写。
   useEffect(() => {
-    if (projectArchived) {
-      setCreateOpen(false);
-      setQuickOpen(false);
-    }
+    if (projectArchived) setCreateOpen(false);
   }, [projectArchived]);
 
   return (
@@ -339,7 +317,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         <div>
           <h2 className="page__title">任务</h2>
           <p className="label page__hint">
-            任务至少要有一个必需的验收项。派发、交付与验收都在任务里收口，每一步都要人确认。
+            说清楚要做什么，确认一次，Agent 就会在你的机器上开工。做完停下来等你验收。
           </p>
         </div>
         {hasProjects && (
@@ -407,12 +385,8 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               {listCollapsed ? "展开任务列表" : "收起任务列表"}
             </button>
             {!projectArchived && (
-              <button type="button" className="button" onClick={() => setQuickOpen(true)}>
-                快速运行
-              </button>
-            )}
-            {!projectArchived && (
               <button type="button" className="button button--primary" onClick={openCreate}>
+                <IconPlus size={14} />
                 新建任务
               </button>
             )}
@@ -470,18 +444,17 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
 
               {tasks !== null && tasks.length === 0 && projectId && (
                 <div className="empty">
-                  <strong>这个项目还没有任务</strong>
-                  {projectArchived ? (
-                    "项目已归档：这个项目下的任务是只读的，恢复项目后才能新建任务。"
-                  ) : (
-                    <>
-                      用「新建任务」创建第一个任务：标题、目标，以及至少一个必需的验收项。
-                      <div className="form-row" style={{ marginTop: 10 }}>
-                        <button type="button" className="button button--primary" onClick={openCreate}>
-                          新建任务
-                        </button>
-                      </div>
-                    </>
+                  <strong>还没有任务</strong>
+                  {projectArchived
+                    ? "项目已归档：这个项目下的任务是只读的，恢复项目后才能新建任务。"
+                    : "说清楚要做什么，确认一次，Agent 就会在你的机器上开工。点下面按钮发起第一单。"}
+                  {!projectArchived && (
+                    <div className="form-row" style={{ marginTop: 10 }}>
+                      <button type="button" className="button button--primary" onClick={openCreate}>
+                        <IconPlus size={14} />
+                        新建任务
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -528,7 +501,7 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
                             type="button"
                             className="button button--sm"
                             aria-current={selected ? "true" : undefined}
-                            onClick={() => selectTask(task.id)}
+                            onClick={() => openWorkbench(task.id)}
                           >
                             管理工作台
                           </button>
@@ -571,34 +544,35 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
               </div>
             )}
             {selectedTaskId ? (
-              <TaskWorkbench
-                client={client}
-                taskId={selectedTaskId}
-                projectArchived={projectArchived}
-                onOpenDetail={props.onOpenDetail}
-                onPendingBlocksChanged={props.onPendingBlocksChanged}
-                onChanged={() => void refreshTasks()}
-                onOpenTask={handleOpenTask}
-              />
+              detailView === "advanced" ? (
+                <TaskWorkbench
+                  client={client}
+                  taskId={selectedTaskId}
+                  projectArchived={projectArchived}
+                  onOpenDetail={props.onOpenDetail}
+                  onPendingBlocksChanged={props.onPendingBlocksChanged}
+                  onChanged={() => void refreshTasks()}
+                  onOpenTask={handleOpenTask}
+                />
+              ) : (
+                <TaskFlow
+                  client={client}
+                  taskId={selectedTaskId}
+                  projectArchived={projectArchived}
+                  onOpenDetail={props.onOpenDetail}
+                  onChanged={() => void refreshTasks()}
+                  onOpenAdvanced={() => setDetailView("advanced")}
+                  onAddAssignment={() => setDetailView("advanced")}
+                />
+              )
             ) : (
               <div className="empty">
                 <strong>选一个任务开始</strong>
-                点左侧的任务行（或「管理工作台」）：分工预检、派发确认、交付复核与人工验收都在这里收口，右侧常驻终端停靠栏可以直接边看终端边推进。
+                点左侧的任务行：说清楚要做什么，确认一次，Agent 就会在你的机器上开工，做完停下来等你验收。
               </div>
             )}
           </div>
         </div>
-      )}
-
-      {!projectArchived && (
-        <QuickRunDrawer
-          client={client}
-          open={quickOpen}
-          projectId={projectId}
-          projects={selectorProjects}
-          onClose={() => setQuickOpen(false)}
-          onCreated={handleQuickRunCreated}
-        />
       )}
 
       <ModalDialog
@@ -656,190 +630,16 @@ export function TasksPage(props: TasksPageProps): JSX.Element {
         <Alert message={createProject.error} />
       </ModalDialog>
 
-      <Drawer
-        open={createOpen}
-        width="lg"
-        title="新建任务"
-        subtitle="先写标题与目标，再列出至少一个必需的验收项。"
-        onClose={closeCreate}
-        dirty={createDirty}
-      >
-        <form
-          aria-label="新建任务表单"
-          style={{ display: "flex", flexDirection: "column", gap: 12 }}
-          onSubmit={(ev) => {
-            ev.preventDefault();
-            if (!title.trim() || !goal.trim()) return;
-            void create.run(async () => {
-              const created = await client.createTask(projectId, {
-                title: title.trim(),
-                goal: goal.trim(),
-                acceptance_items: items
-                  .filter((item) => item.text.trim() !== "")
-                  .map((item) => ({
-                    stable_key: item.stableKey.trim(),
-                    text: item.text.trim(),
-                    required: item.required,
-                    verification_method: item.verificationMethod,
-                  })),
-              });
-              resetCreateForm();
-              setCreateOpen(false);
-              await refreshTasks();
-              setSelectedTaskId(created.id);
-              props.onSelectTask?.(created.id);
-            });
-          }}
-        >
-          <Field
-            label="任务标题"
-            info={{
-              summary: "一句话概括这次要交付的需求；会显示在任务列表与工作台顶部。",
-              constraints: ["写清要做什么，不写实现步骤。"],
-              examples: [
-                { label: "交付需求", value: "把派发做成人工确认" },
-                { label: "界面改动", value: "任务页支持按状态筛选" },
-              ],
-            }}
-          >
-            <TextInput
-              aria-label="任务标题"
-              value={title}
-              placeholder="例如：把派发做成人工确认"
-              onChange={(ev) => setTitle(ev.target.value)}
-            />
-          </Field>
-          <Field
-            label="目标"
-            info={{
-              summary: "这次任务要达成的可验收结果；描述做完之后世界是什么样，不要写成命令或步骤。",
-              constraints: ["写成可复查的结果描述，而不是要去执行的命令。"],
-              examples: [{ label: "结果描述", value: "派发只能由人确认，服务不自动开始。" }],
-            }}
-          >
-            <TextArea
-              aria-label="任务目标"
-              rows={2}
-              value={goal}
-              placeholder="例如：派发只能由人确认，服务不自动开始。"
-              onChange={(ev) => setGoal(ev.target.value)}
-            />
-          </Field>
-          <fieldset className="itemset">
-            <legend className="field__label">验收项</legend>
-            {items.map((item, index) => (
-              <div className="form-row" key={index}>
-                <Field
-                  label="标识"
-                  info={{
-                    summary: "验收项在任务内的稳定 key，用于证据与判定对齐；创建后尽量不要改。",
-                    constraints: ["仅允许字母、数字与短横线（-）。", "同一任务内不重复。"],
-                    examples: [
-                      { label: "默认", value: "item-1" },
-                      { label: "验收点", value: "ac-1" },
-                    ],
-                  }}
-                >
-                  <TextInput
-                    aria-label={`验收项 ${index + 1} 标识`}
-                    mono
-                    value={item.stableKey}
-                    placeholder="例如：item-1"
-                    onChange={(ev) => setItems(replace(items, index, { ...item, stableKey: ev.target.value }))}
-                  />
-                </Field>
-                <Field
-                  label="描述"
-                  info={{
-                    summary: "可复查的一句话结论：满足什么条件算通过。",
-                    examples: [{ label: "可复查结论", value: "有权限的用户能看到订单状态" }],
-                  }}
-                >
-                  <TextInput
-                    aria-label={`验收项 ${index + 1} 描述`}
-                    value={item.text}
-                    placeholder="例如：有权限的用户能看到订单状态"
-                    onChange={(ev) => setItems(replace(items, index, { ...item, text: ev.target.value }))}
-                  />
-                </Field>
-                <Field
-                  label="验证方式"
-                  info={{
-                    summary: "这一项准备用什么方式验证；判定时按对应方式收集证据。",
-                    constraints: [
-                      "自动化测试：由测试用例或脚本给出通过/失败。",
-                      "人工测试：由人按步骤实际操作确认。",
-                      "人工评审：由人审阅改动、文档或产物。",
-                      "混合验证：以上多种方式组合使用。",
-                    ],
-                  }}
-                >
-                  <Select
-                    aria-label={`验收项 ${index + 1} 验证方式`}
-                    value={item.verificationMethod}
-                    onChange={(ev) =>
-                      setItems(replace(items, index, { ...item, verificationMethod: ev.target.value }))
-                    }
-                  >
-                    {Object.entries(VERIFICATION_METHOD_LABELS).map(([value, label]) => (
-                      <option key={value} value={value}>
-                        {label}
-                      </option>
-                    ))}
-                  </Select>
-                </Field>
-                <CheckField
-                  label="必需"
-                  ariaLabel={`验收项 ${index + 1} 必需`}
-                  checked={item.required}
-                  info={{
-                    summary: "必需项全部通过才允许任务验收通过；勾掉后成为可选项，只作提示。",
-                  }}
-                  onChange={(checked) => setItems(replace(items, index, { ...item, required: checked }))}
-                />
-                <button
-                  type="button"
-                  className="button button--quiet"
-                  onClick={() => setItems(items.filter((_, at) => at !== index))}
-                  disabled={items.length === 1}
-                >
-                  删除这一项
-                </button>
-              </div>
-            ))}
-            <button
-              type="button"
-              className="button button--quiet"
-              onClick={() =>
-                setItems([
-                  ...items,
-                  {
-                    stableKey: `item-${items.length + 1}`,
-                    text: "",
-                    required: true,
-                    verificationMethod: "automated_test",
-                  },
-                ])
-              }
-            >
-              增加验收项
-            </button>
-          </fieldset>
-          <Alert message={create.error} />
-          <div className="form-row">
-            <button type="submit" className="button button--primary" disabled={create.busy}>
-              创建任务
-            </button>
-            <button type="button" className="button button--quiet" onClick={closeCreate} disabled={create.busy}>
-              先不创建
-            </button>
-          </div>
-        </form>
-      </Drawer>
+      {!projectArchived && (
+        <NewTaskDrawer
+          client={client}
+          open={createOpen}
+          projectId={projectId}
+          projectName={selectorProjects.find((item) => item.id === projectId)?.name}
+          onClose={closeCreate}
+          onCreated={handleCreated}
+        />
+      )}
     </section>
   );
-}
-
-function replace(list: ItemDraft[], index: number, next: ItemDraft): ItemDraft[] {
-  return list.map((item, at) => (at === index ? next : item));
 }

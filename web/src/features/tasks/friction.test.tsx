@@ -1,5 +1,6 @@
 // #98 任务与验收工作台减摩闭环：RunFacts 运行控制、免手抄提交 OID、可用性检查下拉、
-// 快速运行、复制任务结构与验收面板的事件刷新。全部用替身 client，不依赖真实后端。
+// 复制任务结构与验收面板的事件刷新。全部用替身 client，不依赖真实后端。
+// （原「快速运行」入口按 #106 移除：任务页只留「+ 新建任务」，相关用例随之删除。）
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -983,77 +984,6 @@ function tasksPageClient(overrides: Partial<Record<string, unknown>> = {}) {
     ...overrides,
   } as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
-
-describe("#98 快速运行", () => {
-  it("选项目 / 绑定 / Bot，填标题、目标、预期交付，一次提交先建任务再建分工并打开新任务", async () => {
-    const client = tasksPageClient();
-    render(<TasksPage client={client} />);
-    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "快速运行" }));
-    const drawer = await screen.findByRole("dialog", { name: "快速运行" });
-    await waitFor(() =>
-      expect((within(drawer).getByLabelText("快速运行 Bot") as HTMLSelectElement).options.length).toBeGreaterThan(1),
-    );
-    expect((within(drawer).getByLabelText("快速运行项目") as HTMLSelectElement).value).toBe("proj-1");
-    fireEvent.change(within(drawer).getByLabelText("快速运行仓库绑定"), { target: { value: "bind-1" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行 Bot"), { target: { value: "bot-1" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行标题"), { target: { value: "快速任务" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行目标"), { target: { value: "一个结果" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行预期交付"), { target: { value: "一个提交" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "创建并打开" }));
-
-    await waitFor(() =>
-      expect(client.createTask).toHaveBeenCalledWith("proj-1", {
-        title: "快速任务",
-        goal: "一个结果",
-        acceptance_items: [{ stable_key: "item-1", text: "结果满足目标", required: true, verification_method: "automated_test" }],
-      }),
-    );
-    await waitFor(() =>
-      expect(client.createAssignment).toHaveBeenCalledWith("task-new", {
-        bot_id: "bot-1",
-        required: true,
-        goal: "一个结果",
-        binding_id: "bind-1",
-        expected_delivery: "一个提交",
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "快速运行" })).toBeNull());
-    // 成功后自动打开新任务（工作台读取它）。
-    await waitFor(() => expect(client.getTask).toHaveBeenCalledWith("task-new"));
-  });
-
-  it("分工创建失败时停在第二步显示错误；重试只补分工，不重复建任务", async () => {
-    const createAssignment = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiFailure(409, { code: "BOT_CONFLICT", message: "Bot 已停用", retryable: false }))
-      .mockResolvedValueOnce(assignmentView({ id: "asg-new", runs: [], deliveries: [] }));
-    const client = tasksPageClient({ createAssignment });
-    render(<TasksPage client={client} />);
-    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "快速运行" }));
-    const drawer = await screen.findByRole("dialog", { name: "快速运行" });
-    await waitFor(() =>
-      expect((within(drawer).getByLabelText("快速运行 Bot") as HTMLSelectElement).options.length).toBeGreaterThan(1),
-    );
-    fireEvent.change(within(drawer).getByLabelText("快速运行 Bot"), { target: { value: "bot-1" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行标题"), { target: { value: "快速任务" } });
-    fireEvent.change(within(drawer).getByLabelText("快速运行目标"), { target: { value: "一个结果" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "创建并打开" }));
-
-    expect(await within(drawer).findByText(/第 2 步创建分工失败：Bot 已停用（BOT_CONFLICT）/)).toBeTruthy();
-    expect(within(drawer).getByText(/任务已创建（task-new · 新任务）/)).toBeTruthy();
-    expect(screen.getByRole("dialog", { name: "快速运行" })).toBeTruthy();
-    expect(client.createTask).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(within(drawer).getByRole("button", { name: "重试创建分工" }));
-    await waitFor(() => expect(client.createAssignment).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "快速运行" })).toBeNull());
-    expect(client.createTask).toHaveBeenCalledTimes(1);
-  });
-});
 
 describe("#98 复制任务结构", () => {
   const templateTask = taskOf({

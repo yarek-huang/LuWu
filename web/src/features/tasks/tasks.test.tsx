@@ -379,7 +379,7 @@ async function openWorkbench(): Promise<HTMLElement> {
 }
 
 describe("任务页", () => {
-  it("按项目列任务，新建任务在抽屉里创建并把验收项一起发出去", async () => {
+  it("按项目列任务，新建任务抽屉只填四件事：标题 / 要做什么 / 在哪执行 / 验收标准", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
 
@@ -391,9 +391,23 @@ describe("任务页", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
     const drawer = await screen.findByRole("dialog", { name: "新建任务" });
+    // 不露出：验收项标识 stable_key、验证方式枚举、前置条件、期望交付独立字段。
+    expect(within(drawer).queryByLabelText(/标识/)).toBeNull();
+    expect(within(drawer).queryByLabelText(/验证方式/)).toBeNull();
+    expect(within(drawer).queryByText(/前置条件/)).toBeNull();
+    expect(within(drawer).queryByText(/期望交付/)).toBeNull();
+    // 验收标准默认自动生成一条可检验的标准，可改。
+    expect((within(drawer).getByLabelText("验收标准") as HTMLTextAreaElement).value).toBe("项目自带测试全部通过");
+
     fireEvent.change(within(drawer).getByLabelText("任务标题"), { target: { value: "新任务" } });
-    fireEvent.change(within(drawer).getByLabelText("任务目标"), { target: { value: "先预检再派发" } });
-    fireEvent.change(within(drawer).getByLabelText("验收项 1 描述"), { target: { value: "预检不过不许派发" } });
+    fireEvent.change(within(drawer).getByLabelText("要做什么"), { target: { value: "先预检再派发" } });
+    fireEvent.change(within(drawer).getByLabelText("验收标准"), { target: { value: "预检不过不许派发" } });
+    // 在哪执行自动带出：仓库 → 机器 · 目录；Agent 预设默认选已启用的那个，可换。
+    await waitFor(() =>
+      expect(within(drawer).getByText(/luwu-core → node-1 · \/srv\/luwu\/core/)).toBeTruthy(),
+    );
+    expect((within(drawer).getByLabelText("Agent 预设") as HTMLSelectElement).value).toBe("bot-1");
+
     fireEvent.click(within(drawer).getByRole("button", { name: "创建任务" }));
 
     await waitFor(() =>
@@ -405,7 +419,16 @@ describe("任务页", () => {
         ],
       }),
     );
-    // 创建成功后抽屉自动关闭，并自动选中新建的任务。
+    // 默认执行安排：预设 = 所选 Agent 预设，绑定 = 自动带出的仓库绑定，目标 = 要做什么，必需。
+    await waitFor(() =>
+      expect(client.createAssignment).toHaveBeenCalledWith("task-2", {
+        bot_id: "bot-1",
+        required: true,
+        goal: "先预检再派发",
+        binding_id: "bind-1",
+      }),
+    );
+    // 创建成功后抽屉自动关闭，并自动选中新建的任务（进入一屏式流程，自动开始检查）。
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建任务" })).toBeNull());
     await waitFor(() => expect(client.getTask).toHaveBeenCalledWith("task-2"));
   });
@@ -414,7 +437,7 @@ describe("任务页", () => {
     const client = makeClient({ listTasks: vi.fn(async () => []) });
     render(<TasksPage client={client} />);
 
-    await waitFor(() => expect(screen.getByText("这个项目还没有任务")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("还没有任务")).toBeTruthy());
     // 工具栏与空态各有一个「新建任务」。
     const buttons = screen.getAllByRole("button", { name: "新建任务" });
     expect(buttons.length).toBe(2);
@@ -1408,7 +1431,7 @@ describe("就地补齐前置资源并自动回填（#54）", () => {
     // 新项目自动成为当前项目，任务列表直接指向它。
     expect(listTasks).toHaveBeenCalledWith("proj-new");
     expect((screen.getByLabelText("任务所属项目") as HTMLSelectElement).value).toBe("proj-new");
-    await waitFor(() => expect(screen.getByText("这个项目还没有任务")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("还没有任务")).toBeTruthy());
   });
 });
 
@@ -1518,59 +1541,6 @@ describe("整行操控与跨对象速览（#54）", () => {
 // --------------------------------------------------------------------------- #58
 
 describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", () => {
-  it("新建任务抽屉：标识与验证方式说明可展开、示例可复制，Escape 只关浮层不关抽屉", async () => {
-    const writeText = vi.fn(async () => undefined);
-    const client = makeClient();
-    await withNavigatorClipboard({ writeText }, async () => {
-      render(<TasksPage client={client} />);
-      await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
-
-      fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
-      const drawer = await screen.findByRole("dialog", { name: "新建任务" });
-
-      // 任务标题、目标与验收项各字段都带说明按钮。
-      for (const label of ["任务标题", "目标", "标识", "描述", "验证方式", "必需"]) {
-        expect(within(drawer).getByRole("button", { name: `${label}填写说明` })).toBeTruthy();
-      }
-
-      // 标识说明带示例；点示例旁的复制按钮把示例写进剪贴板。
-      fireEvent.click(within(drawer).getByRole("button", { name: "标识填写说明" }));
-      const idInfo = screen.getByRole("region", { name: "标识填写说明" });
-      expect(within(idInfo).getByText(/稳定 key/)).toBeTruthy();
-      expect(within(idInfo).getByText("item-1")).toBeTruthy();
-      expect(within(idInfo).getByText("ac-1")).toBeTruthy();
-      fireEvent.click(within(idInfo).getByRole("button", { name: "复制示例 默认 item-1" }));
-      expect(writeText).toHaveBeenCalledWith("item-1");
-      // 复制不会把浮层关掉。
-      expect(screen.getByRole("region", { name: "标识填写说明" })).toBeTruthy();
-
-      // 互斥单开：点验证方式说明，标识说明收起。
-      fireEvent.click(within(drawer).getByRole("button", { name: "验证方式填写说明" }));
-      expect(screen.queryByRole("region", { name: "标识填写说明" })).toBeNull();
-      const methodInfo = screen.getByRole("region", { name: "验证方式填写说明" });
-      expect(within(methodInfo).getByText(/自动化测试：/)).toBeTruthy();
-      expect(within(methodInfo).getByText(/混合验证：/)).toBeTruthy();
-
-      // Escape 只关浮层，不关抽屉。
-      fireEvent.keyDown(document, { key: "Escape" });
-      expect(screen.queryByRole("region", { name: "验证方式填写说明" })).toBeNull();
-      expect(screen.getByRole("dialog", { name: "新建任务" })).toBeTruthy();
-      // 加说明后标签仍精确关联输入框：getByLabelText 照常命中。
-      expect((within(drawer).getByLabelText("验收项 1 标识") as HTMLInputElement).value).toBe("item-1");
-      expect(within(drawer).getByLabelText("验收项 1 验证方式")).toBeTruthy();
-
-      // 必需改成 CheckField：点 ⓘ 只开说明，不切换勾选态。
-      const required = within(drawer).getByLabelText("验收项 1 必需") as HTMLInputElement;
-      expect(required.checked).toBe(true);
-      fireEvent.click(within(drawer).getByRole("button", { name: "必需填写说明" }));
-      expect(screen.getByRole("region", { name: "必需填写说明" })).toBeTruthy();
-      expect(required.checked).toBe(true);
-      fireEvent.keyDown(document, { key: "Escape" });
-      expect(screen.queryByRole("region", { name: "必需填写说明" })).toBeNull();
-      expect(required.checked).toBe(true);
-    });
-  });
-
   it("创建分工抽屉：Bot 与必需分工说明可展开，点 ⓘ 不切换必需分工勾选态", async () => {
     const client = makeClient();
     render(<TasksPage client={client} />);
