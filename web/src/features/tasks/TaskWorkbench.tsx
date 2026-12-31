@@ -552,7 +552,7 @@ export function TaskWorkbench(props: TaskWorkbenchProps): JSX.Element {
                 <Field
                   label="Bot"
                   info={{
-                    summary: "执行这条分工的 Bot，只能从本项目的 Bot 成员里选。",
+                    summary: "执行这条分工的 Bot，只能从本项目的 Agent 预设里选。",
                     constraints: ["列表为空时点旁边「就地新建 Bot」，建好会自动回填到这里。"],
                   }}
                 >

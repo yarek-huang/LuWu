@@ -230,7 +230,7 @@ export type ProjectView = {
   archived_at?: number | null;
 };
 
-/** 逻辑仓库的可信远端别名（#74）：同一个物理仓库可由来宾确认的多个远端地址指向。 */
+/** 仓库的可信远端别名（#74）：同一个物理仓库可由来宾确认的多个远端地址指向。 */
 export type RepositoryAliasView = {
   id: string;
   repo_id: string;
@@ -1121,7 +1121,7 @@ export type CandidateSourceView = {
   review_ref?: string;
 };
 
-/** 任务最终候选版本清单里一个逻辑仓库的候选（GET acceptance-review 的 candidates 项）。 */
+/** 任务最终候选版本清单里一个仓库的候选（GET acceptance-review 的 candidates 项）。 */
 export type CandidateView = {
   repo_id: string;
   candidate_id: string;
@@ -1740,7 +1740,7 @@ export class LuWuClient {
     return { deleted: data.deleted === true, alias_id: data.alias_id ?? aliasId };
   }
 
-  /** updateRepository 改逻辑仓库的 key 或默认基线：必须带页面读到的修订。 */
+  /** updateRepository 改仓库的 key 或默认基线：必须带页面读到的修订。 */
   async updateRepository(
     projectId: string,
     repoId: string,
@@ -1756,7 +1756,7 @@ export class LuWuClient {
     return data.repository;
   }
 
-  /** removeRepository 移除逻辑仓库（#81）：无历史直接删除，有历史转为归档。 */
+  /** removeRepository 移除仓库（#81）：无历史直接删除，有历史转为归档。 */
   async removeRepository(
     projectId: string,
     repoId: string,
@@ -1775,7 +1775,7 @@ export class LuWuClient {
     };
   }
 
-  /** restoreRepository 恢复已归档的逻辑仓库：必须带页面读到的修订。 */
+  /** restoreRepository 恢复已归档的仓库：必须带页面读到的修订。 */
   async restoreRepository(projectId: string, repoId: string, revision: number): Promise<RepositoryView> {
     const data = await this.request<{ repository: RepositoryView }>(
       "POST",
@@ -1983,7 +1983,7 @@ export class LuWuClient {
     return normalizeProvisionJob(data.job);
   }
 
-  /** distributeRepository 把一个逻辑仓库分发到节点上，形成待人工确认的绑定。 */
+  /** distributeRepository 把一个仓库分发到节点上，形成待人工确认的绑定。 */
   async distributeRepository(projectId: string, input: DistributionInput): Promise<ProvisionJobView> {
     const data = await this.request<{ job: ProvisionJobView }>(
       "POST",

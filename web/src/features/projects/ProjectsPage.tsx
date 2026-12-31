@@ -1,4 +1,4 @@
-// 项目页：主从双栏工作台（左列项目清单，右列项目详情三个子页签：仓库 / Bot 成员 / 项目材料）。
+// 项目页：主从双栏工作台（左列项目清单，右列项目详情三个子页签：仓库 / Agent 预设 / 项目材料）。
 // 新建 / 改名走模态框，仓库与落盘机器合并成一页（见 RepositoryPage.tsx，#104），Bot 走分组抽屉，
 // 首屏不再铺开 11 个字段的表单墙。
 //
@@ -58,7 +58,7 @@ export type ProjectsPageProps = {
   onOpenNodes?: () => void;
   /** 外壳里当前选中的项目：配合 initialTab 打开时自动选中它。 */
   activeProjectId?: string;
-  /** 从侧栏子入口进来时直接落到对应子页签（仓库 / Bot 成员 / 项目材料）；旧入口 "bindings" 也落到仓库。 */
+  /** 从侧栏子入口进来时直接落到对应子页签（仓库 / Agent 预设 / 项目材料）；旧入口 "bindings" 也落到仓库。 */
   initialTab?: string;
   /** 用户在本页选中某个项目时通知外壳记住。 */
   onSelectProject?: (projectId: string) => void;
@@ -190,7 +190,7 @@ const MATERIAL_AUTH_REASON_INFO: InfoContent = {
 };
 
 /**
- * 项目子页签（#104）：仓库与落盘记录合并成「仓库」一页，不再有独立的「仓库绑定」页签。
+ * 项目子页签（#104）：仓库与落盘记录合并成「仓库」一页，不再有独立的「仓库绑定」旧页签。
  * "bindings" 只作为旧入口（侧栏子菜单 / 命令面板 / 旧地址栏）的别名保留，一律落到「仓库」。
  */
 type ProjectTab = "repos" | "bindings" | "bots" | "materials";
@@ -554,7 +554,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
       {projects !== null && projects.length === 0 && (
         <div className="empty">
           <strong>还没有项目</strong>
-          先创建一个项目，再往里登记逻辑仓库、绑定与 Bot。
+          先创建一个项目，再往里登记仓库、绑定与 Bot。
           <div style={{ marginTop: 10 }}>
             <button
               type="button"
@@ -664,7 +664,7 @@ export function ProjectsPage(props: ProjectsPageProps): JSX.Element {
             ) : (
               <div className="empty">
                 <strong>从左侧选择一个项目</strong>
-                点一下项目这一行（或「查看项目」），在右侧查看逻辑仓库、仓库绑定与 Agent 预设。
+                点一下项目这一行（或「查看项目」），在右侧查看仓库、落盘记录与 Agent 预设。
               </div>
             )}
           </div>

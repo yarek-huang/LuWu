@@ -1158,7 +1158,7 @@ export type EntityKind = "project" | "repo" | "binding" | "node" | "bot" | "task
 
 const ENTITY_KIND_LABELS: Record<EntityKind, string> = {
   project: "项目",
-  repo: "逻辑仓库",
+  repo: "仓库",
   binding: "绑定",
   node: "节点",
   bot: "Bot",

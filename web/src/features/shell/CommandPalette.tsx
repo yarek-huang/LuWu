@@ -289,25 +289,17 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element | null {
       list.push({
         id: "project:repos",
         group: GROUP_VIEW,
-        label: "当前项目 · 逻辑仓库",
+        label: "当前项目 · 仓库",
         meta: shortEntityId(activeProjectId),
-        keywords: "repos 逻辑仓库 仓库",
+        keywords: "repos 仓库 落盘 绑定",
         run: navigate({ name: "projects", tab: "repos" }),
-      });
-      list.push({
-        id: "project:bindings",
-        group: GROUP_VIEW,
-        label: "当前项目 · 仓库绑定",
-        meta: shortEntityId(activeProjectId),
-        keywords: "bindings 仓库绑定 绑定 路径",
-        run: navigate({ name: "projects", tab: "bindings" }),
       });
       list.push({
         id: "project:bots",
         group: GROUP_VIEW,
-        label: "当前项目 · Bot 成员",
+        label: "当前项目 · Agent 预设",
         meta: shortEntityId(activeProjectId),
-        keywords: "bots bot 成员",
+        keywords: "bots bot 预设 agent 成员",
         run: navigate({ name: "projects", tab: "bots" }),
       });
     }

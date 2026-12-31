@@ -5,7 +5,7 @@
 // 分工表单。所有写动作只走既有接口；Bot 的首个版本配置按 BotConfigView 的必填
 // 字段给合理默认值（工具模式 interactive-pty、预算、成本来源等），人随时可以在
 // 项目页追加版本。绑定登记为待确认（confirmed: false），确认动作仍在项目页完成；
-// 还没有逻辑仓库时可以先在弹窗里建一个逻辑仓库再绑定。
+// 还没有仓库时可以先在弹窗里建一个仓库再绑定。
 
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 
@@ -41,7 +41,7 @@ function mergeToolNames(detected: string[]): string[] {
 
 const TOOL_NAME_INFO: InfoContent = {
   summary: "Bot 使用的编程工具名，需要是该节点已安装的工具。",
-  constraints: ["默认 codex。", "仅填写工具名，不写启动参数。"],
+  constraints: ["默认取已探测到的第一个可用工具（探测不到时用 codex）。", "仅填写工具名，不写启动参数。"],
   examples: [{ value: "codex" }, { value: "claude" }],
 };
 
@@ -105,6 +105,8 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [toolName, setToolName] = useState(DEFAULT_TOOL_NAME);
+  // #105 对齐：探测到已确认机器上可用的工具时，默认取第一个可用工具；探测不到才用 codex。
+  const [defaultTool, setDefaultTool] = useState(DEFAULT_TOOL_NAME);
   const [concurrency, setConcurrency] = useState(DEFAULT_MAX_CONCURRENCY);
   // 智能工具推荐：打开时读有可信快照节点的可用工具，读不到就退回常见预设。
   const [toolSuggestions, setToolSuggestions] = useState<string[]>(() => mergeToolNames([]));
@@ -116,6 +118,7 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
     setName("");
     setRole("");
     setToolName(DEFAULT_TOOL_NAME);
+    setDefaultTool(DEFAULT_TOOL_NAME);
     setConcurrency(DEFAULT_MAX_CONCURRENCY);
     setToolSuggestions(mergeToolNames([]));
     setAdvancedOpen(false);
@@ -157,6 +160,12 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
       }
       if (cancelled) return;
       setToolSuggestions(mergeToolNames(detected));
+      const preferred = detected.map((name) => name.trim()).find((name) => name !== "") ?? "";
+      if (preferred !== "") {
+        setDefaultTool(preferred);
+        // 用户已经自己填过工具名就不覆盖（仍是初始默认值时才换成探测到的第一个可用工具）。
+        setToolName((cur) => (cur === DEFAULT_TOOL_NAME ? preferred : cur));
+      }
     })();
     return () => {
       cancelled = true;
@@ -175,12 +184,12 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
   const canSubmit = trimmedName !== "" && trimmedRole !== "" && validConcurrency;
   // 脏表单守卫（#72 P1-04）：任一输入偏离初始值即 dirty；打开时 reset()、成功后父组件关闭并卸载。
   const guardDirty =
-    name !== "" || role !== "" || toolName !== DEFAULT_TOOL_NAME || concurrency !== DEFAULT_MAX_CONCURRENCY;
+    name !== "" || role !== "" || toolName !== defaultTool || concurrency !== DEFAULT_MAX_CONCURRENCY;
 
   const submit = () => {
     if (!canSubmit) return;
     void action.run(async () => {
-      const tool = toolName.trim() || DEFAULT_TOOL_NAME;
+      const tool = toolName.trim() || defaultTool;
       const created = await client.createBot(projectId, {
         name: trimmedName,
         max_concurrency: parsedConcurrency,
@@ -251,7 +260,7 @@ export function BotQuickCreateDialog(props: BotQuickCreateDialogProps): JSX.Elem
               onChange={(ev) => setRole(ev.target.value)}
             />
           </Field>
-          <Field label="编程工具名" hint="默认 codex" info={TOOL_NAME_INFO}>
+          <Field label="编程工具名" hint={`默认 ${defaultTool}`} info={TOOL_NAME_INFO}>
             <TextInput
               aria-label="编程工具名"
               mono
@@ -320,7 +329,7 @@ export type BindingQuickCreateDialogProps = {
   onClose: () => void;
   /** 登记成功：外层刷新绑定列表并把新绑定回填进分工表单。 */
   onCreated: (binding: BindingView) => void | Promise<void>;
-  /** 在弹窗里顺手新建的逻辑仓库：外层把它并进自己的仓库列表。 */
+  /** 在弹窗里顺手新建的仓库：外层把它并进自己的仓库列表。 */
   onRepositoryCreated?: (repo: RepositoryView) => void;
 };
 
@@ -563,17 +572,17 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
           }}
         >
           <Field
-            label="逻辑仓库"
+            label="仓库"
             info={{
-              summary: "这次绑定对应的逻辑仓库；还没有逻辑仓库时，用下方「逻辑仓库标识」先登记一个。",
+              summary: "这次绑定对应的仓库；还没有仓库时，用下方「仓库标识」先登记一个。",
             }}
           >
             <Select
-              aria-label="绑定的逻辑仓库"
+              aria-label="绑定的仓库"
               value={repoId}
               onChange={(ev) => setRepoId(ev.target.value)}
             >
-              <option value="">选择逻辑仓库</option>
+              <option value="">选择仓库</option>
               {repoList.map((repo) => (
                 <option key={repo.id} value={repo.id}>
                   {repo.logical_key}
@@ -585,16 +594,16 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
           {typeof client.createRepository === "function" && (
             <div className="form-row" style={{ alignItems: "flex-end" }}>
               <Field
-                label="逻辑仓库标识"
-                hint="还没有逻辑仓库时就在这里先建一个"
+                label="仓库标识"
+                hint="还没有仓库时就在这里先建一个"
                 info={{
-                  summary: "逻辑仓库在本项目内的稳定标识。",
+                  summary: "仓库在本项目内的稳定标识。",
                   constraints: ["同一项目内唯一。"],
                   examples: [{ label: "核心仓库", value: "luwu-core" }],
                 }}
               >
                 <TextInput
-                  aria-label="逻辑仓库标识"
+                  aria-label="仓库标识"
                   mono
                   value={repoKey}
                   placeholder="例如：luwu-core"
@@ -608,7 +617,7 @@ export function BindingQuickCreateDialog(props: BindingQuickCreateDialogProps): 
                 onClick={createRepository}
               >
                 <IconPlus size={14} />
-                登记逻辑仓库
+                登记仓库
               </button>
             </div>
           )}

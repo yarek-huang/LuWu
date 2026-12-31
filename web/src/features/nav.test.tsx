@@ -363,21 +363,15 @@ describe("两段式项目空间侧栏（#52）", () => {
     await waitFor(() => expect(listTasks).toHaveBeenCalledWith("proj-2"));
     expect(window.localStorage.getItem("luwu.activeProjectId")).toBe("proj-2");
 
-    // 项目内快捷子项：逻辑仓库 / 仓库绑定 / Bot 成员直达对应子页签。
-    fireEvent.click(within(nav).getByRole("button", { name: "逻辑仓库" }));
+    // 项目内快捷子项：仓库 / Agent 预设直达对应子页签；「仓库绑定」已并入仓库页，不再有独立子项。
+    fireEvent.click(within(nav).getByRole("button", { name: "仓库" }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "项目" })).toBeTruthy());
     await waitFor(() => expect(listRepositories).toHaveBeenCalledWith("proj-2"));
     let subTabs = screen.getByRole("group", { name: "项目子视图" });
-    expect(within(subTabs).getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(subTabs).getByRole("button", { name: /^仓库/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(nav).queryByRole("button", { name: "仓库绑定" })).toBeNull();
 
-    fireEvent.click(within(nav).getByRole("button", { name: "仓库绑定" }));
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed"),
-      ).toBe("true"),
-    );
-
-    fireEvent.click(within(nav).getByRole("button", { name: "Bot 成员" }));
+    fireEvent.click(within(nav).getByRole("button", { name: "Agent 预设" }));
     await waitFor(() => expect(listBots).toHaveBeenCalledWith("proj-2"));
     subTabs = screen.getByRole("group", { name: "项目子视图" });
     expect(within(subTabs).getByRole("button", { name: /Agent 预设/ }).getAttribute("aria-pressed")).toBe("true");
@@ -1027,7 +1021,7 @@ describe("项目材料子导航与地址栏双向同步（#69）", () => {
     render(<App client={client} />);
     const nav = await waitFor(() => screen.getByRole("navigation", { name: "主导航" }));
     const materials = await waitFor(() => within(nav).getByRole("button", { name: "项目材料" }));
-    await waitFor(() => expect(within(nav).getByRole("button", { name: "逻辑仓库" })).toBeTruthy());
+    await waitFor(() => expect(within(nav).getByRole("button", { name: "仓库" })).toBeTruthy());
 
     fireEvent.click(materials);
     await waitFor(() => expect(window.location.search).toContain("view=projects"));
@@ -1035,9 +1029,9 @@ describe("项目材料子导航与地址栏双向同步（#69）", () => {
     expect(materials.getAttribute("aria-current")).toBe("page");
     expect(within(screen.getByRole("navigation", { name: "面包屑" })).getByText("项目材料")).toBeTruthy();
 
-    // 切去「仓库绑定」：当前高亮离开项目材料，地址栏换成 tab=bindings。
-    fireEvent.click(within(nav).getByRole("button", { name: "仓库绑定" }));
-    await waitFor(() => expect(window.location.search).toContain("tab=bindings"));
+    // 切去「Agent 预设」：当前高亮离开项目材料，地址栏换成 tab=bots。
+    fireEvent.click(within(nav).getByRole("button", { name: "Agent 预设" }));
+    await waitFor(() => expect(window.location.search).toContain("tab=bots"));
     expect(materials.getAttribute("aria-current")).toBeNull();
 
     // 切回「项目材料」：地址栏重新写成 tab=materials。

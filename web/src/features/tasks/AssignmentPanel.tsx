@@ -1304,13 +1304,13 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
               }}
             >
               <Field
-                label="逻辑仓库"
+                label="仓库"
                 info={{
-                  summary: "这次交付提交到哪个逻辑仓库。",
+                  summary: "这次交付提交到哪个仓库。",
                 }}
               >
                 <Select
-                  aria-label="交付的逻辑仓库"
+                  aria-label="交付的仓库"
                   value={deliveryForm.repoId}
                   onChange={(ev) => setDeliveryForm({ ...deliveryForm, repoId: ev.target.value })}
                 >
@@ -1675,7 +1675,7 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
           <Field
             label="Bot"
             info={{
-              summary: "执行这条分工的 Bot，只能从本项目的 Bot 成员里选。",
+              summary: "执行这条分工的 Bot，只能从本项目的 Agent 预设里选。",
             }}
           >
             <Select
@@ -1692,10 +1692,10 @@ export function AssignmentPanel(props: AssignmentPanelProps): JSX.Element {
             </Select>
           </Field>
           <Field
-            label="仓库绑定"
+            label="落盘记录"
             hint="留空表示保持原绑定；原本未绑定的分工可以在这里补绑。"
             info={{
-              summary: "这条分工在哪个已登记的仓库副本（绑定）上执行；留空表示保持原绑定，原本未绑定的可以在这里补绑。",
+              summary: "这条分工在哪个已登记的仓库副本（落盘记录）上执行；留空表示保持原绑定，原本未绑定的可以在这里补绑。",
               constraints: ["只能选本项目的已登记绑定。"],
             }}
           >

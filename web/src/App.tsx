@@ -92,9 +92,10 @@ const ROUTE_TITLES: Record<Route["name"], string> = {
 };
 
 const TAB_LABELS: Record<ProjectTab, string> = {
-  repos: "逻辑仓库",
-  bindings: "仓库绑定",
-  bots: "Bot 成员",
+  repos: "仓库",
+  // #104：绑定并入「仓库」页，旧入口 "bindings" 仍落到仓库，标题保持一致。
+  bindings: "仓库",
+  bots: "Agent 预设",
   materials: "项目材料",
 };
 
@@ -913,7 +914,12 @@ export function App(props: {
   const currentLabel =
     route.name === "projects" && route.tab ? TAB_LABELS[route.tab] : ROUTE_TITLES[route.name];
 
-  const isSubTab = (tab: ProjectTab): boolean => route.name === "projects" && route.tab === tab;
+  const isSubTab = (tab: ProjectTab): boolean => {
+    if (route.name !== "projects" || !route.tab) return false;
+    // #104：旧入口 "bindings" 已并入「仓库」页，高亮也归到「仓库」。
+    if (tab === "repos") return route.tab === "repos" || route.tab === "bindings";
+    return route.tab === tab;
+  };
 
   const navItemClass = (current: boolean, scoped = false): string =>
     `nav-item${scoped ? " nav-item--scoped" : ""}${current ? " nav-item--current" : ""}`;
@@ -1009,38 +1015,27 @@ export function App(props: {
                 <button
                   type="button"
                   className={navItemClass(isSubTab("repos"), true)}
-                  aria-label="逻辑仓库"
-                  title="逻辑仓库"
+                  aria-label="仓库"
+                  title="仓库"
                   aria-current={isSubTab("repos") ? "page" : undefined}
                   onClick={() => openProjectTab("repos")}
                 >
                   <IconGitBranch size={14} />
-                  <span className="nav-item__label">逻辑仓库</span>
+                  <span className="nav-item__label">仓库</span>
                   <span className="nav-item__badge" aria-hidden="true">
                     1
                   </span>
                 </button>
                 <button
                   type="button"
-                  className={navItemClass(isSubTab("bindings"), true)}
-                  aria-label="仓库绑定"
-                  title="仓库绑定"
-                  aria-current={isSubTab("bindings") ? "page" : undefined}
-                  onClick={() => openProjectTab("bindings")}
-                >
-                  <IconFolder size={14} />
-                  <span className="nav-item__label">仓库绑定</span>
-                </button>
-                <button
-                  type="button"
                   className={navItemClass(isSubTab("bots"), true)}
-                  aria-label="Bot 成员"
-                  title="Bot 成员"
+                  aria-label="Agent 预设"
+                  title="Agent 预设"
                   aria-current={isSubTab("bots") ? "page" : undefined}
                   onClick={() => openProjectTab("bots")}
                 >
                   <IconBot size={14} />
-                  <span className="nav-item__label">Bot 成员</span>
+                  <span className="nav-item__label">Agent 预设</span>
                   <span className="nav-item__badge" aria-hidden="true">
                     2
                   </span>

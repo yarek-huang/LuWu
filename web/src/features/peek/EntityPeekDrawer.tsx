@@ -1,4 +1,4 @@
-// 跨对象速览抽屉：不离开当前页面就能看清一个 Bot / 节点 / 绑定 / 逻辑仓库的
+// 跨对象速览抽屉：不离开当前页面就能看清一个 Bot / 节点 / 绑定 / 仓库的
 // 关键事实，节点还能就地「发起观测检查」（probe）并刷新速览。
 //
 // 只读为主，所有读取都按替身客户端的能力安全降级：方法缺失时当空列表处理，
@@ -48,14 +48,14 @@ const PEEK_TITLES: Record<PeekTarget["kind"], string> = {
   bot: "Bot 速览",
   node: "节点速览",
   binding: "绑定速览",
-  repo: "逻辑仓库速览",
+  repo: "仓库速览",
 };
 
 const PEEK_KIND_LABELS: Record<PeekTarget["kind"], string> = {
   bot: "Bot",
   node: "节点",
   binding: "绑定",
-  repo: "逻辑仓库",
+  repo: "仓库",
 };
 
 function targetKeyOf(target: PeekTarget | null): string {
@@ -481,7 +481,7 @@ function BindingPeek(props: {
       rows={[
         ["绑定 ID", <EntityChip kind="binding" id={binding.id} copyable />],
         [
-          "逻辑仓库",
+          "仓库",
           <EntityChip kind="repo" id={binding.repo_id} name={repoLabel} copyable />,
         ],
         ["节点", <EntityChip kind="node" id={binding.node_id} name={nodeLabel} copyable />],
@@ -500,7 +500,7 @@ function BindingPeek(props: {
 function RepoPeek(props: { repo: RepositoryView | null }): JSX.Element {
   const { repo } = props;
   if (!repo) {
-    return <p className="label">没有找到这个逻辑仓库。</p>;
+    return <p className="label">没有找到这个仓库。</p>;
   }
   return (
     <Facts

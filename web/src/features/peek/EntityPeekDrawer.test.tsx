@@ -1,5 +1,5 @@
 // 跨对象速览抽屉：#52 新增的共用速览原语。验证四类对象（Bot / 节点 / 绑定 /
-// 逻辑仓库）各自展示关键事实，节点能就地发起 probe 观测检查并刷新速览，
+// 仓库）各自展示关键事实，节点能就地发起 probe 观测检查并刷新速览，
 // 替身客户端缺方法或找不到对象时优雅降级。
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -242,13 +242,13 @@ describe("EntityPeekDrawer", () => {
     expect(within(dialog).getByText("confirmed")).toBeTruthy();
     expect(within(dialog).getByText("abc123")).toBeTruthy();
     expect(within(dialog).getByText("有未提交改动")).toBeTruthy();
-    // #95：绑定、逻辑仓库与节点都连归档一起读。
+    // #95：绑定、仓库与节点都连归档一起读。
     expect(client.listBindings).toHaveBeenCalledWith("proj-1", true);
     expect(client.listRepositories).toHaveBeenCalledWith("proj-1", true);
     expect(client.listNodes).toHaveBeenCalledWith(true);
   });
 
-  it("已归档的 Bot / 绑定 / 逻辑仓库 / 节点在速览里能查到，并显示「已归档」（#95）", async () => {
+  it("已归档的 Bot / 绑定 / 仓库 / 节点在速览里能查到，并显示「已归档」（#95）", async () => {
     const archivedBot: BotView = { ...bot, archived_at: 11 };
     const archivedNode: NodeView = { ...node, archived_at: 12 };
     const archivedRepo = { ...repo, archived_at: 13 };
@@ -317,7 +317,7 @@ describe("EntityPeekDrawer", () => {
     );
     dialog = await screen.findByRole("dialog", { name: "绑定速览" });
     await waitFor(() => expect(within(dialog).getByText("/srv/luwu/repo")).toBeTruthy());
-    // 归档绑定同样解析出逻辑仓库与节点名（不是裸 ID），并标明已归档。
+    // 归档绑定同样解析出仓库与节点名（不是裸 ID），并标明已归档。
     expect(within(dialog).getByText("luwu/core")).toBeTruthy();
     expect(within(dialog).getByText("本机节点")).toBeTruthy();
     expect(within(dialog).getByText("已归档")).toBeTruthy();
@@ -330,13 +330,13 @@ describe("EntityPeekDrawer", () => {
         onClose={vi.fn()}
       />,
     );
-    dialog = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    dialog = await screen.findByRole("dialog", { name: "仓库速览" });
     await waitFor(() => expect(within(dialog).getByText("luwu/core")).toBeTruthy());
     expect(within(dialog).getByText("已归档")).toBeTruthy();
-    expect(within(dialog).queryByText("没有找到这个逻辑仓库。")).toBeNull();
+    expect(within(dialog).queryByText("没有找到这个仓库。")).toBeNull();
   });
 
-  it("逻辑仓库速览：逻辑键、默认基线与修订", async () => {
+  it("仓库速览：逻辑键、默认基线与修订", async () => {
     const client = { listRepositories: vi.fn(async () => [repo]) } as unknown as LuWuClient;
     render(
       <EntityPeekDrawer
@@ -345,7 +345,7 @@ describe("EntityPeekDrawer", () => {
         onClose={vi.fn()}
       />,
     );
-    const dialog = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    const dialog = await screen.findByRole("dialog", { name: "仓库速览" });
     await waitFor(() => expect(within(dialog).getByText("luwu/core")).toBeTruthy());
     expect(within(dialog).getByText("main")).toBeTruthy();
     expect(within(dialog).getByText("4")).toBeTruthy();
@@ -362,7 +362,7 @@ describe("EntityPeekDrawer", () => {
         onClose={onClose}
       />,
     );
-    const dialog = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    const dialog = await screen.findByRole("dialog", { name: "仓库速览" });
     fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });

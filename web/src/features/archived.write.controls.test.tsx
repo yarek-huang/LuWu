@@ -234,7 +234,7 @@ async function openNodeDetail() {
 /** openProject 进入第一个项目的详情。 */
 async function openProject() {
   fireEvent.click(await screen.findByRole("button", { name: "查看项目" }));
-  await screen.findByLabelText("逻辑仓库");
+  await screen.findByLabelText("仓库");
 }
 
 describe("归档节点 = 逻辑删除（#88）：节点详情的写控件收起", () => {
@@ -280,7 +280,7 @@ describe("归档节点 = 逻辑删除（#88）：节点详情的写控件收起"
 });
 
 describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", () => {
-  it("归档项目下仓库与绑定页签不出现写按钮，「显示已归档」开关保留", async () => {
+  it("归档项目下仓库页不出现写按钮，只读清单与「查看已归档仓库」开关保留", async () => {
     const client = makeClient({
       listProjects: vi.fn(async () => ({
         projects: [project({ archived_at: ARCHIVED_AT })],
@@ -290,26 +290,25 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     render(<ProjectsPage client={client} />);
     await openProject();
 
-    // 仓库页签：没有登记 / 编辑 / 移除，也没有分发入口；只读开关还在。
-    expect(screen.getByRole("button", { name: "显示已归档" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /登记仓库/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: "编辑仓库" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "移除仓库" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /分发到节点/ })).toBeNull();
+    // 仓库页（#104：仓库与落盘记录合并成一页；原「仓库绑定」页签已并入）：没有添加 / 设置 / 放到另一台机器 /
+    // 确认就位 / 修改目录 / 移除记录，也没有项目改名；只读查看开关与只读清单还在。
+    const repoSection = await screen.findByLabelText("仓库");
     expect(screen.queryByRole("button", { name: "改名" })).toBeNull();
-
-    // 绑定页签：登记 / 确认 / 修改目录 / 解除绑定都收起，只读清单与开关保留。
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    const bindingsSection = await screen.findByLabelText("仓库绑定");
-    expect(within(bindingsSection).getByRole("button", { name: "显示已归档" })).toBeTruthy();
-    expect(within(bindingsSection).queryByRole("button", { name: /登记绑定/ })).toBeNull();
-    expect(within(bindingsSection).queryByRole("button", { name: "确认绑定" })).toBeNull();
-    expect(within(bindingsSection).queryByRole("button", { name: "修改目录" })).toBeNull();
-    expect(within(bindingsSection).queryByRole("button", { name: "解除绑定" })).toBeNull();
-    expect(within(bindingsSection).getByText("/srv/luwu/core")).toBeTruthy();
+    expect(within(repoSection).getByRole("button", { name: "更多 ▾" })).toBeTruthy();
+    fireEvent.click(within(repoSection).getByRole("button", { name: "更多 ▾" }));
+    expect(screen.getByRole("menuitem", { name: "查看已归档仓库" })).toBeTruthy();
+    expect(within(repoSection).queryByRole("button", { name: /添加仓库/ })).toBeNull();
+    expect(within(repoSection).queryByRole("button", { name: "仓库设置 ▾" })).toBeNull();
+    expect(within(repoSection).queryByRole("button", { name: /放到另一台机器/ })).toBeNull();
+    expect(within(repoSection).queryByRole("button", { name: /核对无误，确认就位/ })).toBeNull();
+    expect(within(repoSection).queryByRole("button", { name: "修改目录" })).toBeNull();
+    expect(within(repoSection).queryByRole("button", { name: "移除记录" })).toBeNull();
+    // 只读清单与落盘卡片仍在：仓库名与目录照旧读得到。
+    expect(within(repoSection).getAllByText("luwu-core").length).toBeGreaterThan(0);
+    expect(within(repoSection).getByText("/srv/luwu/core")).toBeTruthy();
   });
 
-  it("归档项目下 Bot 与材料页签不出现写按钮，「显示已归档」开关保留", async () => {
+  it("归档项目下 Agent 预设与材料页签不出现写按钮，「显示已归档」开关保留", async () => {
     const client = makeClient({
       listProjects: vi.fn(async () => ({
         projects: [project({ archived_at: ARCHIVED_AT })],
@@ -319,7 +318,8 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     render(<ProjectsPage client={client} />);
     await openProject();
 
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const subTabs = screen.getByRole("group", { name: "项目子视图" });
+    fireEvent.click(within(subTabs).getByRole("button", { name: /Agent 预设/ }));
     const botSection = await screen.findByLabelText("Agent 预设");
     expect(within(botSection).getByRole("button", { name: "显示已归档" })).toBeTruthy();
     expect(within(botSection).queryByRole("button", { name: /新建预设/ })).toBeNull();
@@ -327,7 +327,7 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     expect(within(botSection).queryByRole("button", { name: "更多 ▾" })).toBeNull();
     expect(within(botSection).getAllByText("实现 Bot")[0]!).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /项目材料/ }));
+    fireEvent.click(within(subTabs).getByRole("button", { name: /项目材料/ }));
     const materialSection = await screen.findByLabelText("项目材料");
     expect(within(materialSection).getByRole("button", { name: "显示已归档" })).toBeTruthy();
     expect(within(materialSection).queryByRole("button", { name: /登记材料/ })).toBeNull();
@@ -337,28 +337,28 @@ describe("归档项目 = 逻辑删除（#88）：各页签的写入口收起", (
     expect(within(materialSection).getByText("接口约定")).toBeTruthy();
   });
 
-  it("未归档项目的仓库、绑定、Bot、材料页签照旧有写入口", async () => {
+  it("未归档项目的仓库、Agent 预设、材料页签照旧有写入口", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await openProject();
 
     expect(screen.getByRole("button", { name: "改名" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /登记仓库/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "编辑仓库" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "移除仓库" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    const bindingsSection = await screen.findByLabelText("仓库绑定");
-    expect(within(bindingsSection).getByRole("button", { name: /登记绑定/ })).toBeTruthy();
-    expect(within(bindingsSection).getByRole("button", { name: "确认绑定" })).toBeTruthy();
-    expect(within(bindingsSection).getByRole("button", { name: "解除绑定" })).toBeTruthy();
+    // 仓库页（#104）：添加仓库、仓库设置 ▾、放到另一台机器，以及落盘卡片上的确认就位与移除记录。
+    const repoSection = await screen.findByLabelText("仓库");
+    expect(within(repoSection).getByRole("button", { name: /添加仓库/ })).toBeTruthy();
+    expect(within(repoSection).getByRole("button", { name: "仓库设置 ▾" })).toBeTruthy();
+    expect(within(repoSection).getByRole("button", { name: /放到另一台机器/ })).toBeTruthy();
+    expect(within(repoSection).getByRole("button", { name: /核对无误，确认就位/ })).toBeTruthy();
+    expect(within(repoSection).getByRole("button", { name: "移除记录" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    const subTabs = screen.getByRole("group", { name: "项目子视图" });
+    fireEvent.click(within(subTabs).getByRole("button", { name: /Agent 预设/ }));
     const botSection = await screen.findByLabelText("Agent 预设");
     expect(within(botSection).getByRole("button", { name: /新建预设/ })).toBeTruthy();
     expect(within(botSection).getByRole("button", { name: "编辑" })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /项目材料/ }));
+    fireEvent.click(within(subTabs).getByRole("button", { name: /项目材料/ }));
     const materialSection = await screen.findByLabelText("项目材料");
     expect(within(materialSection).getByRole("button", { name: /登记材料/ })).toBeTruthy();
     expect(within(materialSection).getByRole("button", { name: "追加新版本" })).toBeTruthy();

@@ -89,7 +89,7 @@ export function NewTaskDrawer(props: NewTaskDrawerProps): JSX.Element | null {
       const [bindingList, botList, repoList, nodeList] = await Promise.all([
         typeof client.listBindings === "function"
           ? client.listBindings(projectId).catch((err) => {
-              problems.push(`读取仓库绑定失败：${describeError(err)}`);
+              problems.push(`读取落盘记录失败：${describeError(err)}`);
               return [] as BindingView[];
             })
           : Promise.resolve([] as BindingView[]),
@@ -214,7 +214,7 @@ export function NewTaskDrawer(props: NewTaskDrawerProps): JSX.Element | null {
   const whereText = execution.binding
     ? `${repoName} → ${nodeName} · ${execution.binding.canonical_path}`
     : optionsReady
-      ? "还没有可用的 仓库 → 机器 → 目录：到项目页登记并确认仓库绑定后会在这里自动带出。"
+      ? "还没有可用的 仓库 → 机器 → 目录：到项目页添加仓库并确认就位后会在这里自动带出。"
       : "正在读取可用的 仓库 → 机器 → 目录……";
 
   return (

@@ -532,7 +532,7 @@ describe("#98 免手抄提交 OID：登记交付从当前运行工作树带入",
     fireEvent.click(within(panel).getByRole("button", { name: "从当前运行工作树带入提交" }));
     expect((within(panel).getByLabelText("提交对象 ID") as HTMLInputElement).value).toBe(OID_SHA256);
     expect((within(panel).getByLabelText("提交算法") as HTMLSelectElement).value).toBe("sha256");
-    expect((within(panel).getByLabelText("交付的逻辑仓库") as HTMLSelectElement).value).toBe("repo-1");
+    expect((within(panel).getByLabelText("交付的仓库") as HTMLSelectElement).value).toBe("repo-1");
 
     fireEvent.change(within(panel).getByLabelText("交付摘要"), { target: { value: "实现工作台" } });
     fireEvent.click(within(panel).getByRole("button", { name: "登记交付" }));
@@ -704,7 +704,7 @@ describe("#98 验收证据抽屉：可用性检查下拉与回退", () => {
     fireEvent.click(screen.getByRole("button", { name: "登记验收证据" }));
     const drawer = await screen.findByRole("dialog", { name: "登记验收证据" });
     fireEvent.click(within(drawer).getByRole("checkbox", { name: /auto-pass/ }));
-    fireEvent.change(within(drawer).getByLabelText("证据仓库 1 逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(drawer).getByLabelText("证据仓库 1 仓库"), { target: { value: "repo-1" } });
 
     const checkField = within(drawer).getByLabelText("证据仓库 1 可用性检查 ID") as HTMLSelectElement;
     expect(checkField.tagName).toBe("SELECT");

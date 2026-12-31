@@ -167,7 +167,7 @@ describe("⌘K 命令面板跨项目检索与最近访问（#66）", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("Bot 条目支持角色与工具名搜索，执行后跳到对应项目的 Bot 成员页", async () => {
+  it("Bot 条目支持角色与工具名搜索，执行后跳到对应项目的 Agent 预设页", async () => {
     const { client } = makeClient({
       tasks: { p1: [makeTask("task-a", "p1", "实现登录校验")] },
       bots: {

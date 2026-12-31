@@ -637,7 +637,7 @@ export function AcceptancePanel(props: AcceptancePanelProps): JSX.Element {
           {candidates.length === 0 ? (
             <p className="empty">
               <strong>还没有候选版本清单</strong>
-              <span>每个参与的逻辑仓库对应一个确定提交；请从分工已登记的交付装配。</span>
+              <span>每个参与的仓库对应一个确定提交；请从分工已登记的交付装配。</span>
             </p>
           ) : (
             <ul className="items" aria-label="当前候选版本">
@@ -1039,7 +1039,7 @@ function validateCandidateDraft(entries: CandidateDraftEntry[]): string | null {
     if (!entry) continue;
     const n = index + 1;
     const repoId = entry.repo_id.trim();
-    if (!repoId) return `候选条目 ${n} 还没有选择逻辑仓库`;
+    if (!repoId) return `候选条目 ${n} 还没有选择仓库`;
     if (seenRepos.has(repoId)) return `同一仓库只能有一个候选条目：${repoId}`;
     seenRepos.add(repoId);
     if (!entry.commit_oid.trim()) return `候选条目 ${n} 还缺提交对象 ID`;
@@ -1198,7 +1198,7 @@ function CandidateSetDrawer(props: {
         onSubmit={submit}
       >
         <p className="label section__note">
-          每个参与的逻辑仓库只能有一个候选条目。直接交付与 Bot 集成必须保留来源交付；人工集成直接登记仓库候选，不关联
+          每个参与的仓库只能有一个候选条目。直接交付与 Bot 集成必须保留来源交付；人工集成直接登记仓库候选，不关联
           Bot 交付。部分采纳必须写明原因与复核依据。
         </p>
         <Field label="装配原因（可选）" hint="记入候选清单修订说明，便于回看为什么更换候选版本。">
@@ -1233,14 +1233,14 @@ function CandidateSetDrawer(props: {
                   </Select>
                 </Field>
               )}
-              <Field label={`逻辑仓库（候选 ${n}）`}>
+              <Field label={`仓库（候选 ${n}）`}>
                 {repositories.length > 0 ? (
                   <Select
-                    aria-label={`候选 ${n} 逻辑仓库`}
+                    aria-label={`候选 ${n} 仓库`}
                     value={entry.repo_id}
                     onChange={(ev) => updateEntry(entryIndex, { repo_id: ev.target.value })}
                   >
-                    <option value="">选择逻辑仓库…</option>
+                    <option value="">选择仓库…</option>
                     {repositories.map((repo) => (
                       <option key={repo.id} value={repo.id}>
                         {repo.logical_key}
@@ -1249,7 +1249,7 @@ function CandidateSetDrawer(props: {
                   </Select>
                 ) : (
                   <TextInput
-                    aria-label={`候选 ${n} 逻辑仓库`}
+                    aria-label={`候选 ${n} 仓库`}
                     mono
                     value={entry.repo_id}
                     placeholder="例如：repo-1"
@@ -1931,7 +1931,7 @@ function EvidenceDrawer(props: {
       const n = index + 1;
       const repoId = row.repo_id.trim();
       if (!repoId) {
-        setFormError(`证据仓库 ${n} 还缺逻辑仓库`);
+        setFormError(`证据仓库 ${n} 还缺仓库`);
         return;
       }
       if (!row.candidate_id && !row.delivery_id) {
@@ -2088,14 +2088,14 @@ function EvidenceDrawer(props: {
                 : "";
             return (
               <div className="itemset" key={index} role="group" aria-label={`证据仓库输入 ${n}`}>
-                <Field label={`逻辑仓库（证据仓库 ${n}）`}>
+                <Field label={`仓库（证据仓库 ${n}）`}>
                   {repositories.length > 0 ? (
                     <Select
-                      aria-label={`证据仓库 ${n} 逻辑仓库`}
+                      aria-label={`证据仓库 ${n} 仓库`}
                       value={row.repo_id}
                       onChange={(ev) => changeRepo(index, ev.target.value)}
                     >
-                      <option value="">选择逻辑仓库…</option>
+                      <option value="">选择仓库…</option>
                       {repositories.map((repo) => (
                         <option key={repo.id} value={repo.id}>
                           {repo.logical_key}
@@ -2104,7 +2104,7 @@ function EvidenceDrawer(props: {
                     </Select>
                   ) : (
                     <TextInput
-                      aria-label={`证据仓库 ${n} 逻辑仓库`}
+                      aria-label={`证据仓库 ${n} 仓库`}
                       mono
                       value={row.repo_id}
                       placeholder="例如：repo-1"

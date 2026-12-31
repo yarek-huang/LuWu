@@ -828,7 +828,7 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
     const section = screen.getByLabelText("Agent 预设");
@@ -882,7 +882,7 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
     fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
@@ -970,7 +970,7 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
     fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
@@ -1123,7 +1123,7 @@ describe("项目页", () => {
     await waitFor(() =>
       expect(within(screen.getByLabelText("Agent 预设")).getAllByText("实现 Bot")[0]!).toBeTruthy(),
     );
-    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
+    expect(screen.queryByLabelText("仓库")).toBeNull();
     expect(screen.queryByLabelText("仓库绑定")).toBeNull();
   });
 
@@ -1164,13 +1164,13 @@ describe("项目页", () => {
     fireEvent.click(within(drawer).getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog", { name: "节点速览" })).toBeNull();
 
-    // 技术详情里的仓库芯片同样能滑出逻辑仓库速览。
+    // 技术详情里的仓库芯片同样能滑出仓库速览。
     const techDetails = screen.getByText("技术详情（仓库与绑定内部 ID）").closest("details")!;
     const repoChip = within(techDetails)
-      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
+      .getAllByRole("button", { name: /仓库.*luwu-core/ })
       .find((button) => button.className.includes("entity-chip"))!;
     fireEvent.click(repoChip);
-    const repoDrawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    const repoDrawer = await screen.findByRole("dialog", { name: "仓库速览" });
     await waitFor(() => expect(within(repoDrawer).getByText("luwu-core")).toBeTruthy());
     expect(within(repoDrawer).getByText("repo-1")).toBeTruthy();
   });
@@ -1207,7 +1207,7 @@ describe("项目页", () => {
       fireEvent.click(screen.getByRole("button", { name: "复制绑定 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("bind-1");
 
-      fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+      fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
       await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
       fireEvent.click(screen.getByRole("button", { name: "复制预设 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("bot-1");
@@ -1267,7 +1267,7 @@ describe("项目页", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
     fireEvent.click(screen.getByRole("button", { name: /新建预设/ }));
@@ -1375,7 +1375,11 @@ describe("项目就绪跑道（#68 / #103）：节点移出项目跑道，只剩
     ).toBe("true");
     expect(screen.getByLabelText("仓库")).toBeTruthy();
     fireEvent.click(within(steps).getByRole("button", { name: "去准备 Agent 预设" }));
-    expect(screen.getByRole("button", { name: /Agent 预设/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(
+      within(screen.getByRole("group", { name: "项目子视图" }))
+        .getByRole("button", { name: /Agent 预设/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
     expect(screen.getByLabelText("Agent 预设")).toBeTruthy();
 
     // 收起引导：步骤清单消失，按钮变成「展开就绪引导」；再点恢复。
@@ -1730,7 +1734,7 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
     await waitFor(() => expect(within(section).getAllByText("● 无机器可用").length).toBeGreaterThan(0));
     expect(within(section).getByText(/目前没有已确认的机器安装了这个工具/)).toBeTruthy();
@@ -1770,7 +1774,7 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
     await waitFor(() => expect(within(section).getAllByText("实现 Bot")[0]!).toBeTruthy());
     expect(within(section).queryByRole("button", { name: "更多 ▾" })).toBeNull();
@@ -1798,7 +1802,7 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     await waitFor(() => expect(listNodeCapabilities).toHaveBeenCalledWith("node-1"));
     await waitFor(() => expect(screen.getAllByText("实现 Bot").length).toBeGreaterThan(0));
 
@@ -1843,7 +1847,7 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     expect((input.config as BotConfigView).conventions).toContain("## 做事原则");
   });
 
-  it("就地新建 Bot 弹窗：打开即读节点工具观测，芯片点选填入工具名，默认 codex 命中", async () => {
+  it("就地新建 Bot 弹窗：打开即读节点工具观测，芯片点选填入工具名，默认取探测到的第一个可用工具", async () => {
     const listNodeCapabilities = vi.fn(async () => [
       { ...capability, tools: [{ name: "goose", version: "0.5", available: true }] },
     ]);
@@ -1862,12 +1866,16 @@ describe("Bot 维护与渐进式表单（#68）", () => {
     const chipGroup = await within(dialog).findByRole("group", { name: "候选编程工具" });
     await waitFor(() => expect(within(chipGroup).getByRole("button", { name: "goose" })).toBeTruthy());
     expect(listNodeCapabilities).toHaveBeenCalledWith("node-1");
+    // 探测到可用工具 goose：默认工具直接取它（#105 对齐），而不是写死 codex。
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose"),
+    );
+    expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(chipGroup).getByRole("button", { name: "codex" }).getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(within(chipGroup).getByRole("button", { name: "codex" }));
     expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("codex");
     expect(within(chipGroup).getByRole("button", { name: "codex" }).getAttribute("aria-pressed")).toBe("true");
-
-    fireEvent.click(within(chipGroup).getByRole("button", { name: "goose" }));
-    expect((within(dialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("goose");
-    expect(within(chipGroup).getByRole("button", { name: "goose" }).getAttribute("aria-pressed")).toBe("true");
   });
 });
 
@@ -1897,7 +1905,7 @@ describe("Agent 预设（#105）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
 
     const toolList = await within(section).findByRole("list", { name: "已安装的 Agent 工具" });
@@ -1942,7 +1950,7 @@ describe("Agent 预设（#105）", () => {
     const first = render(<ProjectsPage client={noMachine} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
     expect(within(section).getByText("还没有可用机器")).toBeTruthy();
     expect(within(section).queryByRole("list", { name: "已安装的 Agent 工具" })).toBeNull();
@@ -1956,7 +1964,7 @@ describe("Agent 预设（#105）", () => {
     render(<ProjectsPage client={noTool} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section2 = await screen.findByLabelText("Agent 预设");
     await waitFor(() =>
       expect(within(section2).getByText("机器上还没探测到可用的 Agent 工具")).toBeTruthy(),
@@ -1988,7 +1996,7 @@ describe("Agent 预设（#105）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
     const list = await within(section).findByRole("list", { name: "Agent 预设列表" });
     await waitFor(() =>
@@ -2057,7 +2065,7 @@ describe("就地登记绑定两步连贯确认（#68）", () => {
 
     const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
     await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
-    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
     fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
       target: { value: "/srv/luwu/new" },
@@ -2111,7 +2119,7 @@ describe("就地登记绑定两步连贯确认（#68）", () => {
 
     const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
     await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
-    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
     fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
       target: { value: "/srv/luwu/new" },
@@ -2147,7 +2155,7 @@ describe("就地登记绑定两步连贯确认（#68）", () => {
 
     const step1 = screen.getByRole("dialog", { name: "就地登记绑定" });
     await waitFor(() => expect(within(step1).getByText("本机")).toBeTruthy());
-    fireEvent.change(within(step1).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(step1).getByLabelText("绑定的仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(step1).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
     fireEvent.change(within(step1).getByLabelText("节点上的目录"), {
       target: { value: "/srv/luwu/new" },
@@ -2699,7 +2707,7 @@ describe("项目页生命周期闭环（#84）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /Agent 预设/ }));
+    fireEvent.click(within(screen.getByRole("group", { name: "项目子视图" })).getByRole("button", { name: /Agent 预设/ }));
     const section = await screen.findByLabelText("Agent 预设");
     await waitFor(() => expect(within(section).getAllByText("实现 Bot")[0]!).toBeTruthy());
 
@@ -2814,7 +2822,7 @@ describe("项目页生命周期闭环（#84）", () => {
     await waitFor(() => expect(restoreMaterial).toHaveBeenCalledWith("mat-arch"));
   });
 
-  it("速览抽屉：技术详情里的仓库芯片打开逻辑仓库速览，归档的仓库显示「归档状态：已归档」", async () => {
+  it("速览抽屉：技术详情里的仓库芯片打开仓库速览，归档的仓库显示「归档状态：已归档」", async () => {
     const listRepositories = vi.fn(async () => [repository({ archived_at: 5 })]);
     const client = makeClient({ listRepositories });
     render(<ProjectsPage client={client} />);
@@ -2823,10 +2831,10 @@ describe("项目页生命周期闭环（#84）", () => {
     const section = await screen.findByLabelText("仓库");
     const techDetails = within(section).getByText("技术详情（仓库与绑定内部 ID）").closest("details")!;
     const chip = within(techDetails)
-      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
+      .getAllByRole("button", { name: /仓库.*luwu-core/ })
       .find((button) => button.className.includes("entity-chip"))!;
     fireEvent.click(chip);
-    const drawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
+    const drawer = await screen.findByRole("dialog", { name: "仓库速览" });
     await waitFor(() => expect(within(drawer).getByText("归档状态")).toBeTruthy());
     expect(within(drawer).getAllByText("已归档").length).toBeGreaterThan(0);
   });

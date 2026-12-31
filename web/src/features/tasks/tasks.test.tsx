@@ -541,7 +541,7 @@ describe("任务页", () => {
       "true",
     );
     expect(within(assignmentPanel).queryByLabelText("运行 ID")).toBeNull();
-    expect(within(assignmentPanel).queryByLabelText("交付的逻辑仓库")).toBeNull();
+    expect(within(assignmentPanel).queryByLabelText("交付的仓库")).toBeNull();
 
     // 点击步进器直接切到任意阶段。
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "运行与核对" }));
@@ -589,7 +589,7 @@ describe("任务页", () => {
     const assignmentPanel = await screen.findByLabelText("分工 asg-1");
 
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "交付与复核" }));
-    fireEvent.change(within(assignmentPanel).getByLabelText("交付的逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(assignmentPanel).getByLabelText("交付的仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(assignmentPanel).getByLabelText("提交对象 ID"), { target: { value: "c".repeat(40) } });
     fireEvent.change(within(assignmentPanel).getByLabelText("交付摘要"), { target: { value: "实现工作台" } });
     fireEvent.click(within(assignmentPanel).getByRole("button", { name: "登记交付" }));
@@ -1333,7 +1333,51 @@ describe("就地补齐前置资源并自动回填（#54）", () => {
     );
   });
 
-  it("创建分工缺绑定时就地登记绑定（含就地建逻辑仓库），建好自动回填并提交分工", async () => {
+  it("就地新建 Bot 的默认工具优先取探测到的第一个可用工具（#105 对齐），探测不到才用 codex", async () => {
+    const client = makeClient({
+      listBots: vi.fn(async () => []),
+      listNodes: vi.fn(async () => [{ ...nodeView, trusted_capability_snapshot_id: "snap-1" }]),
+      listNodeCapabilities: vi.fn(async () => [
+        {
+          id: "cap-1",
+          node_id: "node-1",
+          source: "node_observed",
+          trusted: true,
+          connection_ref: "unix:///run/luwu.sock",
+          connection_epoch: "epoch-1",
+          generation: 1,
+          version: "0.4.0",
+          decision: "available",
+          result: "ok",
+          schema_matches: true,
+          missing: [],
+          degradations: [],
+          tools: [
+            { name: "codex", version: "1", available: false },
+            { name: "pi", version: "1", available: true },
+          ],
+          observed_at: 1,
+          recorded_at: 1,
+        },
+      ]),
+      createBot: vi.fn(async () => createdBot),
+    });
+    render(<TasksPage client={client} />);
+    await waitFor(() => expect(screen.getByText("把派发做成人工确认")).toBeTruthy());
+    const panel = await openWorkbench();
+
+    fireEvent.click(within(panel).getByRole("button", { name: "新建分工" }));
+    const drawer = await screen.findByRole("dialog", { name: "创建分工" });
+    fireEvent.click(within(drawer).getByRole("button", { name: /就地新建 Bot/ }));
+    const botDialog = await screen.findByRole("dialog", { name: "就地新建 Bot" });
+    // 已探测到可用工具 pi：默认工具换成 pi，不可用的 codex 不会成为默认。
+    await waitFor(() =>
+      expect((within(botDialog).getByLabelText("编程工具名") as HTMLInputElement).value).toBe("pi"),
+    );
+    expect(within(botDialog).getByRole("button", { name: "pi" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("创建分工缺绑定时就地登记绑定（含就地建仓库），建好自动回填并提交分工", async () => {
     let bindingStore: BindingView[] = [];
     let repoStore: RepositoryView[] = [];
     const createRepository = vi.fn(async (_projectId: string, logicalKey: string) => {
@@ -1363,12 +1407,12 @@ describe("就地补齐前置资源并自动回填（#54）", () => {
     fireEvent.click(within(drawer).getByRole("button", { name: /就地登记绑定/ }));
     const bindingDialog = await screen.findByRole("dialog", { name: "就地登记绑定" });
 
-    // 还没有逻辑仓库：在弹窗里先建一个逻辑仓库，建好即选中。
-    fireEvent.change(within(bindingDialog).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-new" } });
-    fireEvent.click(within(bindingDialog).getByRole("button", { name: "登记逻辑仓库" }));
+    // 还没有仓库：在弹窗里先建一个仓库，建好即选中。
+    fireEvent.change(within(bindingDialog).getByLabelText("仓库标识"), { target: { value: "luwu-new" } });
+    fireEvent.click(within(bindingDialog).getByRole("button", { name: "登记仓库" }));
     await waitFor(() => expect(createRepository).toHaveBeenCalledWith("proj-1", "luwu-new", ""));
     await waitFor(() =>
-      expect((within(bindingDialog).getByLabelText("绑定的逻辑仓库") as HTMLSelectElement).value).toBe("repo-new"),
+      expect((within(bindingDialog).getByLabelText("绑定的仓库") as HTMLSelectElement).value).toBe("repo-new"),
     );
 
     // 节点清单来自 listNodes()。
@@ -1556,7 +1600,7 @@ describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", (
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Bot填写说明" }));
     const botInfo = screen.getByRole("region", { name: "Bot填写说明" });
-    expect(within(botInfo).getByText(/只能从本项目的 Bot 成员里选/)).toBeTruthy();
+    expect(within(botInfo).getByText(/只能从本项目的 Agent 预设里选/)).toBeTruthy();
 
     // 必需分工是带 InfoTip 的 CheckField：点 ⓘ 只展开说明，不切勾选态。
     const required = within(drawer).getByLabelText("必需分工") as HTMLInputElement;
@@ -1599,7 +1643,7 @@ describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", (
 
       // 阶段 4：交付登记各字段的说明。
       fireEvent.click(within(assignmentPanel).getByRole("button", { name: "交付与复核" }));
-      for (const label of ["逻辑仓库", "提交算法", "提交对象 ID", "摘要", "位置引用（可选）"]) {
+      for (const label of ["仓库", "提交算法", "提交对象 ID", "摘要", "位置引用（可选）"]) {
         expect(within(assignmentPanel).getByRole("button", { name: `${label}填写说明` })).toBeTruthy();
       }
       fireEvent.click(within(assignmentPanel).getByRole("button", { name: "提交对象 ID填写说明" }));
@@ -1612,7 +1656,7 @@ describe("任务、分工与人工验收表单 InfoTip 填写说明（#58）", (
       fireEvent.keyDown(document, { key: "Escape" });
 
       // 登记一条交付后打开复核表单：复核结论与复核理由都有说明。
-      fireEvent.change(within(assignmentPanel).getByLabelText("交付的逻辑仓库"), { target: { value: "repo-1" } });
+      fireEvent.change(within(assignmentPanel).getByLabelText("交付的仓库"), { target: { value: "repo-1" } });
       fireEvent.change(within(assignmentPanel).getByLabelText("提交对象 ID"), { target: { value: "c".repeat(40) } });
       fireEvent.change(within(assignmentPanel).getByLabelText("交付摘要"), { target: { value: "实现工作台" } });
       fireEvent.click(within(assignmentPanel).getByRole("button", { name: "登记交付" }));
@@ -2400,7 +2444,7 @@ describe("可行动的阻塞项（#70）", () => {
         ...baseReview.review,
         acceptable: false,
         blockers: [
-          { code: "MISSING_REPO_CANDIDATE", message: "缺少逻辑仓库候选" },
+          { code: "MISSING_REPO_CANDIDATE", message: "缺少仓库候选" },
           { code: "MISSING_EVIDENCE", message: "缺少验收证据" },
           { code: "EVIDENCE_CONFLICT", message: "存在未决证据冲突" },
           { code: "ASSIGNMENT_DELIVERY_NOT_CONFIRMED", message: "必需分工尚未复核通过" },

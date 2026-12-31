@@ -74,7 +74,7 @@ const BLOCKER_TEXT: Record<string, string> = {
   BINDING_REQUIRED: "还没指定在哪台机器的哪个目录执行",
   BINDING_NOT_CONFIRMED: "目标目录还没人工核对确认",
   BINDING_PATH_OUT_OF_BOUNDS: "目标目录不在机器允许的范围内",
-  BINDING_ARCHIVED: "目标目录（仓库绑定）已归档",
+  BINDING_ARCHIVED: "目标目录（落盘记录）已归档",
   NODE_ARCHIVED: "目标机器已归档",
   NODE_IDENTITY_UNVERIFIED: "还没核实这台机器的身份",
   NODE_CAPABILITY_REJECTED: "机器上报的能力信息还没被信任",

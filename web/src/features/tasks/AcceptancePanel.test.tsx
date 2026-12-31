@@ -411,7 +411,7 @@ describe("候选版本清单装配（#67）", () => {
     const deliverySelect = await within(drawer).findByLabelText("候选 1 从交付带入");
     fireEvent.change(deliverySelect, { target: { value: "del-1" } });
 
-    expect((within(drawer).getByLabelText("候选 1 逻辑仓库") as HTMLSelectElement).value).toBe("repo-1");
+    expect((within(drawer).getByLabelText("候选 1 仓库") as HTMLSelectElement).value).toBe("repo-1");
     expect((within(drawer).getByLabelText("候选 1 提交算法") as HTMLSelectElement).value).toBe("sha1");
     expect((within(drawer).getByLabelText("候选 1 提交对象 ID") as HTMLInputElement).value).toBe(OID_A);
     expect((within(drawer).getByLabelText("候选 1 来源类型") as HTMLSelectElement).value).toBe("direct_delivery");
@@ -450,7 +450,7 @@ describe("候选版本清单装配（#67）", () => {
     const drawer = await screen.findByRole("dialog", { name: "装配候选版本清单" });
     await within(drawer).findByLabelText("候选 1 从交付带入");
 
-    fireEvent.change(within(drawer).getByLabelText("候选 1 逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(drawer).getByLabelText("候选 1 仓库"), { target: { value: "repo-1" } });
     fireEvent.change(within(drawer).getByLabelText("候选 1 提交对象 ID"), { target: { value: OID_B } });
     fireEvent.change(within(drawer).getByLabelText("候选 1 来源类型"), { target: { value: "bot_integration" } });
 
@@ -631,7 +631,7 @@ describe("验收证据登记（#67）", () => {
 
     // 打开抽屉后按验收输入建议带入推荐仓库，并挂上当前候选版本。
     await waitFor(() =>
-      expect((within(drawer).getByLabelText("证据仓库 1 逻辑仓库") as HTMLSelectElement).value).toBe("repo-1"),
+      expect((within(drawer).getByLabelText("证据仓库 1 仓库") as HTMLSelectElement).value).toBe("repo-1"),
     );
     expect((within(drawer).getByLabelText("证据仓库 1 提交对象 ID") as HTMLInputElement).value).toBe(OID_A);
     expect((within(drawer).getByLabelText("证据仓库 1 版本来源") as HTMLSelectElement).value).toBe(
@@ -646,7 +646,7 @@ describe("验收证据登记（#67）", () => {
     fireEvent.click(within(drawer).getByRole("checkbox", { name: /auto-pass/ }));
 
     // 选定仓库后自动带入当前候选的 candidate_id 与提交版本。
-    fireEvent.change(within(drawer).getByLabelText("证据仓库 1 逻辑仓库"), { target: { value: "repo-1" } });
+    fireEvent.change(within(drawer).getByLabelText("证据仓库 1 仓库"), { target: { value: "repo-1" } });
     expect((within(drawer).getByLabelText("证据仓库 1 版本来源") as HTMLSelectElement).value).toBe(
       "candidate:cand-1",
     );
@@ -895,7 +895,7 @@ describe("人工验收闭环（#67）", () => {
       const evidenceDrawer = await screen.findByRole("dialog", { name: "登记验收证据" });
       await within(evidenceDrawer).findByText(/修订 2/);
       fireEvent.click(within(evidenceDrawer).getByRole("checkbox", { name: /auto-pass/ }));
-      fireEvent.change(within(evidenceDrawer).getByLabelText("证据仓库 1 逻辑仓库"), {
+      fireEvent.change(within(evidenceDrawer).getByLabelText("证据仓库 1 仓库"), {
         target: { value: "repo-1" },
       });
       expect((within(evidenceDrawer).getByLabelText("证据仓库 1 提交对象 ID") as HTMLInputElement).value).toBe(
@@ -989,7 +989,7 @@ describe("盲审修复（二）#72：验收面板的脏表单守卫与无障碍�
     let drawer = await screen.findByRole("dialog", { name: "登记验收证据" });
     // 验收输入建议自动带入推荐仓库（初始值）：等它落定后按 Escape 应直接关闭，不误弹确认条。
     await waitFor(() =>
-      expect((within(drawer).getByLabelText("证据仓库 1 逻辑仓库") as HTMLSelectElement).value).toBe("repo-1"),
+      expect((within(drawer).getByLabelText("证据仓库 1 仓库") as HTMLSelectElement).value).toBe("repo-1"),
     );
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "登记验收证据" })).toBeNull();
