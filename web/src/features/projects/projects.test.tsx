@@ -12,6 +12,7 @@ import type {
   MaterialView,
   NodeView,
   ProjectView,
+  ProvisionJobView,
   RepositoryAliasView,
   RepositoryView,
 } from "../../api/client";
@@ -135,6 +136,26 @@ const node: NodeView = {
   updated_at: 1,
   endpoints: [{ id: "ep-1", connection_ref: "unix:///run/luwu.sock", state: "pending", revision: 1 }],
 };
+
+/** 第二台机器：允许根目录与第一台不同，用来验证落盘目录跟着机器走。 */
+const secondNode: NodeView = {
+  ...node,
+  id: "node-2",
+  display_name: "构建机",
+  allowed_root: "/data/luwu",
+  endpoints: [{ id: "ep-2", connection_ref: "tcp://10.0.0.2:7000", state: "confirmed", revision: 1 }],
+};
+
+/** 一次分发作业的替身：默认还在进行中，步骤日志为空。 */
+const distJob = (over: Partial<ProvisionJobView> = {}): ProvisionJobView => ({
+  id: "job-1",
+  node_id: "node-1",
+  kind: "repo_distribution",
+  state: "running",
+  steps: [],
+  created_at: 1,
+  ...over,
+});
 
 /** 11 个 Bot 配置项在创建抽屉里的可访问名称（分组见下）。 */
 const BOT_CREATE_LABELS = [
@@ -286,152 +307,498 @@ describe("项目页", () => {
     expect(client.listProjects).toHaveBeenCalledTimes(1);
   });
 
-  it("项目详情三个子页签（逻辑仓库 / 仓库绑定 / Bot 成员）切换并显示各自数量", async () => {
+  it("项目详情三个子页签（仓库 / Bot 成员 / 项目材料）：仓库与落盘记录已合并，不再有独立的仓库绑定页签", async () => {
     const client = makeClient();
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
 
     // 主从双栏默认不自动选中，右侧给出选择提示。
     expect(screen.getByText("从左侧选择一个项目")).toBeTruthy();
-    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
+    expect(screen.queryByLabelText("仓库")).toBeNull();
 
     await openFirstProject();
     await waitFor(() => expect(screen.getAllByText("luwu-core").length).toBeGreaterThan(0));
 
-    // 默认停在逻辑仓库页签。
-    expect(
-      screen.getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed"),
-    ).toBe("true");
-    expect(screen.getByLabelText("逻辑仓库")).toBeTruthy();
-    expect(within(screen.getByRole("button", { name: /逻辑仓库/ })).getByText("1")).toBeTruthy();
-    expect(within(screen.getByRole("button", { name: /仓库绑定/ })).getByText("1")).toBeTruthy();
-    expect(within(screen.getByRole("button", { name: /Bot 成员/ })).getByText("1")).toBeTruthy();
+    // 默认停在「仓库」页签；子页签只剩三个，不再有独立的「仓库绑定」入口。
+    const subTabs = screen.getByRole("group", { name: "项目子视图" });
+    const tabButtons = within(subTabs).getAllByRole("button");
+    expect(tabButtons).toHaveLength(3);
+    expect(tabButtons.some((button) => (button.textContent ?? "").includes("仓库绑定"))).toBe(false);
+    const repoTab = within(subTabs).getByRole("button", { name: /^仓库/ });
+    expect(repoTab.getAttribute("aria-pressed")).toBe("true");
+    expect(within(repoTab).getByText("1")).toBeTruthy();
+    expect(within(subTabs).getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe(
+      "false",
+    );
+    expect(within(subTabs).getByRole("button", { name: /项目材料/ })).toBeTruthy();
+    expect(screen.queryByLabelText("仓库绑定")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    const bindingSection = screen.getByLabelText("仓库绑定");
-    expect(screen.queryByLabelText("逻辑仓库")).toBeNull();
-    // 绑定区里显示的是人工可读的仓库与节点名，不是裸 id。
-    expect(within(bindingSection).getAllByText("luwu-core").length).toBeGreaterThan(0);
-    expect(within(bindingSection).getByText("/srv/luwu/core")).toBeTruthy();
-    expect(within(bindingSection).getByText("待确认")).toBeTruthy();
-    expect(within(bindingSection).getByText("本机")).toBeTruthy();
+    // 仓库详情里直接看到「已落盘的机器」：人工可读的机器名、目录与状态，不是裸 id。
+    expect(screen.getByLabelText("仓库")).toBeTruthy();
+    const machines = screen.getByLabelText("已落盘的机器");
+    expect(within(machines).getByText("已落盘的机器（1）")).toBeTruthy();
+    expect(within(machines).getAllByText("本机").length).toBeGreaterThan(0);
+    expect(within(machines).getByText("/srv/luwu/core")).toBeTruthy();
+    expect(within(machines).getByText("待人工确认")).toBeTruthy();
+    // 仓库清单行（左列）上的状态胶囊：这家仓库已经落到一台待确认的机器上。
+    expect(within(screen.getByLabelText("仓库列表")).getByText("1 台待确认")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
+    fireEvent.click(within(subTabs).getByRole("button", { name: /Bot 成员/ }));
     const botSection = screen.getByLabelText("Bot 成员");
     expect(within(botSection).getByText("实现 Bot")).toBeTruthy();
     expect(within(botSection).getByText(/第 1 版 · 实现工程师 · codex/)).toBeTruthy();
   });
 
-  it("登记逻辑仓库走弹窗，提交后收起并刷新仓库列表", async () => {
-    const client = makeClient();
+  it("添加仓库：粘贴 Git 地址自动推出名称与默认分支（没有 40 位 SHA 输入框），目录按根目录/仓库名拼好，一次提交完成建仓库 + 建绑定 + 分发", async () => {
+    const remote = "https://github.com/org/LuWu-Web.git";
+    const created = repository({ id: "repo-2", logical_key: "LuWu-Web", aliases: [] });
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [] as RepositoryView[]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [
+          { name: "main", kind: "branch", oid: "a".repeat(40) },
+          { name: "dev", kind: "branch", oid: "b".repeat(40) },
+          { name: "v1.0.0", kind: "tag", oid: "c".repeat(40) },
+        ],
+      })),
+      createRepository: vi.fn(async () => created),
+      distributeRepository: vi.fn(async () => distJob({ id: "job-9", state: "running" })),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-    const dialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
-    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
-      target: { value: "luwu-web" },
-    });
-    fireEvent.change(within(dialog).getByLabelText("默认基线"), {
-      target: { value: "0123456789abcdef0123456789abcdef01234567" },
-    });
-    fireEvent.click(within(dialog).getByRole("button", { name: "登记仓库" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    // 不再要求手搓 40 位提交 SHA 的「默认基线」。
+    expect(within(drawer).queryByLabelText("默认基线")).toBeNull();
+    expect(drawer.textContent).not.toContain("40 位");
+    // 还没填地址：不能提交。
+    const submit = within(drawer).getByRole("button", {
+      name: "添加并放到机器上",
+    }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
 
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+
+    // 名称按地址自动推出（取末段去 .git）；默认分支自动探测为 main；落盘目录自动拼好。
     await waitFor(() =>
-      expect(client.createRepository).toHaveBeenCalledWith(
-        "proj-1",
-        "luwu-web",
-        "0123456789abcdef0123456789abcdef01234567",
-      ),
+      expect((within(drawer).getByLabelText("仓库名称") as HTMLInputElement).value).toBe("LuWu-Web"),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记逻辑仓库" })).toBeNull());
-    await waitFor(() => expect(client.listRepositories).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    expect(client.listDistributionRefs).toHaveBeenCalledWith("proj-1", {
+      remote,
+      credential_ref: "",
+    });
+    expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+      "/srv/luwu/LuWu-Web",
+    );
+    expect((within(drawer).getByLabelText("目标机器") as HTMLSelectElement).value).toBe("node-1");
+    expect(submit.disabled).toBe(false);
 
-    // 默认基线是可选项：留空就原样传空串，不在前端补值。
-    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-    const again = screen.getByRole("dialog", { name: "登记逻辑仓库" });
-    fireEvent.change(within(again).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-cli" } });
-    fireEvent.click(within(again).getByRole("button", { name: "登记仓库" }));
-    await waitFor(() => expect(client.createRepository).toHaveBeenCalledWith("proj-1", "luwu-cli", ""));
-  });
-
-  it("登记仓库绑定走抽屉：ESC 可关闭且不发请求（有输入时先确认放弃），提交后收起并刷新", async () => {
-    const client = makeClient();
-    render(<ProjectsPage client={client} />);
-    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
-    await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
-    let drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
-    fireEvent.change(within(drawer).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
-    fireEvent.keyDown(document, { key: "Escape" });
-    // 已输入未提交：先展开脏表单确认条，确认放弃才关闭（#72 P1-04）。
-    expect(screen.getByRole("dialog", { name: "登记仓库绑定" })).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toContain("表单有未保存的改动");
-    fireEvent.click(screen.getByRole("button", { name: "放弃更改并关闭" }));
-    expect(screen.queryByRole("dialog", { name: "登记仓库绑定" })).toBeNull();
-    expect(client.createBinding).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
-    drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
-    // 重新打开不残留上次草稿。
-    expect((within(drawer).getByLabelText("绑定的逻辑仓库") as HTMLSelectElement).value).toBe("");
-    fireEvent.change(within(drawer).getByLabelText("绑定的逻辑仓库"), { target: { value: "repo-1" } });
-    fireEvent.change(within(drawer).getByLabelText("绑定的节点"), { target: { value: "node-1" } });
-    fireEvent.change(within(drawer).getByLabelText("绑定目录"), { target: { value: "/srv/luwu/web" } });
-    fireEvent.click(within(drawer).getByRole("button", { name: "登记绑定" }));
+    fireEvent.click(submit);
 
     await waitFor(() =>
-      expect(client.createBinding).toHaveBeenCalledWith("proj-1", {
-        repo_id: "repo-1",
+      expect(client.createRepository).toHaveBeenCalledWith("proj-1", "LuWu-Web", "", remote),
+    );
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
         node_id: "node-1",
-        path: "/srv/luwu/web",
-        confirmed: false,
+        repo_id: "repo-2",
+        path: "/srv/luwu/LuWu-Web",
+        remote,
+        ref: "main",
+        credential_ref: "",
       }),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记仓库绑定" })).toBeNull());
-    await waitFor(() => expect(client.listBindings).toHaveBeenCalledTimes(2));
+    // 分发任务卡就在同一个抽屉里，不用再跑第二趟。
+    await within(drawer).findByRole("region", { name: "分发步骤日志" });
   });
 
-  it("确认绑定打开人工确认弹窗，保存时带上绑定修订与未提交改动标记", async () => {
-    const client = makeClient();
+  it("添加仓库：换机器时落盘目录跟着更新，手改之后不再被覆盖；明文 HTTP 就地警告", async () => {
+    const remote = "http://git.internal:8080/org/luwu-cli.git";
+    const client = makeClient({
+      listNodes: vi.fn(async () => [node, secondNode]),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: "a".repeat(40) }],
+      })),
+      distributeRepository: vi.fn(async () => distJob()),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
-    let dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
-    expect((within(dialog).getByLabelText("确认的 HEAD") as HTMLInputElement).value).toBe("");
-    fireEvent.change(within(dialog).getByLabelText("确认的 HEAD"), {
-      target: { value: "b".repeat(40) },
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+
+    // 明文 HTTP 就地警告仅限白名单放行的内网。
+    const warning = within(drawer).getByRole("alert");
+    expect(warning.textContent).toContain("明文 HTTP");
+    expect(warning.textContent).toContain("--git-http-allow-host");
+
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+        "/srv/luwu/luwu-cli",
+      ),
+    );
+    fireEvent.change(within(drawer).getByLabelText("目标机器"), { target: { value: "node-2" } });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+        "/data/luwu/luwu-cli",
+      ),
+    );
+
+    // 手改目录：之后再换机器也不再覆盖。
+    fireEvent.change(within(drawer).getByLabelText("落盘目录"), {
+      target: { value: "/data/luwu/custom-dir" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "保存确认" }));
-
-    await waitFor(() =>
-      expect(client.confirmBinding).toHaveBeenCalledWith("bind-1", "b".repeat(40), false, 2),
+    fireEvent.change(within(drawer).getByLabelText("目标机器"), { target: { value: "node-1" } });
+    expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+      "/data/luwu/custom-dir",
     );
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull(),
-    );
-    await waitFor(() => expect(client.listBindings).toHaveBeenCalledTimes(2));
+  });
 
-    // 第二次勾选「工作区有未提交改动」：dirty 原样为 true，修订仍取页面读到的值。
-    fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
-    dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
-    fireEvent.change(within(dialog).getByLabelText("确认的 HEAD"), {
-      target: { value: "c".repeat(40) },
+  it("同一 Git 地址再添加不报错：识别为已有仓库，直接给这台机器加一份落盘副本", async () => {
+    const remote = "https://github.com/org/luwu-core.git";
+    const existingRepo = repository({
+      aliases: [repoAlias({ trusted_remote: remote })],
     });
-    fireEvent.click(within(dialog).getByLabelText("工作区有未提交改动"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "保存确认" }));
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [existingRepo]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: "d".repeat(40) }],
+      })),
+      distributeRepository: vi.fn(async () => distJob({ id: "job-2", state: "running" })),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+
+    // 识别为已有仓库：不重复建仓库，并提前说清楚。
+    const note = await within(drawer).findByRole("note", { name: "已有仓库提示" });
+    expect(note.textContent).toContain("luwu-core");
+    expect(note.textContent).toContain("不会重复建仓库");
     await waitFor(() =>
-      expect(client.confirmBinding).toHaveBeenCalledWith("bind-1", "c".repeat(40), true, 2),
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
     );
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加并放到机器上" }));
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
+        node_id: "node-1",
+        repo_id: "repo-1",
+        path: "/srv/luwu/luwu-core",
+        remote,
+        ref: "main",
+        credential_ref: "",
+      }),
+    );
+    expect(client.createRepository).not.toHaveBeenCalled();
+  });
+
+  it("同名仓库换个地址再添加：把这个地址登记成它的备用镜像，再给机器加副本", async () => {
+    const remote = "https://github.com/org/luwu-core.git";
+    const existingRepo = repository({
+      aliases: [repoAlias({ trusted_remote: "git@github.com:org/luwu-core.git" })],
+    });
+    const createRepositoryAlias = vi.fn(async () => repoAlias({ id: "alias-2", trusted_remote: remote }));
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [existingRepo]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: "e".repeat(40) }],
+      })),
+      createRepositoryAlias,
+      distributeRepository: vi.fn(async () => distJob({ id: "job-3", state: "running" })),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+
+    const note = await within(drawer).findByRole("note", { name: "已有仓库提示" });
+    expect(note.textContent).toContain("备用镜像");
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加并放到机器上" }));
+    await waitFor(() => expect(createRepositoryAlias).toHaveBeenCalledWith("proj-1", "repo-1", remote));
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
+        node_id: "node-1",
+        repo_id: "repo-1",
+        path: "/srv/luwu/luwu-core",
+        remote,
+        ref: "main",
+        credential_ref: "",
+      }),
+    );
+    expect(client.createRepository).not.toHaveBeenCalled();
+  });
+
+  it("放到另一台机器：仓库地址锁定，已落盘的机器在下拉里禁用，默认选中还没落盘的机器与自动拼好的目录", async () => {
+    const remote = "https://github.com/org/luwu-core.git";
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [
+        repository({ aliases: [repoAlias({ trusted_remote: remote })] }),
+      ]),
+      listBindings: vi.fn(async () => [
+        binding({ state: "confirmed", observed_head: "a".repeat(40), observed_dirty: false, revision: 5 }),
+      ]),
+      listNodes: vi.fn(async () => [node, secondNode]),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: "f".repeat(40) }],
+      })),
+      distributeRepository: vi.fn(async () => distJob({ id: "job-4", state: "running" })),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("已落盘的机器")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "放到另一台机器" }));
+    const drawer = screen.getByRole("dialog", { name: "把仓库放到另一台机器：luwu-core" });
+
+    // 仓库地址只读锁定，不能再改。
+    expect(within(drawer).queryByLabelText("Git 地址")).toBeNull();
+    expect(drawer.textContent).toContain(remote);
+
+    // 已落盘的机器在下拉里禁用并写明原因；默认选中还没落盘的那台。
+    const machine = within(drawer).getByLabelText("目标机器") as HTMLSelectElement;
+    const options = Array.from(machine.options);
+    const usedOption = options.find((option) => option.value === "node-1")!;
+    expect(usedOption.disabled).toBe(true);
+    expect(usedOption.textContent).toContain("已有这份代码");
+    const freeOption = options.find((option) => option.value === "node-2")!;
+    expect(freeOption.disabled).toBe(false);
+    expect(machine.value).toBe("node-2");
+    expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+      "/data/luwu/luwu-core",
+    );
+
+    // 默认分支照样自动探测出来。
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
+        node_id: "node-2",
+        repo_id: "repo-1",
+        path: "/data/luwu/luwu-core",
+        remote,
+        ref: "main",
+        credential_ref: "",
+      }),
+    );
+    expect(client.createRepository).not.toHaveBeenCalled();
+    expect(client.createBinding).not.toHaveBeenCalled();
+  });
+
+  it("分发完成且 HEAD 与分支最新一致、工作区干净：自动确认就位，不弹 40 位 HEAD 的确认框", async () => {
+    const head = "a".repeat(40);
+    const remote = "https://github.com/org/luwu-core.git";
+    const pending = binding({
+      id: "bind-9",
+      state: "pending",
+      observed_head: head,
+      observed_dirty: false,
+      revision: 7,
+    });
+    const confirmed = binding({
+      id: "bind-9",
+      state: "confirmed",
+      observed_head: head,
+      observed_dirty: false,
+      revision: 8,
+    });
+    let placed = false;
+    let saved = false;
+    const confirmBinding = vi.fn(async () => {
+      saved = true;
+      return confirmed;
+    });
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [
+        repository({ aliases: [repoAlias({ trusted_remote: remote })] }),
+      ]),
+      listBindings: vi.fn(async () => (placed ? [saved ? confirmed : pending] : [])),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: head }],
+      })),
+      distributeRepository: vi.fn(async () => {
+        placed = true;
+        return distJob({ id: "job-5", state: "succeeded", head, dirty: false, binding_id: "bind-9" });
+      }),
+      confirmBinding,
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加并放到机器上" }));
+
+    // 前端在分发 job 成功后按服务端观测值直接调用既有 confirm 接口，带上刚读到的绑定修订。
+    await waitFor(() => expect(confirmBinding).toHaveBeenCalledWith("bind-9", head, false, 7));
+    // 全程没有「人工确认仓库绑定」的 40 位 HEAD 弹窗。
+    expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull();
+    expect(within(drawer).queryByLabelText("确认的 HEAD")).toBeNull();
+    await waitFor(() => expect(within(drawer).getByText(/已自动确认/)).toBeTruthy());
+  });
+
+  it("分发结果 HEAD 不是分支最新：琥珀告警说清差在哪，就地「核对无误，确认就位」一键确认（无弹窗）", async () => {
+    const nodeHead = "b".repeat(40);
+    const latest = "c".repeat(40);
+    const remote = "https://github.com/org/luwu-core.git";
+    const pending = binding({
+      id: "bind-9",
+      state: "pending",
+      observed_head: nodeHead,
+      observed_dirty: false,
+      revision: 7,
+    });
+    let placed = false;
+    const confirmBinding = vi.fn(async () =>
+      binding({ id: "bind-9", state: "confirmed", observed_head: nodeHead, observed_dirty: false, revision: 8 }),
+    );
+    const client = makeClient({
+      listBindings: vi.fn(async () => (placed ? [pending] : [])),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: latest }],
+      })),
+      distributeRepository: vi.fn(async () => {
+        placed = true;
+        return distJob({ id: "job-6", state: "succeeded", head: nodeHead, dirty: false, binding_id: "bind-9" });
+      }),
+      confirmBinding,
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加并放到机器上" }));
+
+    const warn = await within(drawer).findByRole("note", { name: "待人工确认" });
+    expect(warn.textContent).toContain("不是 main 的最新提交");
+    // 对不上时不自动确认。
+    expect(confirmBinding).not.toHaveBeenCalled();
+
+    fireEvent.click(within(warn).getByRole("button", { name: /核对无误，确认就位/ }));
+    await waitFor(() => expect(confirmBinding).toHaveBeenCalledWith("bind-9", nodeHead, false, 7));
+    expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull();
+  });
+
+  it("待确认的落盘记录：点「同步到最新 main」就地把同一仓库、同一台机器再分发一次", async () => {
+    const nodeHead = "b".repeat(40);
+    const latest = "c".repeat(40);
+    const remote = "https://github.com/org/luwu-core.git";
+    const createdRepo = repository({
+      id: "repo-2",
+      logical_key: "luwu-core",
+      aliases: [repoAlias({ trusted_remote: remote })],
+    });
+    const pending = binding({
+      id: "bind-9",
+      repo_id: "repo-2",
+      node_id: "node-1",
+      canonical_path: "/srv/luwu/luwu-core",
+      state: "pending",
+      observed_head: nodeHead,
+      observed_dirty: false,
+      revision: 3,
+    });
+    let created = false;
+    const client = makeClient({
+      listRepositories: vi.fn(async () => (created ? [createdRepo] : ([] as RepositoryView[]))),
+      listBindings: vi.fn(async () => (created ? [pending] : ([] as BindingView[]))),
+      createRepository: vi.fn(async () => {
+        created = true;
+        return createdRepo;
+      }),
+      listDistributionRefs: vi.fn(async () => ({
+        remote,
+        refs: [{ name: "main", kind: "branch", oid: latest }],
+      })),
+      distributeRepository: vi.fn(async () =>
+        distJob({ id: "job-7", state: "succeeded", head: nodeHead, dirty: false, binding_id: "bind-9" }),
+      ),
+    });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByText(/这个项目还没有仓库/)).toBeTruthy());
+
+    // 先在抽屉里放一次：把用过的分支记在这页的会话里。
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: remote } });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "添加并放到机器上" }));
+    await within(drawer).findByRole("note", { name: "待人工确认" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "关闭" }));
+    expect(screen.queryByRole("dialog", { name: "添加仓库并放到机器上" })).toBeNull();
+
+    // 详情里的待确认卡片：琥珀告警 + 两个就地按钮，分支来自刚才那一次分发。
+    const machines = screen.getByLabelText("已落盘的机器");
+    const card = within(machines).getByRole("article", { name: "机器 本机" });
+    expect(within(card).getByText("待人工确认")).toBeTruthy();
+    expect(card.textContent).toContain("不是 main 的最新提交");
+
+    (client.distributeRepository as ReturnType<typeof vi.fn>).mockClear();
+    fireEvent.click(within(card).getByRole("button", { name: "同步到最新 main" }));
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
+        node_id: "node-1",
+        repo_id: "repo-2",
+        path: "/srv/luwu/luwu-core",
+        remote,
+        ref: "main",
+        credential_ref: "",
+      }),
+    );
+    // 同步作业的步骤日志就长在这张卡片里。
+    await within(card).findByRole("region", { name: "同步步骤日志" });
   });
 
   it("新增 Bot 版本在分组抽屉里预填当前版本，保存时带上 bot 修订", async () => {
@@ -684,7 +1051,7 @@ describe("项目页", () => {
     expect(screen.queryByLabelText("仓库绑定")).toBeNull();
   });
 
-  it("仓库绑定里点节点芯片滑出节点速览抽屉，可就地发起观测检查并刷新", async () => {
+  it("已落盘的机器里点节点芯片滑出节点速览抽屉，可就地发起观测检查并刷新", async () => {
     const client = makeClient({
       listNodeCapabilities: vi.fn(async () => [capability]),
       nodeCheck: vi.fn(async () => ({
@@ -693,13 +1060,14 @@ describe("项目页", () => {
         identity_state: "confirmed",
       })),
     });
+    // 旧的「仓库绑定」入口（initialTab=bindings）现在直接落到合并后的「仓库」页。
     render(<ProjectsPage client={client} activeProjectId="proj-1" initialTab="bindings" />);
 
-    await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
-    const bindingSection = screen.getByLabelText("仓库绑定");
-    await waitFor(() => expect(within(bindingSection).getByText("本机")).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText("已落盘的机器")).toBeTruthy());
+    const machines = screen.getByLabelText("已落盘的机器");
+    await waitFor(() => expect(within(machines).getAllByText("本机").length).toBeGreaterThan(0));
 
-    const nodeChip = within(bindingSection)
+    const nodeChip = within(machines)
       .getAllByRole("button", { name: /节点.*本机/ })
       .find((button) => button.className.includes("entity-chip"))!;
     fireEvent.click(nodeChip);
@@ -713,15 +1081,16 @@ describe("项目页", () => {
     const bindingsBefore = callsOf(client.listBindings).length;
     fireEvent.click(within(drawer).getByRole("button", { name: "发起观测检查" }));
     await waitFor(() => expect(client.nodeCheck).toHaveBeenCalledWith("node-1", { mode: "probe" }));
-    // 观测后速览重新读取，同时通知外层刷新（项目详情重新读绑定）。
+    // 观测后速览重新读取，同时通知外层刷新（项目详情重新读落盘记录）。
     await waitFor(() => expect(callsOf(client.listBindings).length).toBeGreaterThan(bindingsBefore));
     await waitFor(() => expect(within(drawer).getByText(/已发起观测检查/)).toBeTruthy());
 
     fireEvent.click(within(drawer).getByRole("button", { name: "关闭" }));
     expect(screen.queryByRole("dialog", { name: "节点速览" })).toBeNull();
 
-    // 仓库芯片同样能滑出逻辑仓库速览。
-    const repoChip = within(bindingSection)
+    // 技术详情里的仓库芯片同样能滑出逻辑仓库速览。
+    const techDetails = screen.getByText("技术详情（仓库与绑定内部 ID）").closest("details")!;
+    const repoChip = within(techDetails)
       .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
       .find((button) => button.className.includes("entity-chip"))!;
     fireEvent.click(repoChip);
@@ -745,22 +1114,22 @@ describe("项目页", () => {
       fireEvent.click(screen.getByRole("button", { name: "复制项目 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("proj-1");
 
-      fireEvent.click(screen.getByRole("button", { name: "复制仓库 ID" }));
-      expect(writeText).toHaveBeenLastCalledWith("repo-1");
       fireEvent.click(screen.getByRole("button", { name: "复制默认基线" }));
       expect(writeText).toHaveBeenLastCalledWith("0123456789abcdef0123456789abcdef01234567");
 
-      fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-      await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
-      fireEvent.click(screen.getByRole("button", { name: "复制绑定路径" }));
-      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu/core");
-      fireEvent.click(screen.getByRole("button", { name: "复制观测 HEAD" }));
-      expect(writeText).toHaveBeenLastCalledWith("abc123def456");
-      // 绑定里的仓库 / 节点芯片各带一枚复制按钮（EntityChip 自带）。
+      // 仓库 ID、节点 ID 由「技术详情」与机器卡片上的实体芯片各带一枚复制按钮。
       fireEvent.click(screen.getByRole("button", { name: "复制 luwu-core ID" }));
       expect(writeText).toHaveBeenLastCalledWith("repo-1");
       fireEvent.click(screen.getByRole("button", { name: "复制 本机 ID" }));
       expect(writeText).toHaveBeenLastCalledWith("node-1");
+
+      // 落盘卡片上的目录、观测 HEAD 与绑定 ID。
+      fireEvent.click(screen.getByRole("button", { name: "复制绑定路径" }));
+      expect(writeText).toHaveBeenLastCalledWith("/srv/luwu/core");
+      fireEvent.click(screen.getByRole("button", { name: "复制观测 HEAD" }));
+      expect(writeText).toHaveBeenLastCalledWith("abc123def456");
+      fireEvent.click(screen.getByRole("button", { name: "复制绑定 ID" }));
+      expect(writeText).toHaveBeenLastCalledWith("bind-1");
 
       fireEvent.click(screen.getByRole("button", { name: /Bot 成员/ }));
       await waitFor(() => expect(screen.getByText("实现 Bot")).toBeTruthy());
@@ -769,79 +1138,49 @@ describe("项目页", () => {
     });
   });
 
-  it("登记仓库与登记绑定的字段 ⓘ 展示约束与示例，示例旁复制按钮写入剪贴板", async () => {
+  it("添加仓库抽屉的字段 ⓘ 展示约束与示例，示例旁复制按钮写入剪贴板", async () => {
     const writeText = vi.fn(async () => undefined);
-    const client = makeClient();
+    const client = makeClient({
+      listDistributionRefs: vi.fn(async () => ({ remote: "", refs: [] })),
+      distributeRepository: vi.fn(async () => distJob()),
+    });
     await withClipboard({ writeText }, async () => {
       render(<ProjectsPage client={client} />);
       await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
       await openFirstProject();
-      await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+      await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
 
-      // 登记逻辑仓库：标识与默认基线的说明、约束与示例。
-      fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-      const repoDialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
-      fireEvent.click(within(repoDialog).getByRole("button", { name: "逻辑仓库标识填写说明" }));
-      let popover = screen.getByRole("region", { name: "逻辑仓库标识填写说明" });
+      fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+      const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
+
+      // Git 地址：受支持的协议、明文 HTTP 的放行规则与示例。
+      fireEvent.click(within(drawer).getByRole("button", { name: "Git 地址填写说明" }));
+      let popover = screen.getByRole("region", { name: "Git 地址填写说明" });
+      expect(within(popover).getByText(/--git-http-allow-host/)).toBeTruthy();
+      expect(within(popover).getByText(/明文 HTTP/)).toBeTruthy();
+      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*git@github.com:org\/luwu.git/ }));
+      expect(writeText).toHaveBeenLastCalledWith("git@github.com:org/luwu.git");
+
+      // 点开第二个说明浮层时，第一条自动收起。
+      fireEvent.click(within(drawer).getByRole("button", { name: "仓库名称填写说明" }));
+      popover = screen.getByRole("region", { name: "仓库名称填写说明" });
       expect(within(popover).getByText("同一项目内唯一")).toBeTruthy();
-      expect(within(popover).getByText("luwu-core")).toBeTruthy();
-      fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*luwu-core/ }));
-      expect(writeText).toHaveBeenLastCalledWith("luwu-core");
-
-      fireEvent.click(within(repoDialog).getByRole("button", { name: "默认基线（可选）填写说明" }));
-      popover = screen.getByRole("region", { name: "默认基线（可选）填写说明" });
-      expect(within(popover).getByText(/40 位十六进制/)).toBeTruthy();
-      // 第一条说明浮层在点开第二个时自动收起。
-      expect(screen.queryByRole("region", { name: "逻辑仓库标识填写说明" })).toBeNull();
+      expect(screen.queryByRole("region", { name: "Git 地址填写说明" })).toBeNull();
       fireEvent.keyDown(document, { key: "Escape" });
-      expect(screen.queryByRole("region", { name: "默认基线（可选）填写说明" })).toBeNull();
-      expect(screen.getByRole("dialog", { name: "登记逻辑仓库" })).toBeTruthy();
-      fireEvent.click(within(repoDialog).getByRole("button", { name: "取消" }));
+      expect(screen.queryByRole("region", { name: "仓库名称填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "添加仓库并放到机器上" })).toBeTruthy();
 
-      // 登记仓库绑定抽屉：三个字段的说明与目录示例。
-      fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-      await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
-      fireEvent.click(screen.getByRole("button", { name: "登记绑定" }));
-      const drawer = screen.getByRole("dialog", { name: "登记仓库绑定" });
-      fireEvent.click(within(drawer).getByRole("button", { name: "节点上的目录填写说明" }));
-      popover = screen.getByRole("region", { name: "节点上的目录填写说明" });
-      expect(within(popover).getByText(/必须在节点的允许根目录内/)).toBeTruthy();
-      expect(within(popover).getByText("/srv/luwu/core")).toBeTruthy();
+      // 落盘目录：说明里写明自动拼好与「同一机器目录全平台唯一」，示例可复制。
+      fireEvent.click(within(drawer).getByRole("button", { name: "落盘目录填写说明" }));
+      popover = screen.getByRole("region", { name: "落盘目录填写说明" });
+      expect(within(popover).getByText(/机器上的目录全平台唯一/)).toBeTruthy();
       fireEvent.click(within(popover).getByRole("button", { name: /复制示例.*\/srv\/luwu\/core/ }));
       expect(writeText).toHaveBeenLastCalledWith("/srv/luwu/core");
       // 第一次 Escape 只关浮层，抽屉仍在。
       fireEvent.keyDown(document, { key: "Escape" });
-      expect(screen.queryByRole("region", { name: "节点上的目录填写说明" })).toBeNull();
-      expect(screen.getByRole("dialog", { name: "登记仓库绑定" })).toBeTruthy();
+      expect(screen.queryByRole("region", { name: "落盘目录填写说明" })).toBeNull();
+      expect(screen.getByRole("dialog", { name: "添加仓库并放到机器上" })).toBeTruthy();
     });
-  });
-
-  it("人工确认绑定：「工作区有未提交改动」的 ⓘ 只开说明，不误切复选框", async () => {
-    const client = makeClient();
-    render(<ProjectsPage client={client} />);
-    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
-    await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    await waitFor(() => expect(screen.getByText("/srv/luwu/core")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "确认绑定" }));
-    const dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
-    const checkbox = within(dialog).getByLabelText("工作区有未提交改动") as HTMLInputElement;
-    expect(checkbox.checked).toBe(false);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "工作区有未提交改动填写说明" }));
-    const popover = screen.getByRole("region", { name: "工作区有未提交改动填写说明" });
-    expect(within(popover).getByText(/如实登记工作区是否有未提交改动/)).toBeTruthy();
-    // 点 ⓘ 不会顺带切换勾选态；Escape 只关浮层不关弹窗，仍不勾选。
-    expect(checkbox.checked).toBe(false);
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("region", { name: "工作区有未提交改动填写说明" })).toBeNull();
-    expect(screen.getByRole("dialog", { name: "人工确认仓库绑定" })).toBeTruthy();
-    expect(checkbox.checked).toBe(false);
-
-    // 复选框本身仍能正常勾选。
-    fireEvent.click(checkbox);
-    expect(checkbox.checked).toBe(true);
   });
 
   it("创建 Bot 抽屉的字段 ⓘ 展示说明与示例，抽屉内仍能按标签命中输入控件", async () => {
@@ -948,12 +1287,20 @@ describe("项目就绪跑道（#68）", () => {
     expect(within(steps).getByText("还没有仓库绑定")).toBeTruthy();
     expect(within(steps).getByText("还没有 Bot")).toBeTruthy();
 
-    // 一键就地动作：直接切到对应子页签。
+    // 一键就地动作：直接切到对应子页签。仓库与绑定合并成一页后，两个仓库侧的动作都落到「仓库」。
     fireEvent.click(within(steps).getByRole("button", { name: "去登记仓库" }));
-    expect(screen.getByRole("button", { name: /逻辑仓库/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(
+      within(screen.getByRole("group", { name: "项目子视图" }))
+        .getByRole("button", { name: /^仓库/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
     fireEvent.click(within(steps).getByRole("button", { name: "去确认绑定" }));
-    expect(screen.getByRole("button", { name: /仓库绑定/ }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByLabelText("仓库绑定")).toBeTruthy();
+    expect(
+      within(screen.getByRole("group", { name: "项目子视图" }))
+        .getByRole("button", { name: /^仓库/ })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByLabelText("仓库")).toBeTruthy();
     fireEvent.click(within(steps).getByRole("button", { name: "去准备 Bot" }));
     expect(screen.getByRole("button", { name: /Bot 成员/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByLabelText("Bot 成员")).toBeTruthy();
@@ -1678,91 +2025,50 @@ describe("盲审修复（二）#72：项目材料表单的脏守卫", () => {
   });
 });
 
-describe("项目页：#74 逻辑仓库远程来源", () => {
-  it("登记逻辑仓库选填默认远程来源：填了才带第四个参数；该项纳入脏表单守卫", async () => {
-    const client = makeClient();
-    render(<ProjectsPage client={client} />);
-    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
-    await openFirstProject();
-    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
-
-    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-    const dialog = screen.getByRole("dialog", { name: "登记逻辑仓库" });
-    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), { target: { value: "luwu-cli" } });
-    fireEvent.change(within(dialog).getByLabelText("默认远程来源"), {
-      target: { value: " git@github.com:org/luwu.git " },
-    });
-
-    // 只填远程来源也属于未保存改动：Escape 先弹确认条，而不是直接丢弃。
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
-    fireEvent.click(within(dialog).getByRole("button", { name: "继续编辑" }));
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "登记仓库" }));
-    await waitFor(() =>
-      expect(client.createRepository).toHaveBeenCalledWith(
-        "proj-1",
-        "luwu-cli",
-        "",
-        "git@github.com:org/luwu.git",
-      ),
-    );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记逻辑仓库" })).toBeNull());
-
-    // 重新打开：远程来源不残留上次草稿。
-    fireEvent.click(screen.getByRole("button", { name: "登记仓库" }));
-    const again = screen.getByRole("dialog", { name: "登记逻辑仓库" });
-    expect((within(again).getByLabelText("默认远程来源") as HTMLInputElement).value).toBe("");
-  });
-
-  it("仓库行展示已登记远程来源并可追加别名；逻辑仓库速览也列出远程来源", async () => {
-    const firstAlias = {
-      id: "alias-1",
-      repo_id: "repo-1",
-      project_id: "proj-1",
-      trusted_remote: "git@github.com:org/luwu.git",
-      confirmed_by: "act-1",
-      confirmed_at: 1,
-    };
-    const base = repository({ aliases: [firstAlias] });
-    let repos = [base];
+describe("项目页：仓库设置（远程地址 / 改名 / 归档）", () => {
+  it("仓库设置 → 添加镜像 / 备用地址：保存后只作为 Git 地址下方的一行小字展示，不生成新的仓库条目", async () => {
+    const firstAlias = repoAlias({ id: "alias-1", trusted_remote: "git@github.com:org/luwu.git" });
+    let repos = [repository({ aliases: [firstAlias] })];
     const client = makeClient({
       listRepositories: vi.fn(async () => repos),
+      updateRepository: vi.fn(),
+      removeRepository: vi.fn(),
       createRepositoryAlias: vi.fn(async (_projectId: string, _repoId: string, trustedRemote: string) => {
-        const created = {
-          id: "alias-2",
-          repo_id: "repo-1",
-          project_id: "proj-1",
-          trusted_remote: trustedRemote,
-          confirmed_by: "act-1",
-          confirmed_at: 2,
-        };
-        repos = [{ ...base, aliases: [firstAlias, created] }];
+        const created = repoAlias({ id: "alias-2", trusted_remote: trustedRemote, confirmed_at: 2 });
+        repos = [repository({ aliases: [firstAlias, created] })];
         return created;
       }),
     });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
 
-    const reposSection = screen.getByLabelText("逻辑仓库");
-    await waitFor(() => expect(within(reposSection).getByText("git@github.com:org/luwu.git")).toBeTruthy());
-    expect(
-      within(reposSection).getByRole("button", { name: "复制远程来源 git@github.com:org/luwu.git" }),
-    ).toBeTruthy();
+    const section = screen.getByLabelText("仓库");
+    await waitFor(() => expect(within(section).getByText("git@github.com:org/luwu.git")).toBeTruthy());
+    expect(within(section).getByRole("button", { name: "复制 Git 地址" })).toBeTruthy();
 
-    // 打开追加别名弹窗：没输入就 Escape 直接关，不留脏态。
-    fireEvent.click(within(reposSection).getByRole("button", { name: "添加远程来源" }));
+    // 打开「仓库设置 ▾」菜单：维护动作都在这里，仓库行上不再平铺按钮。
+    fireEvent.click(within(section).getByRole("button", { name: "仓库设置 ▾" }));
+    const menu = screen.getByRole("menu", { name: "仓库设置" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "添加镜像 / 备用地址…",
+      "修改仓库名称…",
+      "归档仓库",
+    ]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "添加镜像 / 备用地址…" }));
+
+    // 没输入就 Escape 直接关，不留脏态。
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "添加远程来源" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "添加镜像 / 备用地址" })).toBeNull();
 
-    fireEvent.click(within(reposSection).getByRole("button", { name: "添加远程来源" }));
-    const dialog = screen.getByRole("dialog", { name: "添加远程来源" });
-    fireEvent.change(within(dialog).getByLabelText("可信远程来源"), {
+    fireEvent.click(within(section).getByRole("button", { name: "仓库设置 ▾" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加镜像 / 备用地址…" }));
+    const dialog = screen.getByRole("dialog", { name: "添加镜像 / 备用地址" });
+    fireEvent.change(within(dialog).getByLabelText("可信远程地址"), {
       target: { value: " https://github.com/org/luwu.git " },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "保存远程来源" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存地址" }));
 
     await waitFor(() =>
       expect(client.createRepositoryAlias).toHaveBeenCalledWith(
@@ -1771,25 +2077,57 @@ describe("项目页：#74 逻辑仓库远程来源", () => {
         "https://github.com/org/luwu.git",
       ),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加远程来源" })).toBeNull());
-    await waitFor(() =>
-      expect(
-        within(screen.getByLabelText("逻辑仓库")).getByText("https://github.com/org/luwu.git"),
-      ).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加镜像 / 备用地址" })).toBeNull());
 
-    // 逻辑仓库速览抽屉也展示远程来源。
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
-    const bindingSection = screen.getByLabelText("仓库绑定");
-    const repoChip = within(bindingSection)
-      .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
-      .find((button) => button.className.includes("entity-chip"))!;
-    fireEvent.click(repoChip);
-    const repoDrawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
-    await waitFor(() => expect(within(repoDrawer).getByText("远程来源")).toBeTruthy());
-    expect(repoDrawer.textContent).toContain("git@github.com:org/luwu.git");
-    expect(repoDrawer.textContent).toContain("https://github.com/org/luwu.git");
+    // 镜像只以一行小字展示在 Git 地址下方，不生成新的仓库条目。
+    const mirrors = await within(section).findByLabelText("备用镜像");
+    expect(mirrors.textContent).toContain("https://github.com/org/luwu.git");
+    expect(within(screen.getByLabelText("仓库列表")).getAllByRole("listitem")).toHaveLength(1);
+  });
+
+  it("仓库设置 → 修改仓库名称：预填当前名称、脏表单守卫，保存时带修订并原样保留默认基线", async () => {
+    const updateRepository = vi.fn(async () => repository({ logical_key: "luwu-core-next" }));
+    const client = makeClient({ updateRepository });
+    render(<ProjectsPage client={client} />);
+    await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
+    await openFirstProject();
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
+
+    const openRename = () => {
+      fireEvent.click(within(screen.getByLabelText("仓库")).getByRole("button", { name: "仓库设置 ▾" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "修改仓库名称…" }));
+    };
+
+    openRename();
+    let dialog = screen.getByRole("dialog", { name: "修改仓库名称" });
+    expect((within(dialog).getByLabelText("仓库名称") as HTMLInputElement).value).toBe("luwu-core");
+
+    // 改了名称没保存：Escape 先弹确认条，放弃后不提交。
+    fireEvent.change(within(dialog).getByLabelText("仓库名称"), {
+      target: { value: "luwu-core-next" },
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
+    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
+    expect(screen.queryByRole("dialog", { name: "修改仓库名称" })).toBeNull();
+    expect(updateRepository).not.toHaveBeenCalled();
+
+    openRename();
+    dialog = screen.getByRole("dialog", { name: "修改仓库名称" });
+    fireEvent.change(within(dialog).getByLabelText("仓库名称"), {
+      target: { value: " luwu-core-next " },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存名称" }));
+    await waitFor(() =>
+      expect(updateRepository).toHaveBeenCalledWith(
+        "proj-1",
+        "repo-1",
+        { logical_key: "luwu-core-next", default_baseline: "0123456789abcdef0123456789abcdef01234567" },
+        1,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改仓库名称" })).toBeNull());
+    await waitFor(() => expect(client.listRepositories).toHaveBeenCalledTimes(2));
   });
 });
 
@@ -1927,53 +2265,44 @@ describe("项目页生命周期闭环（#84）", () => {
     await waitFor(() => expect(listProjects).toHaveBeenCalledTimes(2));
   });
 
-  it("编辑逻辑仓库：预填标识与默认基线、脏表单守卫，保存时带修订且可清空默认基线", async () => {
-    const updateRepository = vi.fn(async () => repository({ logical_key: "luwu-core-next" }));
-    const client = makeClient({ updateRepository });
+  it("仓库行整行点击即可选中，行上不再平铺维护按钮；UUID 与修订收进折叠的「技术详情」", async () => {
+    const client = makeClient({
+      listRepositories: vi.fn(async () => [
+        repository(),
+        repository({ id: "repo-2", logical_key: "luwu-web", revision: 4 }),
+      ]),
+      listBindings: vi.fn(async () => [] as BindingView[]),
+    });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    const section = await screen.findByLabelText("逻辑仓库");
+    await waitFor(() => expect(screen.getByLabelText("仓库列表")).toBeTruthy());
 
-    fireEvent.click(within(section).getByRole("button", { name: "编辑仓库" }));
-    let dialog = screen.getByRole("dialog", { name: "编辑逻辑仓库" });
-    expect((within(dialog).getByLabelText("逻辑仓库标识") as HTMLInputElement).value).toBe("luwu-core");
-    expect((within(dialog).getByLabelText("默认基线") as HTMLInputElement).value).toBe(
-      "0123456789abcdef0123456789abcdef01234567",
-    );
+    const rows = within(screen.getByLabelText("仓库列表")).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    // 仓库行上没有维护按钮：整行可点，按钮都收进详情。
+    expect(within(rows[0]!).queryAllByRole("button")).toHaveLength(0);
+    expect(rows[0]!.getAttribute("data-selectable-row")).toBe("true");
+    expect(rows[0]!.className).toContain("row--selected");
 
-    // 改了标识没保存：Escape 先弹确认条，放弃后不提交、不残留下次草稿。
-    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
-      target: { value: "luwu-core-next" },
-    });
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
-    fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
-    expect(screen.queryByRole("dialog", { name: "编辑逻辑仓库" })).toBeNull();
-    expect(updateRepository).not.toHaveBeenCalled();
-
-    fireEvent.click(within(section).getByRole("button", { name: "编辑仓库" }));
-    dialog = screen.getByRole("dialog", { name: "编辑逻辑仓库" });
-    expect((within(dialog).getByLabelText("逻辑仓库标识") as HTMLInputElement).value).toBe("luwu-core");
-    fireEvent.change(within(dialog).getByLabelText("逻辑仓库标识"), {
-      target: { value: " luwu-core-next " },
-    });
-    fireEvent.change(within(dialog).getByLabelText("默认基线"), { target: { value: "" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "保存修改" }));
-
+    fireEvent.click(within(rows[1]!).getByText("luwu-web"));
     await waitFor(() =>
-      expect(updateRepository).toHaveBeenCalledWith(
-        "proj-1",
-        "repo-1",
-        { logical_key: "luwu-core-next", default_baseline: "" },
-        1,
+      expect(within(screen.getByLabelText("仓库列表")).getAllByRole("listitem")[1]!.className).toContain(
+        "row--selected",
       ),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑逻辑仓库" })).toBeNull());
-    await waitFor(() => expect(client.listRepositories).toHaveBeenCalledTimes(2));
+
+    // 折叠的「技术详情」里才有仓库 UUID、修订与绑定 ID。
+    const section = screen.getByLabelText("仓库");
+    const techDetails = within(section).getByText("技术详情（仓库与绑定内部 ID）").closest("details")!;
+    expect(techDetails.textContent).toContain("repo-2");
+    expect(techDetails.textContent).toContain("修订 4");
+    // 详情标题里不出现裸 UUID。
+    expect(within(section).getByRole("heading", { name: "luwu-web" })).toBeTruthy();
+    expect(techDetails.hasAttribute("open")).toBe(false);
   });
 
-  it("逻辑仓库：移除（带确认与修订）、显示已归档才传 true、已归档行只给恢复仓库", async () => {
+  it("归档仓库（带确认与修订）：归档后从列表收起，可从「更多 → 查看已归档仓库」列出并恢复", async () => {
     const archivedRepo = repository({
       id: "repo-arch",
       logical_key: "legacy-core",
@@ -1992,51 +2321,67 @@ describe("项目页生命周期闭环（#84）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    const section = await screen.findByLabelText("逻辑仓库");
+    const section = await screen.findByLabelText("仓库");
 
+    // 默认不列已归档仓库：listRepositories 不带第二个参数。
     expect(callsOf(listRepositories).every((call) => call.length === 1)).toBe(true);
     expect(within(section).queryByText("legacy-core")).toBeNull();
 
-    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    fireEvent.click(within(section).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看已归档仓库" }));
     await waitFor(() => expect(listRepositories).toHaveBeenCalledWith("proj-1", true));
     await waitFor(() => expect(within(section).getByText("legacy-core")).toBeTruthy());
+
     const archivedRow = within(section)
       .getAllByRole("listitem")
       .find((li) => within(li).queryByText("legacy-core"))!;
     expect(within(archivedRow).getByText("已归档")).toBeTruthy();
-    expect(within(archivedRow).queryByRole("button", { name: "移除仓库" })).toBeNull();
-    expect(within(archivedRow).queryByRole("button", { name: "编辑仓库" })).toBeNull();
-    expect(within(archivedRow).queryByRole("button", { name: "添加远程来源" })).toBeNull();
+    expect(within(archivedRow).queryAllByRole("button")).toHaveLength(0);
 
-    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复仓库" }));
+    // 归档的仓库只给「恢复仓库」，不再有改名 / 归档 / 放到另一台机器。
+    fireEvent.click(archivedRow);
+    await waitFor(() => expect(within(section).getByRole("heading", { name: "legacy-core" })).toBeTruthy());
+    expect(within(section).queryByRole("button", { name: "仓库设置 ▾" })).toBeNull();
+    expect(within(section).queryByRole("button", { name: "放到另一台机器" })).toBeNull();
+    fireEvent.click(within(section).getByRole("button", { name: "恢复仓库" }));
     await waitFor(() => expect(restoreRepository).toHaveBeenCalledWith("proj-1", "repo-arch", 3));
 
-    const activeRow = within(section)
-      .getAllByRole("listitem")
-      .find((li) => within(li).queryByText("luwu-core"))!;
-    fireEvent.click(within(activeRow).getByRole("button", { name: "移除仓库" }));
-    const dialog = screen.getByRole("dialog", { name: "移除逻辑仓库" });
-    expect(dialog.textContent).toContain("直接删除");
-    expect(dialog.textContent).toContain("归档");
-    fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
+    // 回到还活着的仓库：唯一的维护入口是「仓库设置 ▾ → 归档仓库」。
+    fireEvent.click(within(section).getByText("luwu-core"));
+    fireEvent.click(within(section).getByRole("button", { name: "仓库设置 ▾" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档仓库" }));
+    const dialog = screen.getByRole("dialog", { name: "归档仓库" });
+    // 「归档」是唯一语义：不存在同一个按钮有时真删、有时归档的二义。
+    expect(dialog.textContent).toContain("查看已归档仓库");
+    expect(dialog.textContent).toContain("不会删除任何机器上的代码目录");
+    expect(dialog.textContent).not.toContain("直接删除");
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认归档" }));
     await waitFor(() => expect(removeRepository).toHaveBeenCalledWith("proj-1", "repo-1", 1));
   });
 
-  it("仓库行可移除单条远程来源（带确认），成功后刷新仓库列表", async () => {
-    const listRepositories = vi.fn(async () => [repository({ aliases: [repoAlias()] })]);
+  it("移除远程地址（主地址与备用镜像都带确认），成功后刷新仓库列表", async () => {
+    const mirror = repoAlias({ id: "alias-2", trusted_remote: "https://github.com/org/luwu.git" });
+    const listRepositories = vi.fn(async () => [
+      repository({ aliases: [repoAlias(), mirror] }),
+    ]);
     const deleteRepositoryAlias = vi.fn(async () => ({ deleted: true, alias_id: "alias-1" }));
     const client = makeClient({ listRepositories, deleteRepositoryAlias });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    const section = await screen.findByLabelText("逻辑仓库");
+    const section = await screen.findByLabelText("仓库");
     await waitFor(() => expect(within(section).getByText("git@github.com:org/luwu.git")).toBeTruthy());
+
+    // 备用镜像在主地址下方的一行小字里，各自可移除。
+    const mirrors = within(section).getByLabelText("备用镜像");
+    expect(mirrors.textContent).toContain("https://github.com/org/luwu.git");
 
     fireEvent.click(
       within(section).getByRole("button", { name: "移除远程来源 git@github.com:org/luwu.git" }),
     );
     const dialog = screen.getByRole("dialog", { name: "移除远程来源" });
     expect(dialog.textContent).toContain("git@github.com:org/luwu.git");
+    expect(dialog.textContent).toContain("释放同项目内该地址的互斥占用");
     fireEvent.click(within(dialog).getByRole("button", { name: "确认移除" }));
 
     await waitFor(() =>
@@ -2045,7 +2390,7 @@ describe("项目页生命周期闭环（#84）", () => {
     await waitFor(() => expect(listRepositories).toHaveBeenCalledTimes(2));
   });
 
-  it("仓库绑定：修改目录带脏守卫并带上修订，解除绑定与恢复、显示已归档", async () => {
+  it("落盘记录：修改目录带脏守卫并带上修订；移除记录只删目录记录不删机器文件；查看已归档后可以恢复记录", async () => {
     const archivedBinding = binding({
       id: "bind-arch",
       canonical_path: "/srv/luwu/old",
@@ -2063,60 +2408,63 @@ describe("项目页生命周期闭环（#84）", () => {
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    const section = await screen.findByLabelText("仓库绑定");
+    const section = await screen.findByLabelText("已落盘的机器");
+    const card = () => within(section).getByRole("article", { name: "机器 本机" });
 
     // 未改动直接 Esc 关闭，不发请求。
-    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
-    let dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
+    fireEvent.click(within(card()).getByRole("button", { name: "修改目录" }));
+    let dialog = screen.getByRole("dialog", { name: "修改落盘目录" });
     expect(dialog.textContent).toContain("待确认");
     expect(dialog.textContent).toContain("预检");
-    expect((within(dialog).getByLabelText("新的绑定目录") as HTMLInputElement).value).toBe(
+    expect((within(dialog).getByLabelText("新的落盘目录") as HTMLInputElement).value).toBe(
       "/srv/luwu/core",
     );
     fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "修改落盘目录" })).toBeNull();
     expect(updateBindingPath).not.toHaveBeenCalled();
 
     // 改了目录未保存：Esc 先弹确认条，放弃后丢弃草稿。
-    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
-    dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
-    fireEvent.change(within(dialog).getByLabelText("新的绑定目录"), {
+    fireEvent.click(within(card()).getByRole("button", { name: "修改目录" }));
+    dialog = screen.getByRole("dialog", { name: "修改落盘目录" });
+    fireEvent.change(within(dialog).getByLabelText("新的落盘目录"), {
       target: { value: "/srv/luwu/core-v2" },
     });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(within(dialog).getByRole("alert").textContent).toContain("表单有未保存的改动");
     fireEvent.click(within(dialog).getByRole("button", { name: "放弃更改并关闭" }));
-    expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "修改落盘目录" })).toBeNull();
 
-    fireEvent.click(within(section).getByRole("button", { name: "修改目录" }));
-    dialog = screen.getByRole("dialog", { name: "修改绑定目录" });
-    fireEvent.change(within(dialog).getByLabelText("新的绑定目录"), {
+    fireEvent.click(within(card()).getByRole("button", { name: "修改目录" }));
+    dialog = screen.getByRole("dialog", { name: "修改落盘目录" });
+    fireEvent.change(within(dialog).getByLabelText("新的落盘目录"), {
       target: { value: " /srv/luwu/core-v2 " },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "保存新目录" }));
     await waitFor(() =>
       expect(updateBindingPath).toHaveBeenCalledWith("bind-1", "/srv/luwu/core-v2", 2),
     );
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改绑定目录" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "修改落盘目录" })).toBeNull());
 
-    fireEvent.click(within(section).getByRole("button", { name: "解除绑定" }));
-    const removeDialog = screen.getByRole("dialog", { name: "解除仓库绑定" });
-    expect(removeDialog.textContent).toContain("未被分工引用的绑定将直接删除");
-    expect(removeDialog.textContent).toContain("不会删除节点磁盘上的代码目录");
-    fireEvent.click(within(removeDialog).getByRole("button", { name: "确认解除" }));
+    // 移除记录：文案明确只移除目录记录、不删机器上的文件。
+    fireEvent.click(within(card()).getByRole("button", { name: "移除记录" }));
+    const removeDialog = screen.getByRole("dialog", { name: "移除落盘记录" });
+    expect(removeDialog.textContent).toContain("只移除这条目录记录，不删除机器上的任何文件");
+    expect(removeDialog.textContent).toContain("可随时恢复");
+    fireEvent.click(within(removeDialog).getByRole("button", { name: "确认移除" }));
     await waitFor(() => expect(removeBinding).toHaveBeenCalledWith("bind-1", 2));
 
-    fireEvent.click(within(section).getByRole("button", { name: "显示已归档" }));
+    // 「更多 → 查看已归档仓库」把已归档的落盘记录一并列出来（同一个开关）。
+    fireEvent.click(within(screen.getByLabelText("仓库")).getByRole("button", { name: "更多 ▾" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看已归档仓库" }));
     await waitFor(() => expect(listBindings).toHaveBeenCalledWith("proj-1", true));
     await waitFor(() => expect(within(section).getByText("/srv/luwu/old")).toBeTruthy());
-    const archivedRow = within(section)
-      .getAllByRole("listitem")
-      .find((li) => within(li).queryByText("/srv/luwu/old"))!;
-    expect(within(archivedRow).getByText("已归档")).toBeTruthy();
-    expect(within(archivedRow).queryByRole("button", { name: "确认绑定" })).toBeNull();
-    expect(within(archivedRow).queryByRole("button", { name: "解除绑定" })).toBeNull();
-    fireEvent.click(within(archivedRow).getByRole("button", { name: "恢复绑定" }));
+    const archivedCard = within(section)
+      .getAllByRole("article", { name: "机器 本机" })
+      .find((article) => article.textContent?.includes("/srv/luwu/old"))!;
+    expect(within(archivedCard).getByText("已归档")).toBeTruthy();
+    expect(within(archivedCard).queryByRole("button", { name: "核对无误，确认就位" })).toBeNull();
+    expect(within(archivedCard).queryByRole("button", { name: "移除记录" })).toBeNull();
+    fireEvent.click(within(archivedCard).getByRole("button", { name: "恢复记录" }));
     await waitFor(() => expect(restoreBinding).toHaveBeenCalledWith("bind-arch", 6));
   });
 
@@ -2243,20 +2591,20 @@ describe("项目页生命周期闭环（#84）", () => {
     await waitFor(() => expect(restoreMaterial).toHaveBeenCalledWith("mat-arch"));
   });
 
-  it("速览抽屉：归档的逻辑仓库额外显示「归档状态：已归档」一行", async () => {
+  it("速览抽屉：技术详情里的仓库芯片打开逻辑仓库速览，归档的仓库显示「归档状态：已归档」", async () => {
     const listRepositories = vi.fn(async () => [repository({ archived_at: 5 })]);
     const client = makeClient({ listRepositories });
     render(<ProjectsPage client={client} />);
     await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
     await openFirstProject();
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    const section = await screen.findByLabelText("仓库绑定");
-    const chip = within(section)
+    const section = await screen.findByLabelText("仓库");
+    const techDetails = within(section).getByText("技术详情（仓库与绑定内部 ID）").closest("details")!;
+    const chip = within(techDetails)
       .getAllByRole("button", { name: /逻辑仓库.*luwu-core/ })
       .find((button) => button.className.includes("entity-chip"))!;
     fireEvent.click(chip);
     const drawer = await screen.findByRole("dialog", { name: "逻辑仓库速览" });
     await waitFor(() => expect(within(drawer).getByText("归档状态")).toBeTruthy());
-    expect(within(drawer).getByText("已归档")).toBeTruthy();
+    expect(within(drawer).getAllByText("已归档").length).toBeGreaterThan(0);
   });
 });

@@ -23,11 +23,23 @@ const project = (over: Partial<ProjectView> = {}): ProjectView => ({
   ...over,
 });
 
+const REMOTE = "https://github.com/org/luwu.git";
+
 const repository = (over: Partial<RepositoryView> = {}): RepositoryView => ({
   id: "repo-1",
   project_id: "proj-1",
   logical_key: "luwu-core",
   default_baseline: "0123456789abcdef0123456789abcdef01234567",
+  aliases: [
+    {
+      id: "alias-1",
+      repo_id: "repo-1",
+      project_id: "proj-1",
+      trusted_remote: REMOTE,
+      confirmed_by: "act-1",
+      confirmed_at: 1,
+    },
+  ],
   revision: 1,
   created_at: 1,
   updated_at: 1,
@@ -115,7 +127,8 @@ function makeLegacyClient() {
   return {
     listProjects: vi.fn(async () => ({ projects: [project()], workspaceId: "ws-1" })),
     listRepositories: vi.fn(async () => [repository()]),
-    listBindings: vi.fn(async () => [binding()]),
+    createRepository: vi.fn(async () => repository({ id: "repo-2", logical_key: "luwu-web" })),
+    listBindings: vi.fn(async () => [] as BindingView[]),
     listBots: vi.fn(async () => [bot]),
     listNodes: vi.fn(async () => [node]),
   } as unknown as LuWuClient;
@@ -128,78 +141,74 @@ function makeClient(overrides: Partial<Record<string, unknown>> = {}) {
     listBindings: vi.fn(async () => [] as BindingView[]),
     listBots: vi.fn(async () => [bot]),
     listNodes: vi.fn(async () => [node]),
+    listDistributionRefs: vi.fn(async () => ({
+      remote: REMOTE,
+      refs: [{ name: "main", kind: "branch" as const, oid: "a".repeat(40) }],
+    })),
     distributeRepository: vi.fn(async () => job()),
     getProvisionJob: vi.fn(async () => job({ state: "succeeded" })),
     cancelProvisionJob: vi.fn(async () => job({ state: "cancelled" })),
     retryProvisionJob: vi.fn(async () => job({ id: "job-2", state: "queued" })),
     confirmBinding: vi.fn(async () => binding({ state: "confirmed" })),
-    createBinding: vi.fn(async () => binding({ id: "bind-2" })),
     ...overrides,
   } as unknown as LuWuClient;
   return client as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
 }
 
-/** 进入第一个项目并停在逻辑仓库页签。 */
+/** 进入第一个项目并停在合并后的「仓库」页签。 */
 async function openRepos(client: LuWuClient) {
   render(<ProjectsPage client={client} />);
   await waitFor(() => expect(screen.getByText("控制面")).toBeTruthy());
   fireEvent.click(screen.getByRole("button", { name: "查看项目" }));
   await waitFor(() => expect(screen.getByRole("heading", { name: "控制面" })).toBeTruthy());
-  await waitFor(() => expect(screen.getByLabelText("逻辑仓库")).toBeTruthy());
+  await waitFor(() => expect(screen.getByLabelText("仓库")).toBeTruthy());
 }
 
-/** 从仓库行打开分发抽屉。 */
-async function openDistributionDrawer() {
-  const repos = screen.getByLabelText("逻辑仓库");
-  fireEvent.click(within(repos).getByRole("button", { name: /分发到节点/ }));
-  return screen.getByRole("dialog", { name: "分发到节点：luwu-core" });
+/** 打开「添加仓库」抽屉：一次表单两段（代码在哪 + 先放到哪台机器）。 */
+async function openAddDrawer() {
+  fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+  return screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
 }
 
-/** 填好分发表单的五个字段。 */
-function fillDistribution(
-  drawer: HTMLElement,
-  values: {
-    node?: string;
-    path?: string;
-    remote?: string;
-    ref?: string;
-    credential?: string;
-  } = {},
-) {
-  fireEvent.change(within(drawer).getByLabelText("分发到节点"), {
-    target: { value: values.node ?? "node-1" },
-  });
-  fireEvent.change(within(drawer).getByLabelText("节点上的路径"), {
-    target: { value: values.path ?? "/srv/luwu/core" },
-  });
-  fireEvent.change(within(drawer).getByLabelText("远程来源"), {
-    target: { value: values.remote ?? "git@github.com:org/luwu.git" },
-  });
-  fireEvent.change(within(drawer).getByLabelText("引用（ref）"), {
-    target: { value: values.ref ?? "main" },
-  });
-  if (values.credential !== undefined) {
-    fireEvent.change(within(drawer).getByLabelText("凭据引用"), {
-      target: { value: values.credential },
-    });
-  }
+/** 打开「放到另一台机器」抽屉（仓库已经登记好，只选机器与目录）。 */
+async function openMachineDrawer() {
+  fireEvent.click(screen.getByRole("button", { name: "放到另一台机器" }));
+  return screen.getByRole("dialog", { name: "把仓库放到另一台机器：luwu-core" });
 }
 
 describe("项目页：未启用分发时保持原样", () => {
-  it("客户端没有分发接口时，仓库行不出现分发入口，原有登记与绑定行为不变", async () => {
-    const client = makeLegacyClient();
+  it("客户端没有分发接口时：不出现「放到另一台机器」，添加仓库只登记仓库不落盘", async () => {
+    const client = makeLegacyClient() as unknown as LuWuClient & Record<string, ReturnType<typeof vi.fn>>;
     await openRepos(client);
 
-    expect(screen.queryByRole("button", { name: /分发到节点/ })).toBeNull();
-    const repos = screen.getByLabelText("逻辑仓库");
-    expect(within(repos).getByText("luwu-core")).toBeTruthy();
-    expect(within(repos).getByRole("button", { name: "登记仓库" })).toBeTruthy();
-    // 手工绑定子页签照旧可用。
-    fireEvent.click(screen.getByRole("button", { name: /仓库绑定/ }));
-    await waitFor(() => expect(screen.getByLabelText("仓库绑定")).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "放到另一台机器" })).toBeNull();
+    expect(within(screen.getByLabelText("仓库列表")).getByText("luwu-core")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库" });
+    expect(drawer.textContent).toContain("托管分发未启用");
+    // 不能分发就没有「先放到哪台机器」这一段，也没有分支下拉。
+    expect(within(drawer).queryByLabelText("目标机器")).toBeNull();
+    expect(within(drawer).queryByLabelText("分支")).toBeNull();
+
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), {
+      target: { value: "https://github.com/org/luwu-web.git" },
+    });
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("仓库名称") as HTMLInputElement).value).toBe("luwu-web"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "登记仓库" }));
+    await waitFor(() =>
+      expect(client.createRepository).toHaveBeenCalledWith(
+        "proj-1",
+        "luwu-web",
+        "",
+        "https://github.com/org/luwu-web.git",
+      ),
+    );
   });
 
-  it("服务端明确 enabled=false 时不出现分发入口：托管路径没启用就保持旧的仓库行", async () => {
+  it("服务端明确 enabled=false 时同样不出现分发入口，并在添加抽屉里说明托管分发未启用", async () => {
     const client = makeClient({
       getManagedNodes: vi.fn(async () => ({
         enabled: false,
@@ -211,11 +220,14 @@ describe("项目页：未启用分发时保持原样", () => {
     await openRepos(client);
     await waitFor(() => expect(client.getManagedNodes).toHaveBeenCalled());
 
-    expect(screen.queryByRole("button", { name: /分发到节点/ })).toBeNull();
-    expect(within(screen.getByLabelText("逻辑仓库")).getByText("luwu-core")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "放到另一台机器" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库" });
+    expect(drawer.textContent).toContain("托管分发未启用");
+    expect(within(drawer).queryByLabelText("目标机器")).toBeNull();
   });
 
-  it("服务端明确 enabled=true 时仓库行才给出分发入口", async () => {
+  it("服务端明确 enabled=true 时才给出「放到另一台机器」入口", async () => {
     const client = makeClient({
       getManagedNodes: vi.fn(async () => ({
         enabled: true,
@@ -225,43 +237,99 @@ describe("项目页：未启用分发时保持原样", () => {
       })),
     });
     await openRepos(client);
-    await waitFor(() => expect(screen.getByRole("button", { name: /分发到节点/ })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("button", { name: "放到另一台机器" })).toBeTruthy());
   });
 });
 
-describe("项目页：分发到节点", () => {
-  it("仓库行给出分发入口；字段没填齐时不能提交，提交后带上 server 要的六项", async () => {
-    const client = makeClient();
+describe("项目页：放到另一台机器与分发", () => {
+  it("字段没填齐时不能提交；填齐后带上服务端要的六项，仓库 ID 用的是已登记仓库", async () => {
+    const client = makeClient({ listNodes: vi.fn(async () => [] as NodeView[]) });
     await openRepos(client);
 
-    const drawer = await openDistributionDrawer();
-    const start = within(drawer).getByRole("button", { name: "开始分发" }) as HTMLButtonElement;
-    expect(start.disabled).toBe(true);
+    const drawer = await openMachineDrawer();
+    const submit = within(drawer).getByRole("button", { name: "放到这台机器" }) as HTMLButtonElement;
+    // 没有可选机器 / 没选机器：不能提交，并说清楚还缺什么。
+    expect(submit.disabled).toBe(true);
+    expect(drawer.textContent).toContain("还没有可选的机器");
+    expect(client.distributeRepository).not.toHaveBeenCalled();
+  });
 
-    fillDistribution(drawer);
-    expect(start.disabled).toBe(false);
-    fireEvent.click(start);
+  it("待确认的记录但本页还不知道分支：点「同步到最新」打开预填抽屉，机器与目录锁定，探测后重新分发", async () => {
+    const client = makeClient({
+      listBindings: vi.fn(async () => [
+        binding({
+          state: "pending",
+          observed_head: "b".repeat(40),
+          observed_dirty: false,
+          revision: 7,
+        }),
+      ]),
+    });
+    await openRepos(client);
+    const card = within(screen.getByLabelText("已落盘的机器")).getByRole("article", {
+      name: "机器 本机",
+    });
+    expect(card.textContent).toContain("还没有确认就位");
 
+    fireEvent.click(within(card).getByRole("button", { name: "同步到最新" }));
+    const drawer = screen.getByRole("dialog", { name: "把代码同步到最新：luwu-core" });
+    const machine = within(drawer).getByLabelText("目标机器") as HTMLSelectElement;
+    expect(machine.disabled).toBe(true);
+    expect(machine.value).toBe("node-1");
+    expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+      "/srv/luwu/core",
+    );
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    const resend = within(drawer).getByRole("button", { name: "重新分发" }) as HTMLButtonElement;
+    expect(resend.disabled).toBe(false);
+    fireEvent.click(resend);
     await waitFor(() =>
       expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
         node_id: "node-1",
         repo_id: "repo-1",
         path: "/srv/luwu/core",
-        remote: "git@github.com:org/luwu.git",
+        remote: REMOTE,
         ref: "main",
         credential_ref: "",
       }),
     );
   });
 
-  it("选中节点后展示它会用到的根目录与第一个连接地址", async () => {
+  it("仓库地址只读锁定；自动探测出默认分支后一次提交带上六项", async () => {
     const client = makeClient();
     await openRepos(client);
 
-    const drawer = await openDistributionDrawer();
-    fireEvent.change(within(drawer).getByLabelText("分发到节点"), {
-      target: { value: "node-1" },
-    });
+    const drawer = await openMachineDrawer();
+    expect(within(drawer).queryByLabelText("Git 地址")).toBeNull();
+    expect(drawer.textContent).toContain(REMOTE);
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    expect((within(drawer).getByLabelText("目标机器") as HTMLSelectElement).value).toBe("node-1");
+    expect((within(drawer).getByLabelText("落盘目录") as HTMLInputElement).value).toBe(
+      "/srv/luwu/luwu-core",
+    );
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
+    await waitFor(() =>
+      expect(client.distributeRepository).toHaveBeenCalledWith("proj-1", {
+        node_id: "node-1",
+        repo_id: "repo-1",
+        path: "/srv/luwu/luwu-core",
+        remote: REMOTE,
+        ref: "main",
+        credential_ref: "",
+      }),
+    );
+  });
+
+  it("选中机器后展示它会用到的根目录与第一个连接地址", async () => {
+    const client = makeClient();
+    await openRepos(client);
+
+    const drawer = await openMachineDrawer();
     expect(drawer.textContent).toContain("/srv/luwu");
     expect(drawer.textContent).toContain("unix:///run/luwu.sock");
   });
@@ -270,9 +338,11 @@ describe("项目页：分发到节点", () => {
     const client = makeClient();
     await openRepos(client);
 
-    const drawer = await openDistributionDrawer();
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
+    const drawer = await openMachineDrawer();
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
 
     const panel = await within(drawer).findByRole("region", { name: "分发步骤日志" });
     expect(within(panel).getByText("resolve")).toBeTruthy();
@@ -297,9 +367,11 @@ describe("项目页：分发到节点", () => {
     });
     await openRepos(client);
 
-    const drawer = await openDistributionDrawer();
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
+    const drawer = await openMachineDrawer();
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
 
     const panel = await within(drawer).findByRole("region", { name: "分发步骤日志" });
     expect(within(panel).getByText("远端目录不在允许的根目录内")).toBeTruthy();
@@ -307,94 +379,22 @@ describe("项目页：分发到节点", () => {
     await waitFor(() => expect(client.retryProvisionJob).toHaveBeenCalledWith("job-1"));
   });
 
-  it("成功之后展示观测证据，并复用现有的人工确认绑定走 If-Match 确认", async () => {
-    const head = "a".repeat(40);
-    const confirmed = binding({
-      id: "bind-9",
-      state: "confirmed",
-      observed_head: head,
-      observed_dirty: true,
-      revision: 8,
-    });
-    let saved = false;
-    const client = makeClient({
-      listBindings: vi.fn(async () => [saved ? confirmed : binding({ id: "bind-9", revision: 7 })]),
-      distributeRepository: vi.fn(async () =>
-        job({
-          state: "succeeded",
-          head,
-          dirty: true,
-          binding_id: "bind-9",
-          steps: [{ name: "observe", state: "succeeded", detail: "节点报回 HEAD" }],
-        }),
-      ),
-      confirmBinding: vi.fn(async () => {
-        saved = true;
-        return confirmed;
-      }),
-    });
-    await openRepos(client);
-
-    const drawer = await openDistributionDrawer();
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
-
-    const evidence = await within(drawer).findByLabelText("分发结果观测");
-    expect(evidence.textContent).toContain(head);
-    expect(evidence.textContent).toContain("有");
-    expect(evidence.textContent).toContain("bind-9");
-
-    fireEvent.click(within(evidence).getByRole("button", { name: "确认绑定" }));
-    const dialog = screen.getByRole("dialog", { name: "人工确认仓库绑定" });
-    expect((within(dialog).getByLabelText("确认的 HEAD") as HTMLInputElement).value).toBe(head);
-    expect(
-      (within(dialog).getByLabelText("工作区有未提交改动") as HTMLInputElement).checked,
-    ).toBe(true);
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "保存确认" }));
-    await waitFor(() =>
-      expect(client.confirmBinding).toHaveBeenCalledWith("bind-9", head, true, 7),
-    );
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull(),
-    );
-  });
-
-  it("人工确认弹窗上按 ESC 只关弹窗，不连分发抽屉一起关掉", async () => {
-    const client = makeClient({
-      listBindings: vi.fn(async () => [binding({ id: "bind-9", revision: 7 })]),
-      distributeRepository: vi.fn(async () =>
-        job({ state: "succeeded", head: "b".repeat(40), dirty: false, binding_id: "bind-9", steps: [] }),
-      ),
-    });
-    await openRepos(client);
-
-    const drawer = await openDistributionDrawer();
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
-    const evidence = await within(drawer).findByLabelText("分发结果观测");
-    fireEvent.click(within(evidence).getByRole("button", { name: "确认绑定" }));
-    expect(screen.getByRole("dialog", { name: "人工确认仓库绑定" })).toBeTruthy();
-
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "人工确认仓库绑定" })).toBeNull();
-    expect(screen.getByRole("dialog", { name: "分发到节点：luwu-core" })).toBeTruthy();
-  });
-
-  it("状态未知的分发作业只给核对与显式确认后的结束，不给重试", async () => {
+  it("状态未知的分发作业只给核对与显式确认后的结束，不给重试，也不展示观测结果", async () => {
     const client = makeClient({
       distributeRepository: vi.fn(async () => job({ state: "unknown", steps: [] })),
     });
     await openRepos(client);
 
-    const drawer = await openDistributionDrawer();
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
+    const drawer = await openMachineDrawer();
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
 
     const panel = await within(drawer).findByRole("region", { name: "分发步骤日志" });
     expect(within(panel).getByText("状态未知，需要核对")).toBeTruthy();
     expect(within(panel).queryByRole("button", { name: /重试分发/ })).toBeNull();
-    // 状态未知不等于成功：不展示观测证据，也不给确认绑定。
+    // 状态未知不等于成功：不展示观测证据，也不给确认就位。
     expect(within(drawer).queryByLabelText("分发结果观测")).toBeNull();
 
     const resolve = within(panel).getByRole("button", {
@@ -410,7 +410,7 @@ describe("项目页：分发到节点", () => {
   it("凭据说明与占位符写清 SSH / 私有 HTTPS / 留空规则，不再出现旧写法", async () => {
     const client = makeClient();
     await openRepos(client);
-    const drawer = await openDistributionDrawer();
+    const drawer = await openAddDrawer();
 
     fireEvent.click(within(drawer).getByRole("button", { name: "凭据引用填写说明" }));
     const tip = await screen.findByRole("region", { name: "凭据引用填写说明" });
@@ -426,57 +426,43 @@ describe("项目页：分发到节点", () => {
     expect(input.placeholder).toContain("github_ro");
     expect(input.placeholder).not.toContain("agent:default");
 
-    fireEvent.click(within(drawer).getByRole("button", { name: "远程来源填写说明" }));
-    const remoteTip = await screen.findByRole("region", { name: "远程来源填写说明" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Git 地址填写说明" }));
+    const remoteTip = await screen.findByRole("region", { name: "Git 地址填写说明" });
     expect(remoteTip.textContent).toContain("--git-http-allow-host");
     expect(remoteTip.textContent).toContain("明文 HTTP");
   });
 
-  it("远端地址填 http:// 时就地警告明文 HTTP 仅限白名单放行的内网", async () => {
-    const client = makeClient();
+  it("SSH 地址没有可用凭据时只给友好提示，不贸然发起探测", async () => {
+    const client = makeClient({
+      listDistributionRefs: vi.fn(async () => ({ remote: "git@github.com:org/luwu.git", refs: [] })),
+    });
     await openRepos(client);
-    const drawer = await openDistributionDrawer();
-
-    const remoteInput = within(drawer).getByLabelText("远程来源");
-    fireEvent.change(remoteInput, {
-      target: { value: "http://git.internal:8080/org/luwu.git" },
+    const drawer = await openAddDrawer();
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), {
+      target: { value: "git@github.com:org/luwu.git" },
     });
-    const warning = within(drawer).getByRole("alert");
-    expect(warning.textContent).toContain("明文 HTTP");
-    expect(warning.textContent).toContain("--git-http-allow-host");
-    expect(warning.textContent).toContain("明文传输");
-    expect(warning.textContent).toContain("受信任内网");
-
-    fireEvent.change(remoteInput, {
-      target: { value: "https://github.com/org/luwu.git" },
-    });
-    expect(within(drawer).queryByRole("alert")).toBeNull();
+    const hint = await within(drawer).findByLabelText("凭据匹配提示");
+    expect(hint.textContent).toContain("SSH");
+    expect(hint.textContent).toContain("钥匙");
+    expect(client.listDistributionRefs).not.toHaveBeenCalled();
   });
 
-  it("分发抽屉：#74 已登记远程来源一键点选；#75 未知 Git 主机先核对指纹信任，再自动拉出分支/Tag 芯片并回填 ref", async () => {
+  it("SSH 地址自动匹配已选钥匙并提示；未知 Git 主机先核对指纹信任，再自动探测默认分支", async () => {
     const gitRemote = "git@github.com:org/luwu.git";
     let trustedHost = false;
-    const alias = {
-      id: "alias-1",
-      repo_id: "repo-1",
-      project_id: "proj-1",
-      trusted_remote: gitRemote,
-      confirmed_by: "act-1",
-      confirmed_at: 1,
-    };
     const untrusted = Object.assign(new Error("未知的 Git 主机 github.com"), {
       error: { code: "GIT_HOST_UNTRUSTED", message: "未知的 Git 主机 github.com", retryable: false },
     });
     const hostKey = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIgithubhostkey";
     const client = makeClient({
-      listRepositories: vi.fn(async () => [repository({ aliases: [alias] })]),
+      listRepositories: vi.fn(async () => [repository({ aliases: [] })]),
       listDistributionRefs: vi.fn(async () => {
         if (!trustedHost) throw untrusted;
         return {
           remote: gitRemote,
           refs: [
             { name: "main", kind: "branch", oid: "0123456789abcdef0123456789abcdef01234567" },
-            { name: "v1.0.0", kind: "tag", oid: "89abcdef0123456789abcdef0123456789abcdef" },
+            { name: "dev", kind: "branch", oid: "1111111111111111111111111111111111111111" },
           ],
         };
       }),
@@ -513,41 +499,34 @@ describe("项目页：分发到节点", () => {
       })),
     });
     await openRepos(client);
-    // 打开抽屉后立刻进入异步查找（不先 await 中间步骤），避免替身 Promise 在 act 之外落地。
-    fireEvent.click(within(screen.getByLabelText("逻辑仓库")).getByRole("button", { name: /分发到节点/ }));
-    const drawer = screen.getByRole("dialog", { name: "分发到节点：luwu-core" });
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
 
-    // 打开抽屉不自动改写远程来源（此时按 Esc 不算脏表单）。
-    expect((within(drawer).getByLabelText("远程来源") as HTMLInputElement).value).toBe("");
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), { target: { value: gitRemote } });
 
-    // 一键点选已登记远程来源芯片。
-    const aliasGroup = await within(drawer).findByRole("group", { name: "已登记远程来源" });
-    fireEvent.click(within(aliasGroup).getByRole("button", { name: gitRemote }));
-    expect((within(drawer).getByLabelText("远程来源") as HTMLInputElement).value).toBe(gitRemote);
-
-    // 选一把受管 SSH 钥匙。
+    // 凭据自动匹配：SSH 地址自动选上默认钥匙并给出提示。
     await waitFor(() =>
-      expect(within(drawer).getByRole("button", { name: /luwu-default/ })).toBeTruthy(),
+      expect((within(drawer).getByLabelText("凭据引用") as HTMLInputElement).value).toBe(
+        "luwu-default",
+      ),
     );
-    fireEvent.click(within(drawer).getByRole("button", { name: /luwu-default/ }));
+    const hint = await within(drawer).findByLabelText("凭据匹配提示");
+    expect(hint.textContent).toContain("luwu-default");
 
-    // 测试连接：遇到未知 Git 主机，自动扫描并就地展示指纹与公钥等待核对。
-    fireEvent.click(within(drawer).getByRole("button", { name: "测试连接并获取分支" }));
+    // 自动探测：遇到未知 Git 主机，自动扫描并就地展示指纹与公钥等待核对。
     await waitFor(() =>
       expect(client.listDistributionRefs).toHaveBeenCalledWith("proj-1", {
         remote: gitRemote,
         credential_ref: "luwu-default",
       }),
     );
-    await waitFor(() =>
-      expect(client.scanGitKnownHost).toHaveBeenCalledWith({ remote: gitRemote }),
-    );
+    await waitFor(() => expect(client.scanGitKnownHost).toHaveBeenCalledWith({ remote: gitRemote }));
     const trustCard = await within(drawer).findByLabelText("信任 Git 主机公钥");
     expect(trustCard.textContent).toContain("github.com:22");
     expect(trustCard.textContent).toContain("SHA256:githubhostfingerprint");
     expect(trustCard.textContent).toContain(hostKey);
 
-    // 点击信任：写入主机公钥后自动重新探测，信任卡收起并拉出分支 / 标签芯片。
+    // 点击信任：写入主机公钥后自动重新探测，信任卡收起、分支下拉出现并默认选中 main。
     fireEvent.click(within(trustCard).getByRole("button", { name: "信任主机并继续探测" }));
     await waitFor(() =>
       expect(client.trustGitKnownHost).toHaveBeenCalledWith({
@@ -558,39 +537,18 @@ describe("项目页：分发到节点", () => {
     );
     await waitFor(() => expect(client.listDistributionRefs).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(within(drawer).queryByLabelText("信任 Git 主机公钥")).toBeNull());
-    const refsGroup = await within(drawer).findByRole("group", { name: "远端分支与标签" });
-    expect(refsGroup.textContent).toContain("main");
-    expect(refsGroup.textContent).toContain("v1.0.0");
-    expect(refsGroup.textContent).toContain("标签");
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
 
-    // 点击分支芯片把引用回填到「引用（ref）」输入框。
-    fireEvent.click(within(refsGroup).getByRole("button", { name: /main/ }));
-    expect((within(drawer).getByLabelText("引用（ref）") as HTMLInputElement).value).toBe("main");
-
-    // 改远程来源后，旧分支列表与旧提示作废。
-    fireEvent.change(within(drawer).getByLabelText("远程来源"), {
+    // 改 Git 地址后：旧的凭据匹配与分支列表作废（不再显示旧的分支下拉内容）。
+    fireEvent.change(within(drawer).getByLabelText("Git 地址"), {
       target: { value: "https://github.com/org/other.git" },
     });
-    expect(within(drawer).queryByRole("group", { name: "远端分支与标签" })).toBeNull();
+    expect((within(drawer).getByLabelText("分支") as HTMLInputElement).value).toBe("");
   });
 
-  it("分发抽屉：SSH 来源没选凭据时先友好提示，不贸然发起探测", async () => {
-    const client = makeClient({
-      listDistributionRefs: vi.fn(async () => ({ remote: "git@github.com:org/luwu.git", refs: [] })),
-    });
-    await openRepos(client);
-    const drawer = await openDistributionDrawer();
-    fireEvent.change(within(drawer).getByLabelText("远程来源"), {
-      target: { value: "git@github.com:org/luwu.git" },
-    });
-    fireEvent.click(within(drawer).getByRole("button", { name: "测试连接并获取分支" }));
-    await waitFor(() =>
-      expect(within(drawer).getByRole("alert").textContent).toContain("SSH"),
-    );
-    expect(client.listDistributionRefs).not.toHaveBeenCalled();
-  });
-
-  it("分发抽屉可打开「管理钥匙与主机信任」：就地管理 SSH 钥匙与已信任 Git 主机（#84）", async () => {
+  it("添加抽屉可打开「管理钥匙与主机信任」：就地管理 SSH 钥匙与已信任 Git 主机（#84）", async () => {
     let keys = [
       {
         name: "luwu-default",
@@ -626,11 +584,8 @@ describe("项目页：分发到节点", () => {
     const client = makeClient({ getManagedCredentials, deleteManagedSSHKey, listGitKnownHosts });
     await openRepos(client);
     // 同步打开抽屉（不经异步中间步骤），让凭据选择器的首次读取落在同一个 act 里。
-    fireEvent.click(
-      within(screen.getByLabelText("逻辑仓库")).getByRole("button", { name: /分发到节点/ }),
-    );
-    const drawer = screen.getByRole("dialog", { name: "分发到节点：luwu-core" });
-    // 先让凭据选择器读完受管凭据（按钮名带引用名），再打开管理抽屉。
+    fireEvent.click(screen.getByRole("button", { name: "添加仓库" }));
+    const drawer = screen.getByRole("dialog", { name: "添加仓库并放到机器上" });
     await act(async () => {});
     await within(drawer).findByRole("button", { name: /luwu-default/ });
 
@@ -641,7 +596,7 @@ describe("项目页：分发到节点", () => {
     const hostList = await within(manager).findByLabelText("已信任 Git 主机列表");
     expect(within(hostList).getByText("github.com:22")).toBeTruthy();
 
-    // 在管理抽屉里删除钥匙后，分发抽屉的凭据选择器重新读取列表，已删的引用不再出现。
+    // 在管理抽屉里删除钥匙后，凭据选择器重新读取列表，已删的引用不再出现。
     fireEvent.click(within(manager).getByRole("button", { name: "删除钥匙 luwu-default" }));
     const deleteDialog = screen.getByRole("dialog", { name: "删除 SSH 钥匙" });
     fireEvent.click(within(deleteDialog).getByRole("button", { name: "确认删除" }));
@@ -651,10 +606,10 @@ describe("项目页：分发到节点", () => {
     );
   });
 
-  it("客户端既无主机信任也无撤销钥匙能力时，分发抽屉不出现管理入口", async () => {
+  it("客户端既无主机信任也无撤销钥匙能力时，不出现管理入口", async () => {
     const client = makeClient();
     await openRepos(client);
-    const drawer = await openDistributionDrawer();
+    const drawer = await openAddDrawer();
     expect(within(drawer).queryByRole("button", { name: "管理钥匙与主机信任" })).toBeNull();
   });
 
@@ -675,12 +630,16 @@ describe("项目页：分发到节点", () => {
       getProvisionJob: vi.fn(async () => running),
     });
     await openRepos(client);
-    const drawer = await openDistributionDrawer();
-    // 归档前：节点在下拉里可选。
-    expect((within(drawer).getByLabelText("分发到节点") as HTMLSelectElement).textContent).toContain("本机");
+    const drawer = await openMachineDrawer();
+    // 归档前：节点在目标机器下拉里可选。
+    expect((within(drawer).getByLabelText("目标机器") as HTMLSelectElement).textContent).toContain(
+      "本机",
+    );
+    await waitFor(() =>
+      expect((within(drawer).getByLabelText("分支") as HTMLSelectElement).value).toBe("main"),
+    );
 
-    fillDistribution(drawer);
-    fireEvent.click(within(drawer).getByRole("button", { name: "开始分发" }));
+    fireEvent.click(within(drawer).getByRole("button", { name: "放到这台机器" }));
     const panel = await within(drawer).findByRole("region", { name: "分发步骤日志" });
 
     // 提交成功后父页重读节点清单（带归档）：节点已归档 → 任务卡只留只读路径。
@@ -688,8 +647,8 @@ describe("项目页：分发到节点", () => {
     expect(within(panel).queryByRole("button", { name: "取消分发" })).toBeNull();
     expect(within(panel).queryByRole("button", { name: /重试分发/ })).toBeNull();
     // 归档节点不再出现在可选下拉里（下拉只列未归档节点）。
-    expect((within(drawer).getByLabelText("分发到节点") as HTMLSelectElement).textContent).not.toContain(
-      "本机",
-    );
+    expect(
+      (within(drawer).getByLabelText("目标机器") as HTMLSelectElement).textContent,
+    ).not.toContain("本机");
   });
 });
